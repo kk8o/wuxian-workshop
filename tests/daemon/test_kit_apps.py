@@ -172,14 +172,14 @@ class KitAppsApi(unittest.TestCase):
         as kit.app events changed them since"""
         svc = self.handle.service
         self.apps()                                                    # the manifest read and kept
-        svc.apps_seen = (svc.ui_session(), [dict(a) for a in self.game.apps])
+        svc.apps.apps_seen = (svc.ui_session(), [dict(a) for a in self.game.apps])
         self.game.calls.clear()
         with mock.patch.object(svc, "link_word", lambda: "standby"):
             svc.kit_event("kit.app", {"app": "quiz", "on": True})
             out = request(self.handle, "GET", "/api/kit/apps")
             self.assertEqual({a["id"]: a["on"] for a in out["apps"]}["quiz"], True)
             self.assertEqual([n for n, _, _ in self.game.calls], [])
-            svc.apps_seen = (-1, svc.apps_seen[1])                     # another UI session's: not known
+            svc.apps.apps_seen = (-1, svc.apps.apps_seen[1])                     # another UI session's: not known
             out = request(self.handle, "GET", "/api/kit/apps")
             self.assertIsNone({a["id"]: a["on"] for a in out["apps"]}["quiz"])
             self.assertEqual([n for n, _, _ in self.game.calls], [])
@@ -192,7 +192,7 @@ class KitAppsApi(unittest.TestCase):
         service = self.handle.service
         self.apps()
         self.game.away = True
-        view = getattr(service.local_mcp, "kit_tools", None) or service.kit_view
+        view = getattr(service.local_mcp, "kit_tools", None) or service.access.kit_view
         kit.forget_cached()
         view.use(None)
         try:

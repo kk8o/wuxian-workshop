@@ -12,24 +12,19 @@ not loaded), the other findings come with load's answer; check() is the whole re
 names it could not settle. What the game answers (the check's live step, verify: the MCP tool api_verify) is kept per
 client build (seen.py), and a kept answer settles a name in later checks without asking again.
 Local extensions (local/host.py) are WuxianKit's extensions on this computer: processes that speak JSON-RPC over stdio,
-registered, started on their first call, checked, stopped and their output read here, over the same HTTP and MCP; their
-capabilities are called with local_call (which also calls WuxianKit's see / keep / point capabilities in the game), their
-sources' items go into the journal as events of the addon "local" (topic <extension>.<source>; local.changed when the
-extensions changed). Their apps are kept the same in WuxianKit as their manifests say (reconcile_local_apps: after every
-kit.ready and whenever the extensions change, kit.app.declare for what is new or different, kit.app.forget for what is
-gone; before that WuxianKit is told which extensions with a local part are added here, kit.local.set, for its window
-to list them: tell_roster). The apps an extension's own program drives (driver "local") are kept open here while that
-program runs, their wakes handed to it and its reports to the game (local/drive.py: drive_sync, drive_kit, drive_wake,
-local_report). All of that needs the game's WuxianKit to be KIT_NEEDS or newer: an older one is told nothing
-(kit_outdated; status says so). Reactions (local/reactions.py) call a capability when an item is heard: a game source through the temporary app
-"reactions" (kit.app.open), a local source directly; an app's own (its manifest's reactions) are there while it runs.
+registered, started on their first call, checked, stopped and their output read here, over the same HTTP and MCP
+(localext.py LocalExt: local_call, the extension_* operations, the reactions). Their apps are kept the same in WuxianKit
+as their manifests say, and the apps their programs drive kept open (localapps.py LocalApps). All of that needs the
+game's WuxianKit to be KIT_NEEDS or newer (kitside.py KitSide: which WuxianKit runs). The rest of the parts: who holds
+the link (linkctl.py LinkControl), the version report (versions.py VersionReport), the 扩展 page's Agent 接入
+(access.py AgentAccess) and catalog (catalog.py CatalogPage). Each part gets what it needs at construction; the service
+routes the worker's and WuxianKit's events to them (kit_event, link_came_up, game_gone, local_changed) and serves what
+they do to the HTTP routes and the MCP tools (thin methods: the MCP server takes the service as its backend).
 The wakes of an app that local extensions add to (their manifest's adds.<app>.wake) go into the journal with those
 extensions' notes, in the order they came with the app's kit.app events (daemon/notes.py).
 """
 import asyncio
-import copy
 import fnmatch
-import hashlib
 import inspect
 import json
 import os
@@ -41,48 +36,37 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from .. import __version__, agents, apidocs, compat, content, extensions, i18n, scaffold, seen
-from ..local import drive as local_drive
-from ..local import gameside as local_gameside
-from ..local import manifest as local_manifest
-from ..local import summary as local_summary
-from ..local.host import WAKE_PING, Host as LocalHost, call_error
-from ..local.reactions import ReactionError, Reactions
+from ..local.host import Host as LocalHost
+from ..local.reactions import Reactions
 from ..agent import history, lint, made, probes
 from ..agent.commands import addon_folder, toc_files
 from ..agent.snap import SnapError, capture, in_picture, link_frame, save_snap
 from ..cli.mcpconfig import mcp_command
 from ..core import mailbox as MB
 from ..core.game import isolated
-from ..paths import removed_dir, settings_file, state_dir
-from ..transport.link import IDLE
+from ..paths import removed_dir, settings_file
 from ..updater import Scheduler, Updater
-from .api import ApiError, chunk_file, parse_run
+from .access import AgentAccess
+from .api import MAX_TIMEOUT_MS, ApiError, chunk_file, parse_run, timeout_seconds
+from .catalog import CatalogPage
 from .journal import REQUEST_ID
-from .kitcache import KIT, KIT_CALL_MS, KIT_LONG_MS, SHARED, KitCache
-from .notes import REASONS, Notes
-from .quiet import Quiet, base_of as quiet_base
+from .kitcache import KIT, SHARED, KitCache
+from .kitside import KIT_NEEDS, KitSide   # noqa: F401  (KIT_NEEDS: read as service.KIT_NEEDS)
+from .linkctl import LINK_MODES, LinkControl
+from .localapps import LocalApps
+from .localext import LOCAL, REACTIONS_APP, LocalExt
+from .notes import Notes
+from .quiet import Quiet
+from .versions import VersionReport
 
 OWN_READS = ("kit.revision", "kit.manifest", "kit.capabilities", "kit.apps")   # what WuxianKit's views read of it for themselves
 
 WORKER_TIMEOUT = 30.0        # seconds a request may wait for the worker thread (a WGC snapshot may hold it for one)
-MAX_TIMEOUT_MS = 600_000
 FONT_SCALES = (90, 100, 110, 125, 150)   # the settings' font_scale: the page's size in per cent (app.js applyScale)
 # the settings' extension_approval, who approves a local extension's command before its first run: "ask" the player
 # (once for each command, in the App), "auto" the workshop by itself (for developing extensions)
 EXTENSION_APPROVALS = ("ask", "auto")
 TRY_HOLD = 5                              # seconds past try's window the addon keeps the session (its end marker)
-# the settings' link_mode: "auto" a session always while an app that wants it runs (its link "live"), else one while
-# things pass; "always" a session always. Anything else that is kept (0.9.14's "demand") is read as "auto"
-LINK_MODES = ("auto", "always")
-HOLD_KEPT = 900.0            # seconds after the game exited (or another process came) that the apps which held the link
-                             # still hold it, till kit.apps says which run in the new one: then openings that failed give
-                             # them up
-KIT_NEEDS = local_manifest.DRIVER_KIT   # the WuxianKit the local side works with: an older one in the game is told
-                             # nothing of the local extensions (no list, no apps, no reports), and status says it is outdated
-NO_KIT = "has no WoWBridge handle"   # in a call_failed of a call of WuxianKit: the game runs none
-SYNC = "kit.local.sync"      # one round of reconciling in one call (I3; an older WuxianKit has none)
-KIT_MOST = 256 * 1024        # bytes an answer of WuxianKit may be when the daemon itself asks, or an agent's tool
-                             # (call_exposed's most: without it an answer may be 16 MB, and is waited for as long)
 MAX_TOPICS = 16              # topics one ask of addon_events may name (any one matches)
 POUR_WAIT = 90.0             # seconds a pour waits for the link to come back (minimized, a loading screen)
 POUR_ASK = 20.0              # seconds with the link up and no new segment of a pour before the missing ones are asked
@@ -92,19 +76,7 @@ POUR_QUIET = 60.0            # ... and before the answer is given up
 POUR_NOTE = 10.0             # seconds between the journal's notes on how far a long answer has come
 POUR_POLL = 0.25             # seconds between a pour's looks at how far it is (a segment that comes wakes it at once)
 _now = time.monotonic        # the clock of a pour's waits (a test's mock client puts the game's, and POUR_POLL 0)
-LOCAL = "local"              # the addon name of the local extensions' events in the journal
-REACTIONS_APP = "reactions"  # the temporary app through which the reactions hear the game
-REACTIONS_MINUTES = 720
-ALLOWED_KINDS = ("see", "keep", "point")   # what local_call calls (say and do are proposals: a later step)
-MAX_CHAIN = 4                # hops of a call's caller.chain: one more is a loop (capabilities calling each other)
-CALL_TIMEOUT = 30.0          # seconds a capability has that declares no timeout (and a call of the game's)
-WAIT_MAX = 600.0             # seconds extension_wait waits at most
-WAIT_STEP = 2.0              # seconds between its looks at the extension's row
 CATALOG_FIRST = 10           # seconds after start that the daemon reads the extension catalog first (then CATALOG_AGE)
-LOCAL_KEPT = 30.0            # seconds the local extensions read for status's versions stand at most (a change of
-                             # theirs, local_changed, forgets them at once)
-RECONCILE_STALE = 3600.0     # seconds after which a link that comes up reconciles the local apps again though nothing
-                             # was owed (link_came_up): a kit.app event lost while the game could not tell it
 # what `addons` says when it lists addons an agent made (made: true): only the player removes them
 MADE_NOTE = ("made: true marks an addon made with the workshop (new_addon). It stays in the game, loading at every "
              "start, until the player removes it: in the App, 插件 (Addons) > Agent 插件 > 移除 (Remove), which moves "
@@ -181,12 +153,6 @@ def _fail(fut, error):
         fut.set_exception(error)
 
 
-def _seen(fut):
-    """(a done callback) a Future nobody may await any more: its exception counts as seen"""
-    if not fut.cancelled():
-        fut.exception()
-
-
 class Service:
     def __init__(self, worker_factory, *, journal, mode="developer", game_dir=None, version=__version__, updater=None,
                  sync_addons=False, extension_approval="ask", read_catalog=None):
@@ -205,27 +171,13 @@ class Service:
         self.ext_catalog = extensions.Catalog(store=extensions.catalog_store())
         self.read_catalog = sync_addons if read_catalog is None else bool(read_catalog)
         self.catalog_checks = None
-        self.mcp_reports = {}        # pid -> what a stdio MCP server last reported (mcp_report): the 扩展 page's Agent 接入
         self.local_mcp = None        # the daemon's own /mcp server (set by the server): its connections, its WuxianKit tools
         self.mcp_lazy = None         # the server.LazyMcp that builds it after the daemon listens (None: no MCP)
-        self.kit_view = None         # mcp.kit.KitTools of the page, made when it first looks
         self.kit_cache = KitCache(self.ui_session)   # what every view of WuxianKit asks, asked of the game once
         self.started = time.time()
         self.pending = {}            # job id -> (asyncio loop, future) of a run / load waiting for its RUN result
         self.describing = {}         # (UI session, addon, brief) -> the addon_api answer on its way: callers share it
         self.pours = {}              # key -> the Pouring of a long answer whose segments come (pour)
-        self.link_mode = "auto"          # the settings' link_mode in use
-        self.holding = threading.Lock()  # the holders and what the loop was told of them
-        self.holders = set()             # the apps that run and want the link live (link_mode auto: a session always)
-        self.holders_kept = None         # time.monotonic() the game went while they held it: kept, not known to run
-        self.app_titles = {}             # app -> its title as kit.apps or a local declaration said it (status)
-        self.link_always = None          # what the loop was last told: a session always ...
-        self.link_by = ()                # ... and the titles of the apps that keep it (the game's panel names them)
-        self.kit_seen = None             # the version of the WuxianKit in the game as this game process said it (its
-                                         # kit.ready, else its manifest read when the link came up); None: not known
-        self.kit_missing = False         # this game answered that it runs no WuxianKit (kit_asked): it is told nothing
-        self.versions_local = None       # (time.monotonic(), [what versions_snapshot needs of each local extension])
-        self.versions_failed = None      # the message of versions()'s last failure: said once in the journal
         self.tells = None            # (kind, text) the Companion reported during the worker call in progress
         self.worker = worker_factory(on_debug=self.on_debug, log=self.on_log)
         self.thread = None
@@ -234,48 +186,58 @@ class Service:
         self.tracing = asyncio.Lock()         # one trace at a time: they share the game-side frame
         self.history_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="wuxian-history")
         self.history_big = set()             # addons too big to keep: said once
-        self.local = LocalHost(note=lambda text: self.journal.add("INFO", text), auto=lambda: self.extension_approval == "auto",
-                               on_event=self.local_event,
-                               on_call=self.extension_calls, on_change=self.local_changed,
-                               taken=self.kit_extension_ids, kit_version=self.kit_version_known,
+        self.loop = None                     # the server's asyncio loop (set before start()): what kit events start
+        self.quiet = Quiet()                 # the event topics the game need not ring for: those nobody listens to
+        note = lambda text: self.journal.add("INFO", text)      # noqa: E731
+
+        def late(name):
+            """a dependency handed to a part: the service's method looked up at each call (a test's stand-in counts)"""
+            return lambda *args, **kwargs: getattr(self, name)(*args, **kwargs)
+
+        # the parts, each with what it needs of the rest (daemon/linkctl.py, kitside.py, access.py, versions.py,
+        # catalog.py, localapps.py, localext.py)
+        self.linkctl = LinkControl(lambda: self.worker, note)
+        self.kitside = KitSide(call_exposed=late("call_exposed"), kit_cache=self.kit_cache,
+                               view=lambda: self.access.view_known(), quiet=self.quiet,
+                               link_is_up=late("link_is_up"), link_word=late("link_word"))
+        self.local = LocalHost(note=note, auto=lambda: self.extension_approval == "auto",
+                               on_event=lambda eid, item: self.localext.local_event(eid, item),
+                               on_call=lambda *a, **k: self.localext.extension_calls(*a, **k),
+                               on_change=self.local_changed,
+                               taken=lambda: self.kitside.kit_extension_ids(),
+                               kit_version=lambda: self.kitside.kit_version_known(),
                                addons_dir=self.game_addons_known,
                                interface=self.client_interface_known,
-                               game_side=self.game_side_known, on_report=self.local_report,
-                               verdict=lambda eid: self.local_verdict(eid))   # local/host.py
-        self.drive = local_drive.Drive(self.drive_kit, self.drive_wake, self.link_word,     # local/drive.py: the apps
-                                       note=lambda text: self.journal.add("INFO", text),   # their programs drive
-                                       path=state_dir() / local_drive.FILE,
-                                       usable=lambda: self.kit_outdated() is None)
-        self.reactor = Reactions(self.reaction_call, self.reactions_hear, self.cap_kind,
-                                   note=lambda text: self.journal.add("INFO", text),
-                                   local_sources=lambda: set(self.local.ids()))
-        self.notes = Notes(lambda app: self.local.adds(app), self.local_call, self.wake_heard, self.soon,
-                           control=lambda app, cmd: self.local.control_call(app, cmd), state=self.extension_state,
-                           note=lambda text: self.journal.add("INFO", text))   # the notes on the apps' wakes
-        self.reaction_hears = []             # the game sources the reactions hear (their temporary app's hear)
-        self.reactions_open = False          # that app was opened in this UI session
-        self.reactions_owed = False          # what they hear changed while the game could not be told
-        self.loop = None                     # the server's asyncio loop (set before start()): what kit events start
-        self.declaring = None                # an asyncio.Lock: one round of reconciling the local apps at a time
-        self.app_memory = {}                 # app -> (our declaration, WuxianKit's of it) as JSON when they last agreed
-        self.app_checked = {}                # app -> (UI session, WuxianKit's revision) in which they last agreed: no
-                                             # kit.app.describe of it while both are the same
-        self.reconcile_owed = True           # a round of reconcile_local_apps is owed (the daemon started, another
-                                             # game process or UI session, the extensions changed while the game
-                                             # could not be told, a round that did not get through): link_came_up
-        self.reconciled = None               # (UI session, time.monotonic()) of the last round that got through
-        self.app_held = {}                   # app -> the game state of its extension's addon that keeps it undeclared
-        self.roster_told = None              # (UI session, the roster as JSON) WuxianKit was last told (tell_roster)
-        self.roster_sent = 0                 # how many times it was told (local_option: once for a change)
-        self.roster_lock = None              # an asyncio.Lock: one telling at a time
-        self.sync_missing = None             # the UI session in which WuxianKit answered it has no kit.local.sync
-        self.kit_heard = 0                   # kit.ready events heard: kit_asked keeps its answer only if none came
-        self.ready_session = None            # the UI session whose kit.ready had its round: a second one is a new start
-        self.apps_seen = None                # (UI session, kit.apps rows) as the last round read them, kept by kit.app
-        self.reconciling = None              # the Future of the last round reconcile_later started
-        self.manifest_read = None            # ((path, mtime_ns, size), manifest): kit_manifest_known's disk read
-        self.reacting = None                 # an asyncio.Lock: the apps' own reactions are put and taken one at a time
-        self.quiet = Quiet()                 # the event topics the game need not ring for: those nobody listens to
+                               game_side=lambda: self.kitside.game_side_known(),
+                               on_report=lambda eid, report: self.apps.local_report(eid, report),
+                               verdict=lambda eid: self.version_report.local_verdict(eid))   # local/host.py
+        self.reactor = Reactions(lambda *a: self.localext.reaction_call(*a), lambda *a: self.localext.reactions_hear(*a),
+                                 lambda cap: self.localext.cap_kind(cap), note=note,
+                                 local_sources=lambda: set(self.local.ids()))
+        self.notes = Notes(lambda app: self.local.adds(app), lambda *a, **k: self.localext.local_call(*a, **k),
+                           self.wake_heard, self.soon,
+                           control=lambda app, cmd: self.local.control_call(app, cmd),
+                           state=lambda eid: self.localext.extension_state(eid), note=note)   # the notes on the apps' wakes
+        self.apps = LocalApps(journal=self.journal, local=self.local, reactor=self.reactor, kitside=self.kitside,
+                              linkctl=self.linkctl, kit_cache=self.kit_cache, call_exposed=late("call_exposed"),
+                              link_is_up=late("link_is_up"), link_word=late("link_word"),
+                              ui_session=late("ui_session"), soon=late("soon"), later=late("later"))
+        self.drive = self.apps.drive         # local/drive.py: the apps the extensions' own programs drive
+        self.access = AgentAccess(backend=self, version=version, started=self.started, mcp=lambda: self.local_mcp,
+                                  lazy=lambda: self.mcp_lazy, kitside=self.kitside, apps=self.apps,
+                                  link_word=late("link_word"), ui_session=late("ui_session"),
+                                  addons_dir=late("addons_dir"))
+        self.version_report = VersionReport(version=version, updater=lambda: self.updater,
+                                            addons=late("game_addons_known"), bridge=late("bridge_running"),
+                                            kitside=self.kitside, catalog=self.ext_catalog, local=self.local,
+                                            agents=self.access.agents_seen, note=note)
+        self.catalog = CatalogPage(catalog=self.ext_catalog, report=self.version_report, addons_dir=late("addons_dir"),
+                                   kit_changed=self.access.kit_changed, note=note)
+        self.localext = LocalExt(journal=self.journal, local=self.local, notes=self.notes, reactor=self.reactor,
+                                 apps=self.apps, kitside=self.kitside, access=self.access,
+                                 call_exposed=late("call_exposed"), link_is_up=late("link_is_up"), load=late("load"),
+                                 soon=late("soon"), addons=late("game_addons_known"),
+                                 approval=lambda: self.extension_approval)
         if self.worker is not None:
             self.worker.quiet_now = self.quiet.current   # (daemon/quiet.py; the Companion says them to the game)
             self.worker.before_load = self.watch_saved   # the saves of a watch keep a version first
@@ -286,7 +248,7 @@ class Service:
                 self.worker.on_open_failed = self.open_failed
                 self.worker.on_bye = self.link_bye
                 self.worker.on_game_gone = self.game_gone
-                self.link_settings_from(self.stored_settings())
+                self.linkctl.link_settings_from(self.stored_settings())
 
     # --- the worker thread -----------------------------------------------------------------------------------------
 
@@ -306,10 +268,10 @@ class Service:
         self.ext_catalog.load()              # the catalog kept on disk: known at once, read again in the background
         if self.read_catalog:
             first = CATALOG_FIRST if self.ext_catalog.addons else 1        # none kept: read it at once
-            self.catalog_checks = Scheduler(self.catalog_check, first=first, every=self.CATALOG_AGE,
+            self.catalog_checks = Scheduler(self.catalog.catalog_check, first=first, every=CatalogPage.CATALOG_AGE,
                                             name="wuxian-catalog").start()
         self.local.autostart()              # the local extensions that start with 无限工坊 (start "workshop")
-        self.kit_manifest_used(self.kit_manifest_known())    # the rules and quiet topics of the one kept on disk
+        self.kitside.kit_manifest_used(self.kitside.kit_manifest_known())   # the rules and quiet topics of the one kept on disk
 
     def close(self):
         """stop the worker; whoever waits for a job hears that the daemon is going"""
@@ -366,13 +328,6 @@ class Service:
             self.kit_cache.heard(entry.get("topic"), entry.get("data"))
             self.kit_event(entry.get("topic"), entry.get("data"))
 
-    def extension_state(self, eid):
-        """(any thread) a local extension's state now (off, stopped, starting, running, ...), None when not there"""
-        try:
-            return self.local.get(eid)["state"]
-        except ApiError:
-            return None
-
     def on_log(self, text):
         """the Companion's and the loop's notes (worker thread)"""
         self.journal.add("INFO", text)
@@ -414,13 +369,88 @@ class Service:
             return ApiError(403, "forbidden", text)
         return ApiError(400, "bad_target", text)
 
-    @staticmethod
-    def timeout_seconds(ms, default):
-        if ms is None:
-            ms = default
-        if not isinstance(ms, (int, float)) or isinstance(ms, bool) or not 0 < ms <= MAX_TIMEOUT_MS:
-            raise ApiError(400, "bad_request", f"timeout_ms: a number of milliseconds up to {MAX_TIMEOUT_MS}")
-        return ms / 1000
+    timeout_seconds = staticmethod(timeout_seconds)
+
+    # --- what the parts serve to the HTTP routes and the MCP tools (mcp/server.py build_server takes the service as
+    # its backend; mcp/kit.py KitTools too)
+
+    def kit_manifest_used(self, manifest):
+        self.kitside.kit_manifest_used(manifest)
+
+    def mcp_report(self, body):
+        return self.access.mcp_report(body)
+
+    def install_gate(self, entry):
+        return self.version_report.install_gate(entry)
+
+    async def agent_access(self, refresh=False):
+        return await self.access.agent_access(refresh)
+
+    async def kit_apps(self, refresh=False):
+        return await self.access.kit_apps(refresh)
+
+    async def extensions(self, refresh=False):
+        return await self.catalog.extensions(refresh)
+
+    async def extension(self, action, ext_id):
+        return await self.catalog.extension(action, ext_id)
+
+    async def local_call(self, cap, args=None, timeout_ms=None, caller=None):
+        return await self.localext.local_call(cap, args, timeout_ms, caller)
+
+    async def local_extensions(self):
+        return await self.localext.local_extensions()
+
+    async def local_manifest(self):
+        return await self.localext.local_manifest()
+
+    async def extension_add(self, path, replace=False, sha256=None):
+        return await self.localext.extension_add(path, replace, sha256)
+
+    async def extension_remove(self, id):
+        return await self.localext.extension_remove(id)
+
+    async def extension_load(self, id):
+        return await self.localext.extension_load(id)
+
+    async def extension_wait(self, id, seconds=120):
+        return await self.localext.extension_wait(id, seconds)
+
+    async def extension_approve(self, id, fingerprint=None):
+        return await self.localext.extension_approve(id, fingerprint)
+
+    async def extension_stop(self, id):
+        return await self.localext.extension_stop(id)
+
+    async def extension_set(self, id, enabled=None, options=None):
+        return await self.localext.extension_set(id, enabled, options)
+
+    async def extension_check(self, id):
+        return await self.localext.extension_check(id)
+
+    async def extension_logs(self, id, since=0, limit=200):
+        return await self.localext.extension_logs(id, since, limit)
+
+    async def extension_pack(self, id, to=None):
+        return await self.localext.extension_pack(id, to)
+
+    async def extension_summary(self, id=None, path=None):
+        return await self.localext.extension_summary(id, path)
+
+    async def extension_install(self, id, replace=None):
+        return await self.localext.extension_install(id, replace)
+
+    async def new_extension(self, id, title=None, folder=None, addon=None, where=None):
+        return await self.localext.new_extension(id, title, folder, addon, where)
+
+    async def reactions(self):
+        return await self.localext.reactions()
+
+    async def reaction_set(self, spec):
+        return await self.localext.reaction_set(spec)
+
+    async def reaction_clear(self, id=None, owner=None):
+        return await self.localext.reaction_clear(id, owner)
 
     # --- the addons follow the program --------------------------------------------------------------------------------
 
@@ -568,75 +598,16 @@ class Service:
 
     # --- the operations --------------------------------------------------------------------------------------------
 
-    @staticmethod
-    def link_mode_of(stored):
-        """the link_mode the settings kept: "always", else "auto" (none kept, or 0.9.14's "demand")"""
-        mode = stored.get("link_mode")
-        return mode if mode in LINK_MODES else "auto"
-
-    def link_settings_from(self, stored):
-        """the link's setting kept (link_mode) to the loop: a session always, or one while things pass (the addon ends
-        it link.IDLE s after what passes is done); auto: always while an app holds the link (hold)"""
-        with self.holding:
-            self.link_mode = self.link_mode_of(stored)
-            self.apply_link(force=True)
-        return self.link_mode
-
-    def apply_link(self, force=False):
-        """(under self.holding) the loop told whether a session is to be there always: link_mode always, or auto with
-        an app that holds the link, and then the titles of the apps that do (by id, as held_by gives them: the addon's
-        panel names them); only when that changed (force: anyway)"""
-        always = self.link_mode == "always" or self.link_mode == "auto" and bool(self.holders)
-        by = tuple(self.app_titles.get(app) or app for app in sorted(self.holders)) if self.link_mode == "auto" else ()
-        if (force or (always, by) != (self.link_always, self.link_by)) and hasattr(self.worker, "link_settings"):
-            self.worker.link_settings(always, IDLE, by)
-        self.link_by = by
-        if self.link_always is not None and always != self.link_always:
-            self.journal.add("INFO", "link: a session always, kept by the app " + ", ".join(sorted(self.holders))
-                             if always and self.link_mode == "auto" else
-                             "link: a session always" if always else "link: a session while things pass")
-        self.link_always = always
-
-    def hold(self, app, live):
-        """(any thread) an app that runs and wants the link live (its link "live") holds it; one that stopped or does
-        not want it lets go"""
-        with self.holding:
-            if live == (app in self.holders):
-                return
-            if live:
-                self.holders.add(app)
-            else:
-                self.holders.discard(app)
-            self.apply_link()
-
-    def holders_are(self, apps):
-        """(any thread) the apps that hold the link now, all of them (kit.apps read again; none: the game exited). The
-        loop hears of it when they, or their titles, changed"""
-        with self.holding:
-            self.holders, self.holders_kept = set(apps), None
-            self.apply_link()
-
-    def held_by(self):
-        """the apps that keep the link a session always now (link_mode auto), [{id, title}] by id (title: as kit.apps
-        or its declaration said it, else the id); [] with link_mode always"""
-        with self.holding:
-            apps = sorted(self.holders) if self.link_mode == "auto" else []
-        return [dict(id=app, title=self.app_titles.get(app) or app) for app in apps]
-
     def game_gone(self):
         """(worker thread) the game process exited, or another one runs now: which WuxianKit the next one runs is not
         known. The apps that held the link hold it on (their extensions run on, and WuxianKit opens them again): the next
         process gets its session without waiting for a doorbell no one may see (the window covered), and kit.apps,
         read once it is up, says which run (holders_are). Openings that fail HOLD_KEPT s after give them up"""
-        self.kit_seen, self.kit_missing = None, False
-        self.reconcile_owed = True            # its WuxianKit has none of the apps yet: at its link-up
+        self.kitside.game_gone()
+        self.apps.reconcile_owed = True       # its WuxianKit has none of the apps yet: at its link-up
         if not self.closed:                   # the SavedVariables of the addons removed meanwhile: they can go now
             threading.Thread(target=self.settle_made, name="wuxian-made-settle", daemon=True).start()
-        with self.holding:
-            if self.holders:
-                self.holders_kept = time.monotonic()
-                self.journal.add("INFO", "link: the game process went; the apps that held the link ("
-                                 + ", ".join(sorted(self.holders)) + ") hold it on until the game says which run")
+        self.linkctl.game_gone()
 
     def link_word(self):
         """(any thread) how the link to the game is now: "online" (frames come), "standby" (a call opens a session) or
@@ -647,12 +618,6 @@ class Service:
         if hasattr(comp, "link_state"):
             return comp.link_state()
         return "online" if getattr(comp, "link_up", False) else "offline"
-
-    def set_activity(self, app, activity):
-        """the reactions told an app's activity now (quiet, normal, lively; None or another value: not known,
-        forgotten)"""
-        if isinstance(app, str):
-            self.reactor.set_activity(app, activity if isinstance(activity, str) else None)
 
     def fail_pending(self, text):
         """(any thread) whoever waits for a job's result hears link_down with text now"""
@@ -671,12 +636,7 @@ class Service:
         at their timeout (the Companion's note has put the text in the journal already). Apps kept holding the link
         across a game process (game_gone) let go of it once that is HOLD_KEPT s ago"""
         self.fail_pending(text)
-        with self.holding:
-            if self.holders_kept is not None and time.monotonic() - self.holders_kept >= HOLD_KEPT:
-                self.journal.add("INFO", "link: the game has not said for a while which apps run: the ones that held "
-                                         "the link before let go of it")
-                self.holders, self.holders_kept = set(), None
-                self.apply_link()
+        self.linkctl.open_failed()
 
     def link_bye(self, why):
         """(worker thread) the player ended the session (/wb hide, "hide") or turned the link off ("off")"""
@@ -748,19 +708,19 @@ class Service:
                                      if comp.slot is not None and hasattr(comp, "slots_hours") else None))
             watch = sorted(str(p) for p in list(comp.watched))      # the worker thread may change it meanwhile
             reload_pending = comp.reload_pending()
-        link["mode"] = self.link_mode
-        link["held_by"] = self.held_by()          # auto: the apps that keep the session always, [{id, title}]
+        link["mode"] = self.linkctl.link_mode
+        link["held_by"] = self.linkctl.held_by()          # auto: the apps that keep the session always, [{id, title}]
         exe, args = mcp_command()                     # what starts `wuxian mcp` here; the ui's 接入 page shows it
         return dict(daemon=dict(version=self.version, pid=os.getpid(), uptime=round(time.time() - self.started, 1),
                                 mode=self.mode, extension_approval=self.extension_approval,
                                 started=round(self.started, 3), url=self.url,
                                 command=[exe, *args[:-1]], isolated=isolated()),
                     game=w.game_status(), link=link, watch=watch, reload_pending=reload_pending, mcp_url=self.mcp_url,
-                    kit=self.kit_status(),
+                    kit=self.kitside.kit_status(),
                     addons_dir=str(w.addons) if w.addons else None,
                     update=self.updater.status() if self.updater is not None else None,
                     content=self.content.status() if self.content is not None else None,
-                    addons_update=self.addons_pending, versions=await asyncio.to_thread(self.versions))
+                    addons_update=self.addons_pending, versions=await asyncio.to_thread(self.version_report.versions))
 
     async def apidocs(self, q=None, kind=None, limit=20, name=None, manual=None, call=None, lang=None, systems=False,
                       system=None, offset=0):
@@ -869,7 +829,7 @@ class Service:
             return text
         if not self.can_pour():
             said = f"{what}: its answer is longer than one piece, which the WoWBridge in the game cannot bring back"
-            hint = await self.version_hint("wowbridge")
+            hint = await self.version_report.version_hint("wowbridge")
             raise ApiError(409, "addon_outdated", compat.hinted(said, hint) if hint else said + " (it is too old)")
         return text + (await self.pour(key, kept, self.ui_session(), timeout_ms, what)).decode("utf-8", "replace")
 
@@ -889,125 +849,6 @@ class Service:
         return has if isinstance(has, str) and has else None
 
     # --- versions (compat.py): what runs, what is installed, what is needed, and the one step to take first ----------
-
-    def versions_snapshot(self, light=False):
-        """(compat.judge's input) what the daemon knows now: this program and its update feed (its latest, and the
-        updater's state: what update_app's text tells the player to click), WoWBridge (its HELLO
-        against its .toc), WuxianKit (kit_seen against its .toc; its floor: the running one's manifest's, else its
-        .toc's X-WuxianKit-Floor), the extension addons the game's WuxianKit reports
-        (their rows' toc / needs / unmet, WuxianKit 0.10.0 on; only from the manifest of the WuxianKit this game process
-        runs), the catalog's addons, the local extensions and the agents' MCP servers (light: none of these three, for
-        an error's hint of WoWBridge). Reads .toc files (compat.toc_facts keeps them till they change): call it off
-        the loop"""
-        addons = self.game_addons_known()
-        up = self.updater.status() if self.updater is not None else {}
-        folders = {}
-
-        def look(name, running=None):
-            key = name.lower()
-            if key not in folders:
-                facts = compat.toc_facts(Path(addons) / name) if addons and extensions.FOLDER.match(name) else None
-                folders[key] = (name, dict(there=facts is not None, installed=(facts or {}).get("version"),
-                                           running=None, needs=(facts or {}).get("needs") or {},
-                                           title=(facts or {}).get("title"),
-                                           extension=bool((facts or {}).get("extension"))))
-                if key == compat.KIT.lower():
-                    folders[key][1]["floor"] = (facts or {}).get("floor")
-            f = folders[key][1]
-            if f["running"] is None and isinstance(running, str) and running:
-                f["running"] = running
-            return f
-
-        look(compat.BRIDGE, self.bridge_running())
-        kit = look(compat.KIT, self.kit_seen)
-        found = []                           # the extension addons the game's WuxianKit reports
-        manifest = self.kit_manifest_known() if self.kit_seen else None
-        if isinstance(manifest, dict) and manifest.get("kit") == self.kit_seen:
-            kit["floor"] = compat.needs_version(manifest.get("floor"))   # the running one's (None: it has none)
-            for row in manifest.get("extensions") or []:
-                folder = row.get("addon") if isinstance(row, dict) else None
-                if not isinstance(folder, str) or not folder or folder.lower() == compat.KIT.lower():
-                    continue
-                f = look(folder, row.get("toc"))
-                if not f["there"] and not f["needs"]:
-                    f["needs"] = compat.clean_needs(row.get("needs"))
-                for u in row.get("unmet") or []:              # what the game read of the folders it needs
-                    if isinstance(u, dict) and isinstance(u.get("name"), str) and u["name"].lower() != compat.WORKSHOP:
-                        look(u["name"], u.get("has"))
-                if folder not in found:
-                    found.append(folder)
-        catalog, local = [], []
-        if not light:
-            catalog = [dict(id=e["id"], folder=e["folder"], version=e["version"], title=e.get("title"),
-                            needs=compat.needs_of(e)) for e in self.ext_catalog.addons]
-            for e in catalog:
-                look(e["folder"])
-            local = self.versions_local_rows()
-            for x in local:
-                for folder in x["addons"]:
-                    look(folder)
-        for _, f in list(folders.values()):                   # the folders that are needed: what is there of them
-            for name in list(f["needs"]):
-                if name.lower() != compat.WORKSHOP:
-                    look(name)
-        return dict(app=dict(version=self.version, latest=(up or {}).get("latest"), update=(up or {}).get("state")),
-                    kit_needs=KIT_NEEDS,
-                    folders=dict(folders.values()), catalog=catalog, extensions=found, local=local,
-                    agents=None if light else self.agents_seen())
-
-    def agents_seen(self):
-        """{seen, stale}: the agents of the MCP servers that serve them now, and how many of the stdio ones run older
-        code than this program (as access_row says stale)"""
-        stale = seen = 0
-        now = time.time()
-        for record in list(self.mcp_reports.values()):
-            if now - record.get("seen", now) > self.MCP_GONE:
-                continue
-            seen += max(1, len(record.get("agents") or []))
-            older = compat.compare(record.get("version"), self.version)
-            if record.get("version") is None or (older is not None and older < 0) or record.get("source_changed"):
-                stale += 1
-        presence = getattr(self.local_mcp, "presence", None)
-        if presence is not None:
-            try:
-                seen += len(presence.view())
-            except Exception:
-                pass
-        return dict(seen=seen, stale=stale)
-
-    def versions_local_rows(self):
-        """the local extensions as versions_snapshot needs them: [{id, title, version, requires, addons}]
-        (Host.version_rows: a light read of their manifests), kept till they change (local_changed) or LOCAL_KEPT s at
-        most"""
-        kept = self.versions_local
-        if kept is not None and 0 <= time.monotonic() - kept[0] < LOCAL_KEPT:
-            return kept[1]
-        try:
-            out = self.local.version_rows()   # the manifests alone, not Host.rows() (no game side, no checks)
-        except Exception:                     # (an extensions.json that cannot be read: its own error says so)
-            out = []
-        self.versions_local = (time.monotonic(), out)
-        return out
-
-    def versions(self, focus=None, light=False):
-        """status's versions: compat.judge over versions_snapshot (blocking: it reads .toc files). focus: one item's
-        step alone in next"""
-        try:
-            report = compat.judge(self.versions_snapshot(light=light), focus)
-        except Exception as e:                # never status's failure: said in the journal (once), the report empty
-            said = f"versions: {type(e).__name__}: {e}"
-            if said != self.versions_failed:
-                self.versions_failed = said
-                self.journal.add("INFO", said)
-            return dict(next=None, items=[])
-        self.versions_failed = None
-        return report
-
-    async def version_hint(self, item):
-        """the judge's sentence for one item ("wowbridge"): what a version-related error about it ends with; None
-        while that item is fine. Off the loop: the judge reads .toc files"""
-        step = (await asyncio.to_thread(self.versions, item, True))["next"]
-        return step["text"] if step else None
 
     def link_is_up(self):
         return getattr(getattr(self.worker, "comp", None), "link_up", False)
@@ -1342,7 +1183,7 @@ class Service:
             if e.code != "probe_failed":
                 raise
             self.journal.add("INFO", f"call {addon}.{name}: failed: {e.message.splitlines()[0][:200]}", addon=addon)
-            raise ApiError(400, "call_failed", compat.hinted(e.message, await self.version_hint("wowbridge"))) from None
+            raise ApiError(400, "call_failed", compat.hinted(e.message, await self.version_report.version_hint("wowbridge"))) from None
         self.journal.add("INFO", f"call {addon}.{name}: ok in {time.time() - t0:.1f} s", addon=addon)
         return dict(addon=addon, name=name, ok=True, result=data.get("result") if isinstance(data, dict) else None)
 
@@ -1571,341 +1412,9 @@ class Service:
     CATALOG_AGE = 600                         # seconds a catalog read stands before the page's next look reads it again
                                               # (and between two of the daemon's own reads: catalog_check)
 
-    def catalog_check(self):
-        """(the background reads, Scheduler: every CATALOG_AGE) the extension catalog read again unless a look of the
-        page did that in the last half of CATALOG_AGE; what was read before stands when it fails. The version report
-        follows at once (versions_snapshot reads the catalog in memory)"""
-        cat = self.ext_catalog
-        if cat.checked is None or not 0 <= time.time() - cat.checked < self.CATALOG_AGE / 2:
-            cat.refresh()
-
-    async def extensions(self, refresh=False):
-        """the extension catalog's addons and what the game folder holds of each: {catalog: {url, updated, checked,
-        error}, addons: [the catalog's entry with there, installed (its .toc's version), state, missing (the folders
-        it needs that are not there) and, for needs_app / needs_kit, gate (install_gate's {code, text, unmet} or
-        None)], addons_dir, app, detected}. detected: the addons in the game's AddOns that give
-        WuxianKit an extension and that neither the catalog lists nor a local extension put there, read from the
-        folder (the game need not run): [their summary (local/summary.py of_addon) with official: the extension is
-        one of WuxianKit's own]"""
-        cat = self.ext_catalog
-        if refresh or cat.checked is None or time.time() - cat.checked > self.CATALOG_AGE:
-            await asyncio.to_thread(cat.refresh)
-        try:
-            addons = self.addons_dir()
-        except ApiError:
-            addons = None
-
-        def look():
-            out, kit, snap = [], self.kit_judged(addons), None
-            for e in cat.addons:
-                there, version = extensions.installed(addons, e["folder"]) if addons else (False, None)
-                row = dict(e, there=there, installed=version, state=extensions.state_of(e, there, version, kit),
-                           missing=extensions.missing(addons, e) if addons else [])
-                if row["state"] in ("needs_app", "needs_kit") and compat.needs_of(e):   # the install gate's verdict
-                    snap = snap or self.versions_snapshot()
-                    row["gate"] = compat.install_gate(snap, e)
-                out.append(row)
-            return out
-
-        def found():
-            if not addons:
-                return []
-            return local_summary.detected(addons, skip=[e["folder"] for e in cat.addons],
-                                          official=local_manifest.kit_extensions())
-        return dict(catalog=cat.status(), addons=await asyncio.to_thread(look), addons_dir=str(addons) if addons else None,
-                    app=extensions.app_version(), detected=await asyncio.to_thread(found))
-
-    async def extension(self, action, ext_id):
-        """install (an update too) or remove an addon of the catalog: {action, result, addon (as extensions() lists it)}.
-        An install downloads the catalog's zip and checks it before anything in the game folder changes"""
-        if action not in ("install", "remove"):
-            raise ApiError(400, "bad_request", "action: install or remove")
-        if not isinstance(ext_id, str) or not ext_id:
-            raise ApiError(400, "bad_request", "id: an addon of the extension catalog")
-        cat = self.ext_catalog
-        entry = cat.get(ext_id) if cat.checked is not None else None   # only kept on disk (load): read it first
-        if entry is None:
-            await asyncio.to_thread(cat.refresh)
-            entry = cat.get(ext_id)
-        if entry is None:
-            raise ApiError(404, "no_such_extension", f"{ext_id!r} is not in the extension catalog")
-        addons = self.addons_dir()
-        if action == "install":
-            gate = await asyncio.to_thread(self.install_gate, entry)
-            if gate is not None:                  # needs_app: a newer 无限工坊 first; needs_kit: a newer WuxianKit
-                raise ApiError(409, gate["code"], gate["text"], unmet=gate["unmet"])
-            if extensions.state_of(entry, False, None) == "needs_app":      # a min_app the judge cannot read
-                raise ApiError(409, "needs_app", f"{entry['id']} {entry['version']} needs 无限工坊 {entry['min_app']} or later")
-            need = extensions.missing(addons, entry)
-            if need:
-                raise ApiError(409, "needs_addons", f"{entry['id']} needs {', '.join(need)} in the game first")
-            try:
-                raw = await asyncio.to_thread(cat.download, entry)
-            except (OSError, ValueError, extensions.CatalogError) as e:
-                raise ApiError(502, "download_failed", str(e) or type(e).__name__) from None
-            from ..installer.addons import client_interface
-            interface = client_interface(addons.parent.parent)[1]
-            work = (extensions.install, addons, entry, raw, interface)
-        else:
-            work = (extensions.remove, addons, entry)
-        try:
-            result = await asyncio.to_thread(*work)
-        except extensions.NotKept as e:
-            raise ApiError(409, "folder_not_kept", str(e)) from None
-        except extensions.CatalogError as e:
-            raise ApiError(422, "bad_package", str(e)) from None
-        except OSError as e:
-            raise ApiError(500, "extension_failed", f"{type(e).__name__}: {e}") from None
-        if action == "remove" and result.get("removed") and entry["folder"] == "WuxianKit":
-            from ..mcp.kit import forget_cached
-            forget_cached()                        # its tools go with it, in every agent's session
-        if entry["folder"] == "WuxianKit":
-            self.kit_changed()
-        self.versions_local = None
-        self.journal.add("INFO", f"extension {entry['id']}: {action} {entry['version'] if action == 'install' else ''}"
-                                 f" ({entry['folder']}, kept #{result.get('kept')})")
-        listing = await self.extensions()
-        return dict(action=action, result=result, addon=next((a for a in listing["addons"] if a["id"] == ext_id), None))
-
-    def kit_judged(self, addons=None):
-        """the WuxianKit a catalog entry's needs are judged by: the newer of the one this game process runs and the one
-        installed (an update in place counts: the game loads both at its next start), a development build of either
-        when there is one (compat.gate_has: not judged); None: neither known"""
-        if addons is None:
-            addons = self.game_addons_known()
-        installed = extensions.installed(addons, compat.KIT)[1] if addons else None
-        return compat.gate_has(self.kit_seen, installed)
-
-    def install_gate(self, entry):
-        """(blocking) whether the catalog entry may be installed: None, or compat.install_gate's {code, text, unmet}"""
-        if compat.needs_of(entry) == {}:
-            return None
-        return compat.install_gate(self.versions_snapshot(), entry)
-
     # --- Agent 接入 (the 扩展 page): WuxianKit's tools as agents get them, and the MCP servers that serve agents ----------
 
     MCP_GONE = 75                             # seconds without a report before a stdio server counts as gone (it reports every 20)
-
-    @staticmethod
-    def number(v):
-        return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
-
-    @staticmethod
-    def word(v):
-        return v if isinstance(v, str) else None
-
-    def report_agent(self, a):
-        """one agent of a report, as far as it is what Presence makes (anything else left out)"""
-        c = a.get("client") if isinstance(a.get("client"), dict) else None
-        client = {"name": c["name"], "version": self.word(c.get("version"))} if c and self.word(c.get("name")) else None
-        calls, tools = self.number(a.get("calls")), self.number(a.get("tools"))
-        return dict(client=client, protocol=self.word(a.get("protocol")), first=self.number(a.get("first")),
-                    last=self.number(a.get("last")), listed=self.number(a.get("listed")), calls=int(calls or 0),
-                    tools=int(tools) if tools is not None else None, revision=self.word(a.get("revision")))
-
-    def mcp_report(self, body):
-        """a stdio MCP server's report (mcp.server.report): kept by its pid until it has been silent MCP_GONE seconds;
-        what is not of the report's shape is left out"""
-        if not isinstance(body, dict) or not isinstance(body.get("pid"), int) or isinstance(body.get("pid"), bool):
-            raise ApiError(400, "bad_request", "pid: the MCP server's process id")
-        agents = body.get("agents")
-        if agents is not None and not isinstance(agents, list):
-            raise ApiError(400, "bad_request", "agents: a list")
-        kit = body.get("kit") if isinstance(body.get("kit"), dict) else None
-        tools = self.number((kit or {}).get("tools"))
-        record = dict(pid=body["pid"], version=self.word(body.get("version")), started=self.number(body.get("started")),
-                      source_changed=body.get("source_changed") is True,
-                      agents=[self.report_agent(a) for a in agents or [] if isinstance(a, dict)][:20],
-                      kit=None if kit is None else dict(tools=int(tools or 0), revision=self.word(kit.get("revision"))),
-                      seen=time.time())
-        self.mcp_reports[record["pid"]] = record
-        self.forget_silent()
-        return dict(ok=True)
-
-    def forget_silent(self):
-        now = time.time()
-        for pid, record in list(self.mcp_reports.items()):
-            if now - record["seen"] > self.MCP_GONE:
-                self.mcp_reports.pop(pid, None)
-
-    def kit_views(self):
-        """the views of the game's WuxianKit the daemon keeps: its own /mcp's (shared with the 扩展 page)"""
-        kit = getattr(self.local_mcp, "kit_tools", None)
-        return [k for k in (kit, self.kit_view) if k is not None]
-
-    def kit_changed(self):
-        """(any thread) WuxianKit may be another now (a new UI session, an install or a removal): the views ask the
-        game again at their next look"""
-        for kit in self.kit_views():
-            kit.stale = True
-
-    async def agent_access(self, refresh=False):
-        """{kit: the game's WuxianKit as the agents' tools come from it (None: none, or never seen), kit_state (running;
-        cached: the game away, the last one kept; absent: not in the AddOns folder; stopped: installed but not running;
-        unknown: the game away and none seen), kit_addon: what the game folder holds of it ({there, version}; None: no game
-        folder), servers: the MCP servers that serve agents now, a row per agent, each with its state against this program
-        and that kit}. The kit is /mcp's own view of it (the page's own when there is no /mcp): read from the game when it
-        is online, else the manifest kept on disk. An extension's tools are its capabilities'; wk_docs, wk_wait and
-        wk_propose go with WuxianKit's own (kit). Asked before /mcp is built, it has it built now and waits: its view of the
-        kit is the one to use, and the mcp package is not imported on this loop. While the link stands by the game is
-        not asked (the page asks every 20 s, and each ask from standby opens a session): what the view knows answers,
-        until refresh (the player's 刷新) or a session that is open anyway"""
-        from ..mcp import kit as kit_tools
-        view = await self.page_kit()
-        if refresh:
-            view.stale = True
-        asked = refresh or self.link_word() != "standby"
-        await view.current(wait=True, ask=asked)
-        try:
-            addons = self.addons_dir()
-        except ApiError:
-            addons = None
-        kit_addon = None
-        if addons is not None:                               # installed but not running: disabled, or a restart away
-            there, version = await asyncio.to_thread(extensions.installed, addons, kit_tools.ADDON)
-            kit_addon = dict(there=there, version=version)
-        manifest, kit = view.manifest, None
-        if manifest:
-            exts, names = [], set(view.ids.values())
-            for eid, ext in view.exts.items():               # the view's: what it could read of the manifest
-                caps = [c for c in ext.get("capabilities") or [] if isinstance(c, dict) and c.get("id") in names]
-                exts.append(dict(id=eid, title=kit_tools.text(ext.get("title")) or None, version=self.word(ext.get("version")),
-                                 addon=self.word(ext.get("addon")), builtin=bool(ext.get("builtin")),
-                                 state=self.word(ext.get("state")),
-                                 tools=[dict(name=kit_tools.tool_name(c["id"]), cap=c["id"], kind=c.get("kind"),
-                                             label=kit_tools.kind_label(c)[0], title=kit_tools.text(c.get("title")) or None)
-                                        for c in caps]))
-            general = [dict(name=t.name, cap=None, kind=None, label="Proposal" if t.name == kit_tools.PROPOSE.name else "Read",
-                            title=t.title) for t in view.tools if t.name not in view.ids]
-            own = next((e for e in exts if e["id"] == "kit"), None)
-            if own is None:
-                own = dict(id="kit", title=None, version=self.word(manifest.get("kit")), addon=None, builtin=True,
-                           state="on", tools=[])
-                exts.insert(0, own)
-            own["tools"] += general
-            kit = dict(version=self.word(manifest.get("kit")), protocol=manifest.get("protocol"),
-                       revision=self.word(manifest.get("revision")), language=self.word(manifest.get("language")),
-                       tools=len(view.tools), extensions=exts, source="cache" if view.away or view.checked is None else "game",
-                       newer=bool(kit_tools.newer(manifest)))
-        if kit is not None:
-            kit_state = "cached" if kit["source"] == "cache" else "running"
-        elif view.away or (not asked and view.checked is None and (kit_addon or {}).get("there")):
-            kit_state = "unknown"                            # (standing by, never asked: not known whether it runs)
-        else:
-            kit_state = "stopped" if kit_addon and kit_addon["there"] else "absent"
-        self.forget_silent()
-        rows = []
-        for record in list(self.mcp_reports.values()):
-            for agent in record["agents"] or [None]:          # a process no agent has talked to yet: one row
-                rows.append(self.access_row("stdio", record, agent, kit))
-        local = self.local_mcp
-        if local is not None and getattr(local, "presence", None) is not None:
-            record = dict(pid=os.getpid(), version=self.version, started=round(self.started), source_changed=False)
-            for agent in local.presence.view():
-                rows.append(self.access_row("http", record, agent, kit))
-        rows.sort(key=lambda r: -(r["last"] or 0))
-        return dict(kit=kit, kit_state=kit_state, kit_addon=kit_addon, servers=rows, program=self.version, now=time.time())
-
-    async def page_kit(self):
-        """the view of the game's WuxianKit the pages read: /mcp's own (had built now when it is not yet: its view is the
-        one to use, and the mcp package is not imported on this loop), else one of the pages' own"""
-        lazy = self.mcp_lazy
-        if lazy is not None and not lazy.built.is_set():
-            lazy.wanted.set()
-            await lazy.built.wait()
-        from ..mcp import kit as kit_tools
-        view = getattr(self.local_mcp, "kit_tools", None)
-        if view is None:
-            if self.kit_view is None:
-                self.kit_view = kit_tools.KitTools(self)
-            view = self.kit_view
-        return view
-
-    async def kit_read(self, name, args=None):
-        """a read of WuxianKit for the pages (neither counted nor listed in the game): its result"""
-        cached = name in ("kit.revision", "kit.manifest")       # (what the kit cache answers: asked without most)
-        ms = KIT_LONG_MS if name == "kit.manifest" else KIT_CALL_MS   # (a manifest is some 56 KB: 11 s at p50)
-        answer = await self.call_exposed(KIT, name, args, ms, shared=True, **({} if cached else {"most": KIT_MOST}))
-        return (answer or {}).get("result")
-
-    async def kit_apps(self, refresh=False):
-        """WuxianKit's apps for the 接入 Agent page: {online, apps: [{id, title, by, addon, temp (a temporary app: an
-        agent's, not remembered), prompt, start (the line that hands the app to an agent; None: it has no prompt, or a
-        WuxianKit before it), on, blocked (why it cannot start while off), extension {id, title, on} | None, skill
-        {name, title, description, needs, mcp} | None}]}. online: the game's WuxianKit answered kit.apps; else the apps
-        of the manifest kept on disk (none without one), on and blocked None. blocked comes from kit.apps (WuxianKit
-        0.6), never from kit.app.status: that is the agent's
-        heartbeat and would keep the app alive. The skill is the one the app's prompt names in the app's docs folder
-        (the manifest says it, kit.apps does not), else the one wk_docs gives by that name; the extension, the app's
-        own as kit.apps and the manifest say it. While the link stands by the game is not asked (as agent_access): the
-        rows the last round read in this UI session answer, their on as kit.app events said it since, until refresh"""
-        from ..mcp import kit as kit_tools
-        view = await self.page_kit()
-        if refresh:
-            view.stale = True
-        asked = refresh or self.link_word() != "standby"
-        manifest = await view.current(wait=True, ask=asked)
-        live = None
-        seen = self.apps_seen
-        if manifest and not asked and seen is not None and seen[0] == self.ui_session():
-            live = copy.deepcopy(seen[1])
-        elif manifest and not view.away and asked:
-            try:
-                live = await self.kit_read("kit.apps")
-            except ApiError:                                 # the game away, or it runs no WuxianKit
-                live = None
-            if not isinstance(live, list):
-                live = None
-        known = {a["id"]: a for a in kit_tools.apps_of(manifest)}
-        rows = kit_tools.apps_of({"apps": live}) if live is not None else list(known.values())
-        states = {a.get("id"): a for a in live or [] if isinstance(a, dict)}
-        skills = await view.skills() if manifest else []
-        out = []
-        for a in rows:
-            kept = known.get(a["id"]) or {}
-            state = states.get(a["id"]) or {}
-            on = state.get("on") if isinstance(state.get("on"), bool) else None
-            blocked = state.get("blocked") if isinstance(state.get("blocked"), str) else None
-            eid, docs = a["extension"] or kept.get("extension"), a["docs"] or kept.get("docs")
-            skill = None
-            if a["prompt"]:
-                skill = (next((s for s in skills if docs and s["docs"] == docs and s["name"] == a["prompt"]), None)
-                         or next((s for s in skills if s["prompt"] == a["prompt"]), None))
-            ext = view.exts.get(eid) if eid else None
-            start = a["start"] or kept.get("start")
-            out.append(dict(id=a["id"], title=a["title"], by=self.word(a["by"]), addon=a["addon"], temp=a["temp"], prompt=a["prompt"], start=start, on=on, blocked=blocked,
-                            extension=None if ext is None else dict(
-                                id=ext.get("id"), title=kit_tools.text(ext.get("title")) or ext.get("id"),
-                                on=ext.get("state") == "on"),
-                            skill=None if skill is None else dict(
-                                name=skill["prompt"], title=skill["title"], description=skill["description"],
-                                needs=list(skill["needs"]), mcp=[dict(m) for m in skill["mcp"]])))
-        return dict(online=live is not None, apps=out)
-
-    def access_row(self, kind, record, agent, kit):
-        """one agent of an MCP server (a Presence record; None: a server no agent has talked to yet), and its state: stale
-        (the server runs older code than this program: restart the agent's session), unlisted (it has not asked for the
-        tools yet), no_kit (the tools it got have no wk_ ones though the game has WuxianKit), behind (they came from
-        another manifest, or the game runs no WuxianKit any more: an agent that hears of list changes lists them again on
-        its own, others need a restart), current. What it got is its last tool list"""
-        from ..mcp.server import version_key
-        agent = agent or {}
-        got = dict(tools=agent.get("tools"), revision=agent.get("revision")) if agent.get("listed") else None
-        if version_key(record.get("version")) < version_key(self.version) or record.get("source_changed"):
-            state = "stale"
-        elif got is None:
-            state = "unlisted"
-        elif kit is not None and not kit["newer"] and not got.get("tools"):
-            state = "no_kit"
-        elif got.get("revision") != kit["revision"] if kit is not None else got.get("tools"):
-            state = "behind"
-        else:
-            state = "current"
-        client = agent.get("client") if isinstance(agent.get("client"), dict) else None
-        return dict(kind=kind, pid=record.get("pid"), version=record.get("version"), started=record.get("started"),
-                    client=client, protocol=agent.get("protocol"), first=agent.get("first"), last=agent.get("last"),
-                    calls=agent.get("calls") or 0, listed=agent.get("listed"), tools=(got or {}).get("tools"),
-                    revision=(got or {}).get("revision"), state=state)
 
     # --- local extensions (local/host.py) and reactions (local/reactions.py) -----------------------------------------
 
@@ -1921,12 +1430,6 @@ class Service:
             coro.close()
             return None
 
-    def app_seen_on(self, app, on):
-        """(the loop) a kit.app event: the rows kit_apps answers with while standing by say it"""
-        for row in self.apps_seen[1] if self.apps_seen is not None else ():
-            if row.get("id") == app:
-                row["on"] = on
-
     def later(self, fn, *args):
         """(any thread) fn(*args) on the server's loop, in the order asked; dropped when there is none"""
         loop = self.loop
@@ -1940,21 +1443,11 @@ class Service:
     def link_came_up(self, sid):
         """(worker thread) the game can be told things again and no kit.ready says so: this program started while
         the game ran on, the game was covered, minimized or behind a loading screen, or a session opened from
-        standby. The local extensions' apps are reconciled when a round is owed (reconcile_owed: this program's
-        first, another game process or UI session, what was added, removed or turned off meanwhile), in another UI
-        session than the last round's, or RECONCILE_STALE s after it; else the drive only hears that the link is
-        up (it reads an app's status when that is not fresh), and WuxianKit's window is told the extensions' list
-        when it is another (a process that started or stopped meanwhile: no call else). 12-03 to 12-05 a round in each of some 1,200
-        sessions from standby: kit.apps, a kit.app.describe of each app, each session longer for it. The reactions'
-        temporary app is made what was asked of it meanwhile. After a login or a reload this comes first and
-        kit.ready does it again"""
-        last = self.reconciled
-        if self.reconcile_owed or last is None or last[0] != sid or time.monotonic() - last[1] >= RECONCILE_STALE:
-            self.soon(self.reconcile_local_apps())
-        else:
-            self.soon(self.drive_sync("up"))
-            self.roster_again()
-        self.soon(self.reactions_hear_again(owed=True))
+        standby. The local extensions' apps are reconciled when a round is owed, else the drive hears the link is up
+        (LocalApps.came_up); the reactions' temporary app is made what was asked of it meanwhile. After a login or a
+        reload this comes first and kit.ready does it again"""
+        self.apps.came_up(sid)
+        self.soon(self.localext.reactions_hear_again(owed=True))
 
     def kit_event(self, topic, data):
         """(any thread) WuxianKit's events for the local side: kit.ready (a login or a reload: it says its version;
@@ -1964,628 +1457,45 @@ class Service:
         go, it lets go of the link), kit.option (an app's activity changed: to the reactions), kit.local.option (the
         player changed a local extension's option in the /wk window: local_option). The wakes of the apps (app.<id>)
         and kit.app also go to the drive: those of an app a local extension's program drives are its to feed"""
+        apps = self.apps
         if isinstance(topic, str) and (topic == "kit.app" or topic.startswith("app.")) and isinstance(data, dict):
             self.later(self.drive.heard, topic, data)
         if topic == "kit.ready":
-            version = data.get("version") if isinstance(data, dict) else None
-            self.kit_seen = version if isinstance(version, str) and version else None
-            self.kit_missing = False
-            self.kit_heard += 1
-            self.reactions_open = False
-            self.soon(self.reconcile_local_apps(ready=True))
-            self.soon(self.reactions_hear_again())
+            self.kitside.ready(data)
+            self.localext.reactions_open = False
+            self.soon(apps.reconcile_local_apps(ready=True))
+            self.soon(self.localext.reactions_hear_again())
         elif topic == f"app.{REACTIONS_APP}" and isinstance(data, dict) and isinstance(data.get("items"), list):
             for item in data["items"]:
                 if isinstance(item, dict):
                     self.soon(self.reactor.item(item))
         elif topic == "kit.app" and isinstance(data, dict) and isinstance(data.get("app"), str) \
                 and isinstance(data.get("on"), bool):
-            self.later(self.app_seen_on, data["app"], data["on"])
+            self.later(apps.app_seen_on, data["app"], data["on"])
             if data["app"] != REACTIONS_APP:
-                self.soon(self.app_runs(data["app"], data["on"], link=data.get("link"), pace=data.get("pace")))
+                self.soon(apps.app_runs(data["app"], data["on"], link=data.get("link"), pace=data.get("pace")))
             elif not data["on"]:
-                self.reactions_open = False
+                self.localext.reactions_open = False
         elif topic == "kit.option" and isinstance(data, dict) and isinstance(data.get("app"), str) \
                 and data.get("name") == "activity":
-            self.soon(self.app_paced(data["app"], data.get("value")))
+            self.soon(apps.app_paced(data["app"], data.get("value")))
         elif topic == "kit.local.option" and isinstance(data, dict):
-            self.soon(self.local_option(data))
+            self.soon(apps.local_option(data))
         elif topic == "kit.dropped" and isinstance(data, dict) and isinstance(data.get("topics"), dict) \
                 and any(isinstance(t, str) and t.startswith("kit.app") for t in data["topics"]):
-            self.reconcile_owed = True        # an app's start or stop not heard: kit.apps now, or at the next link-up
+            apps.reconcile_owed = True        # an app's start or stop not heard: kit.apps now, or at the next link-up
             if self.link_is_up():
-                self.soon(self.reconcile_local_apps())
-
-    # the WuxianKit in the game: which one runs, and whether it is one the local side works with
-
-    def kit_outdated(self):
-        """{needs, has} while the WuxianKit this game process runs is older than KIT_NEEDS (status's kit.outdated:
-        the App says so and offers the update), else None: none seen in this game process, one that is new enough,
-        or a version that is no row of numbers (a development build: not judged)"""
-        has = self.kit_seen
-        if local_manifest.unmet({"kit": KIT_NEEDS}, kit=has):
-            return dict(needs=KIT_NEEDS, has=has)
-        return None
-
-    def kit_status(self):
-        """status's kit: {version: of the WuxianKit this game process runs, None while none was seen}, and, only
-        while that one is too old, outdated: {needs, has}"""
-        old = self.kit_outdated()
-        return dict(version=self.kit_seen, **({"outdated": old} if old else {}))
-
-    async def kit_asked(self):
-        """(reconcile_local_apps) the version of the WuxianKit in the game when no kit.ready of this game process
-        said it (this program started while the game ran on): its manifest's, the one known when its revision is
-        still the game's, else read from the game; kept as kit_seen. None: no WuxianKit answers (kit_missing: the
-        game said it runs none: not installed, disabled, or loaded before WoWBridge)"""
-        if self.kit_seen is not None:
-            return self.kit_seen
-        heard = self.kit_heard
-        try:
-            said = await self.kit_read("kit.revision")
-            self.kit_missing = False
-            revision = said.get("revision") if isinstance(said, dict) else None
-            manifest = self.kit_manifest_known()
-            if not (isinstance(manifest, dict) and revision is not None and manifest.get("revision") == revision):
-                manifest = await self.kit_read("kit.manifest")
-        except ApiError as e:
-            if e.code == "call_failed" and NO_KIT in str(e.message or "") and self.kit_heard == heard:
-                self.kit_missing = True
-            return self.kit_seen
-        if self.kit_heard != heard:           # a kit.ready came meanwhile: its word is the later one
-            return self.kit_seen
-        version = manifest.get("kit") if isinstance(manifest, dict) else None
-        self.kit_seen = version if isinstance(version, str) and version else None
-        return self.kit_seen
-
-    # the apps the extensions' own programs drive (local/drive.py)
-
-    async def drive_kit(self, name, args):
-        """(the drive) a call of the game's WuxianKit: its result. ApiError as call_exposed raises it; drive.Absent
-        when the game runs no WuxianKit"""
-        try:
-            return ((await self.call_exposed(KIT, name, args, KIT_CALL_MS, most=KIT_MOST)) or {}).get("result")
-        except ApiError as e:
-            if e.code == "call_failed" and NO_KIT in str(e.message or ""):
-                raise local_drive.Absent() from None
-            raise
-
-    async def drive_wake(self, eid, app, wake):
-        """(the drive) a wake handed to the extension's program (Host.wake): back once it answered, however long
-        that takes; meanwhile the extension is asked ping every WAKE_PING seconds (one that does not answer is
-        hung: its app is driven no more)"""
-        fut = asyncio.wrap_future(self.local.wake(eid, app, wake))
-        fut.add_done_callback(_seen)
-        try:
-            while True:
-                done, _ = await asyncio.wait({fut}, timeout=WAKE_PING)
-                if done:
-                    return fut.result()
-                await asyncio.to_thread(self.local.ping_waiting, eid)
-        except asyncio.CancelledError:        # the app is driven no more: the extension is told cancel
-            fut.cancel()
-            raise
-
-    async def drive_sync(self, event=None, want=None):
-        """the drive told which apps to drive now: those of driver "local" whose extension's process runs
-        (Host.driven), none while the game's WuxianKit is too old. event: "ready" after a kit.ready, "up" when the
-        link is back or the apps were declared anew (the drive's tasks try again at once, and its kept reports go).
-        want: a round's declarations (app -> (extension, declaration)): the drive keeps cursors of those only"""
-        try:
-            wanted = {} if self.kit_outdated() else await asyncio.to_thread(self.local.driven)
-            self.drive.sync(wanted, event)
-            if want is not None:
-                apps = {}
-                for app, (eid, _) in want.items():
-                    apps.setdefault(eid, set()).add(app)
-                await self.drive.declared(apps)
-        except Exception as e:                # a bug: said, and the daemon goes on
-            self.journal.add("INFO", f"local extensions: the apps their programs drive could not be told: {e!r}")
-
-    def local_report(self, eid, report):
-        """(an extension's reader thread) a report of an app its program drives: to the game (the drive)"""
-        self.later(self.drive.report, eid, report)
-
-    async def declare(self, eid, decl):
-        """kit.app.declare of one app of a local extension: "ok"; None when not now (the game away, or it runs no
-        WuxianKit); else WuxianKit's refusal, journaled"""
-        if not self.link_is_up():
-            return None
-        try:
-            await self.call_exposed(KIT, "kit.app.declare", decl, KIT_CALL_MS, most=KIT_MOST)
-        except ApiError as e:
-            text = str(e.message)
-            if e.code != "call_failed" or NO_KIT in text:
-                return None
-            first = text.splitlines()[0][:300] if text else "refused"
-            self.journal.add("INFO", f"local extension {eid}: WuxianKit did not take its app {decl.get('app')}: {first}")
-            return first
-        return "ok"
-
-    async def app_described(self, app):
-        """WuxianKit's declaration of an app now as JSON (kit.app.describe: normalized); None when it has none, or
-        cannot say (the game away)"""
-        try:
-            answer = await self.call_exposed(KIT, "kit.app.describe", {"app": app}, KIT_CALL_MS, most=KIT_MOST)
-        except ApiError:
-            return None
-        result = (answer or {}).get("result")
-        if not isinstance(result, dict) or not isinstance(result.get("decl"), dict):
-            return None
-        return json.dumps(result["decl"], sort_keys=True, ensure_ascii=False)
-
-    async def tell_roster(self, ready=False, again=False, since=None):
-        """WuxianKit told the extensions added to this computer that have a local part (kit.local.set, the whole list:
-        its /wk window lists them beside the game's own, as the App's 扩展 page does, each with whether its process
-        runs, the game addons it brings, its options and their values: local/adds.py roster; the player changes the
-        boolean, number and choice ones there, kit.local.option, local_option). It keeps the list until its UI
-        reloads, so: once in each UI session (ready: its kit.ready came, it has none), and again when the list is
-        another (again: now, whether or not; since: unless it was told since the roster_sent given, the list being
-        the same). The game away, or one without WuxianKit: at the next round; a WuxianKit that refuses the list is
-        not asked again until it is another. One at a time (roster_lock): a reconcile, a change of the extensions
-        and the player's option may come together"""
-        if self.roster_lock is None:
-            self.roster_lock = asyncio.Lock()
-        async with self.roster_lock:
-            if self.kit_outdated():           # an older WuxianKit knows other fields: it is told nothing
-                return
-            if ready or (again and (since is None or self.roster_sent == since)):
-                self.roster_told = None
-            session = self.ui_session()
-            roster = await asyncio.to_thread(self.local.roster)
-            told = (session, json.dumps(roster, sort_keys=True, ensure_ascii=False))
-            if self.roster_told == told:
-                return
-            try:
-                await self.call_exposed(KIT, "kit.local.set", {"extensions": roster}, KIT_CALL_MS, most=KIT_MOST)
-            except ApiError as e:
-                text = str(e.message or "")
-                if e.code != "call_failed" or NO_KIT in text:
-                    return                    # the game went away, or runs no WuxianKit: at the next round
-                self.journal.add("INFO", "local extensions: WuxianKit did not take their list: "
-                                         + text.partition("\n")[0][:300])
-            else:
-                self.roster_sent += 1
-            self.roster_told = told
-
-    async def local_option(self, data):
-        """WuxianKit's kit.local.option {extension, name, value}: the player changed an option of a local extension in
-        the game's /wk window (only WuxianKit's core sends it; kit_event hears WuxianKit's events only). A boolean,
-        number or choice is checked and set as /api/local/set sets it (the extension, when it runs, is told all of
-        them); a text is changed in the App only, so it is refused. Either way WuxianKit is told the list once more
-        (it shows the new value until then, and the value here after): once, also when the change itself had the
-        list told (local_changed) before this got to it"""
-        eid, name = data.get("extension"), data.get("name")
-        sent = self.roster_sent
-        try:
-            await asyncio.to_thread(self.local.option_from_game, eid, name, data.get("value"))
-        except ApiError as e:
-            first = str(e.message or "").partition("\n")[0][:300]
-            self.journal.add("INFO", f"local extension {eid}: the option {name} from /wk is not taken ({e.code}): "
-                                     f"{first}")
-        else:
-            self.journal.add("INFO", f"local extension {eid}: the option {name} set from /wk")
-        await self.tell_roster(again=True, since=sent)
-
-    def roster_again(self):
-        """(any thread) the local extensions changed (their options in the App, a description, a process that
-        started or stopped): WuxianKit's /wk window told the list again when it is another, while the game is online
-        now (it is told at the next kit.ready or link-up anyway; nothing opens the link for it)"""
-        if self.ui_session() is not None and self.link_is_up() and not self.kit_missing:
-            self.soon(self.tell_roster())
-
-    async def reconcile_local_apps(self, ready=False):
-        """WuxianKit's apps of the local extensions made what the enabled extensions' manifests say, while the game is
-        online (after every kit.ready, each time the link comes up, and when an extension was added, removed, turned
-        on or off, loaded or approved; the game away: when it is back). An app WuxianKit has as a local one (kit.apps: its row's
-        local) that no enabled extension declares any more is forgotten (kit.app.forget: it stops, its declaration
-        goes, the player's options of it stay). The others are declared (kit.app.declare) when they are new or not
-        what WuxianKit has (kit.app.describe, against what it answered when it last took ours). First of all WuxianKit
-        is told the extensions themselves (tell_roster: the rows its window has for them). The reactions of
-        the apps that run are set; ready (a new UI session): those of the apps that do not run go, as when they
-        stopped (their kit.app event may have been missed). An app a program drives that runs in the game while that
-        program does not is stopped (why "extension"). Last, the drive is told which apps to keep open now
-        (drive_sync). A WuxianKit older than KIT_NEEDS is told none of it (kit_outdated), and a game that runs none
-        (kit_missing) is asked nothing more. An app that agreed in this UI session while WuxianKit's revision (its
-        manifest's hash, the apps' declarations in it) is the same is not described again (app_checked). A round
-        that did not get through (the game away, kit.apps not read) leaves one owed (reconcile_owed: link_came_up).
-        A WuxianKit that takes kit.local.sync (I3) does all of it in one call, and one more with the declarations it
-        lacks (sync_round); an older one gets the calls above. Either way kit.ready forgets what was agreed only while
-        this UI session has had no round yet: after a reload link_came_up's round comes first, and kit.ready's then
-        finds everything agreed (12-05: a reload reconciled twice, roster and every describe again)"""
-        if self.declaring is None:
-            self.declaring = asyncio.Lock()
-        try:
-            async with self.declaring:
-                self.reconcile_owed = True    # until this round gets through (one before it may have cleared it)
-                session = self.ui_session()
-                if session is None or not self.link_is_up():
-                    return
-                was = self.kit_outdated()
-                await self.kit_asked()
-                if self.kit_missing:
-                    # no WuxianKit in this game: nothing to tell it. A call of it would only be a red line, and a
-                    # notice, in the player's game (0.10.2, a player's report)
-                    await self.drive_sync()
-                    self.reconciled_in(session)
-                    return
-                old = self.kit_outdated()
-                if old:
-                    if old != was or ready:
-                        self.journal.add("INFO", f"local extensions: the game runs WuxianKit {old['has']}, older "
-                                                 f"than the {old['needs']} this 无限工坊 works with: it is told "
-                                                 f"nothing of them (no list, no apps, no reports) until it is updated")
-                    await self.drive_sync()
-                    self.reconciled_in(session)
-                    return
-                fresh = ready and (self.reconciled is None or self.reconciled[0] != session
-                                   or self.ready_session == session)    # (a second kit.ready: WuxianKit loaded anew)
-                if ready:
-                    self.ready_session = session
-                want = {}
-                for eid, decl in await asyncio.to_thread(self.local.declarations):
-                    if isinstance(decl, dict) and isinstance(decl.get("app"), str):
-                        want.setdefault(decl["app"], (eid, decl))
-                held = self.held_apps(want, await asyncio.to_thread(self.local.held_games))
-                if self.kit_syncs(session):
-                    done = await self.sync_round(session, ready, fresh, want, held)
-                    if done is not None:
-                        if done:
-                            self.reconciled_in(session)
-                        return
-                await self.tell_roster(fresh)
-                read = True
-                try:
-                    rows = await self.kit_read("kit.apps")
-                except ApiError as e:         # the game went away, or it runs no WuxianKit
-                    rows, read = None, e.code == "call_failed"
-                if isinstance(rows, list):
-                    rows = [r for r in rows if isinstance(r, dict) and isinstance(r.get("id"), str)]
-                    await self.holders_from(rows, want)
-                else:
-                    rows = []
-                await self.stop_undriven(rows, want)
-                for row in rows:
-                    if not isinstance(row.get("local"), dict) or row["id"] in want:
-                        continue
-                    try:
-                        await self.call_exposed(KIT, "kit.app.forget", {"app": row["id"]}, KIT_CALL_MS, most=KIT_MOST)
-                    except ApiError as e:
-                        first = str(e.message or "").partition("\n")[0][:300]
-                        self.journal.add("INFO", f"local extensions: WuxianKit did not forget the app {row['id']} "
-                                                 f"({e.code}): {first}")
-                    else:
-                        await self.forgotten(row["id"], row["local"].get("id"))
-                for app in [a for a in self.app_memory if a not in want]:
-                    del self.app_memory[app]
-                for app in [a for a in self.app_checked if a not in want]:
-                    del self.app_checked[app]
-                if fresh:                     # WuxianKit began anew: what it has is looked at once more
-                    self.app_checked.clear()
-                revision = await self.kit_revision() if want else None
-                agreed, declared = [], False
-                for app, (eid, decl) in want.items():
-                    if app in held:
-                        continue
-                    ours = json.dumps(decl, sort_keys=True, ensure_ascii=False, default=repr)
-                    if revision is not None and self.app_checked.get(app) == (session, revision) \
-                            and (self.app_memory.get(app) or (None,))[0] == ours:
-                        agreed.append(app)    # nothing of it changed on either side since they agreed
-                        continue
-                    self.app_checked.pop(app, None)
-                    theirs = await self.app_described(app)
-                    if theirs is not None and self.app_memory.get(app) == (ours, theirs):
-                        agreed.append(app)
-                        continue
-                    result = await self.declare(eid, decl)
-                    if result is None:
-                        return                # the game went away: at the next kit.ready
-                    self.app_memory.pop(app, None)
-                    if result == "ok":
-                        declared = True
-                        theirs = await self.app_described(app)
-                        if theirs is not None:
-                            self.app_memory[app] = (ours, theirs)
-                            agreed.append(app)
-                if declared:                  # the declarations made it another revision: the one they agree in
-                    revision = await self.kit_revision(fresh=True)
-                if revision is not None:      # the cache's manifest is looked up by the revision the round ends with
-                    self.kit_cache.said(revision)
-                if revision is not None and self.ui_session() == session:
-                    for app in agreed:
-                        self.app_checked[app] = (session, revision)
-                await self.apps_running(rows, want, ready)
-                await self.drive_sync("ready" if ready else "up", want)
-                if read:
-                    self.reconciled_in(session)
-        except Exception as e:                # a bug: said, and the daemon goes on
-            self.journal.add("INFO", f"local extensions: reconciling their apps failed: {e!r}")
-
-    def held_apps(self, want, held):
-        """the wanted apps that are not declared now: they hear their own extension's game addon, which is not loaded
-        (held: Host.held_games); said once each, and what was agreed of them forgotten"""
-        out = set()
-        for app, (eid, decl) in want.items():
-            state, names = held.get(eid) or (None, ())
-            if any(isinstance(h, str) and h.partition(":")[0] in names for h in decl.get("hear") or []):
-                if self.app_held.get(app) != state:      # said once: its row tells the player what to do
-                    self.journal.add("INFO", f"local extension {eid}: its app {app} hears its own game "
-                                             f"addon, which is not loaded ({state}): declared once it is")
-                self.app_held[app] = state
-                self.app_memory.pop(app, None)
-                self.app_checked.pop(app, None)
-                out.add(app)
-            else:
-                self.app_held.pop(app, None)
-        for app in [a for a in self.app_held if a not in want]:     # (an app no extension declares any more)
-            del self.app_held[app]
-        return out
-
-    async def stop_undriven(self, rows, want):
-        """kit.app.stop of each app a program drives that runs in the game while that program does not (it went
-        while the game could not be told)"""
-        driven = await asyncio.to_thread(self.local.driven)
-        for row in rows:
-            if row.get("driver") == "local" and row.get("on") is True and row["id"] in want \
-                    and row["id"] not in driven:
-                try:
-                    await self.call_exposed(KIT, "kit.app.stop", {"app": row["id"], "why": "extension"},
-                                            KIT_CALL_MS, most=KIT_MOST)
-                except ApiError:              # its lease ends it
-                    pass
-
-    async def forgotten(self, app, eid=None):
-        """WuxianKit forgot a local app no extension declares any more: said, what was known of it goes, it stopped"""
-        whose = f"local extension {eid}: its app" if eid else "local extensions: the app"
-        self.journal.add("INFO", f"{whose} {app} is no longer declared: WuxianKit forgot it")
-        self.app_memory.pop(app, None)
-        self.app_checked.pop(app, None)
-        self.app_titles.pop(app, None)
-        await self.app_runs(app, False)
-
-    async def apps_running(self, rows, want, ready):
-        """the apps' own reactions: there while the app runs; ready (a new UI session): gone of those that do not"""
-        for row in rows:
-            if row["id"] in want and (row.get("on") is True or ready and row.get("on") is False):
-                await self.app_runs(row["id"], row["on"], link=row.get("link"), pace=row.get("pace"))
-
-    @staticmethod
-    def sync_hash(decl):
-        """an app's declaration as kit.local.sync remembers it (I3): the sha1 of its canonical JSON, 16 hex digits"""
-        text = json.dumps(decl, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=repr)
-        return hashlib.sha1(text.encode("utf-8")).hexdigest()[:16]
-
-    def kit_syncs(self, session):
-        """whether the game's WuxianKit takes kit.local.sync (I3): the manifest known lists it, and it has not answered
-        in this UI session that it has none (an older one, a manifest kept from another)"""
-        if self.sync_missing == session:
-            return False
-        manifest = self.kit_manifest_known() or {}
-        return any(isinstance(c, dict) and c.get("id") == SYNC
-                   for x in manifest.get("extensions") or [] if isinstance(x, dict)
-                   for c in x.get("capabilities") or [])
-
-    async def kit_sync(self, body):
-        """kit.local.sync: its answer as a dict (rows of apps that are dicts with an id)"""
-        answer = ((await self.call_exposed(KIT, SYNC, body, KIT_CALL_MS, most=KIT_MOST)) or {}).get("result")
-        if not isinstance(answer, dict):
-            raise ApiError(400, "call_failed", f"{SYNC} answered {answer!r:.80}")
-        answer["apps"] = [r for r in answer.get("apps") or [] if isinstance(r, dict) and isinstance(r.get("id"), str)]
-        return answer
-
-    async def sync_round(self, session, ready, fresh, want, held):
-        """a round with kit.local.sync (I3): one call with the list of extensions (when WuxianKit was not told this
-        one in this UI session) and each app's hash, then, when WuxianKit lacks some of them (need), one more with
-        their declarations. WuxianKit forgets the local apps that are in neither apps nor keep (held ones are kept),
-        and answers its revision and the kit.apps rows: the holders, the reactions and the drive as an older one's
-        round has them. True: it got through; False: the game went away (owed); None: this WuxianKit has no
-        kit.local.sync after all (the round goes the older way)"""
-        if fresh:
-            self.roster_told = None
-        roster = await asyncio.to_thread(self.local.roster)
-        told = (session, json.dumps(roster, sort_keys=True, ensure_ascii=False))
-        ours = {app: (eid, decl, self.sync_hash(decl)) for app, (eid, decl) in want.items() if app not in held}
-        keep = sorted(app for app in want if app in held)
-        body = {"apps": [dict(app=app, extension=eid, hash=h) for app, (eid, _, h) in ours.items()], "keep": keep}
-        if self.roster_told != told:
-            body["extensions"] = roster
-        try:
-            first = await self.kit_sync(body)
-        except ApiError as e:
-            text = str(e.message or "")
-            if e.code != "call_failed" or NO_KIT in text:
-                return False                  # the game went away, or runs no WuxianKit: owed
-            if SYNC in text.partition("\n")[0] and ("has no" in text or "not exposed" in text):
-                self.sync_missing = session   # an older WuxianKit: its calls from now on in this UI session
-            else:
-                self.journal.add("INFO", f"local extensions: WuxianKit did not take {SYNC}: "
-                                         + text.partition("\n")[0][:300])
-            return None
-        if "extensions" in body:
-            self.roster_told = told
-            self.roster_sent += 1
-        answers = [first]
-        need = [app for app in first.get("need") or [] if app in ours]
-        if need:
-            body = {"apps": [dict(app=app, extension=ours[app][0], hash=ours[app][2], decl=ours[app][1])
-                             for app in need],
-                    "keep": sorted(set(keep) | (set(ours) - set(need)))}
-            try:
-                answers.append(await self.kit_sync(body))
-            except ApiError as e:
-                text = str(e.message or "")
-                if e.code == "call_failed" and NO_KIT not in text:
-                    self.journal.add("INFO", f"local extensions: WuxianKit did not take their apps: "
-                                             + text.partition("\n")[0][:300])
-                return False
-        last = answers[-1]
-        for a in answers:
-            for r in a.get("refused") or []:
-                if isinstance(r, dict) and r.get("app") in ours:
-                    first_line = str(r.get("why") or "refused").partition("\n")[0][:300]
-                    self.journal.add("INFO", f"local extension {ours[r['app']][0]}: WuxianKit did not take its app "
-                                             f"{r['app']}: {first_line}")
-            for app in a.get("forgot") or []:
-                if isinstance(app, str) and app not in want:
-                    await self.forgotten(app)
-        revision = last.get("revision")
-        if isinstance(revision, str) and revision:
-            self.kit_cache.said(revision)     # I5: what the manifest is looked up by from now on
-        rows = last["apps"]
-        await self.holders_from(rows, want)
-        await self.stop_undriven(rows, want)
-        await self.apps_running(rows, want, ready)
-        await self.drive_sync("ready" if ready else "up", want)
-        return True
-
-    def reconciled_in(self, session):
-        """a round of reconcile_local_apps got through in this UI session: none is owed until something says so"""
-        self.reconcile_owed, self.reconciled = False, (session, time.monotonic())
-
-    async def kit_revision(self, fresh=False):
-        """WuxianKit's revision now (the hash of its manifest, which has every app's declaration), as the kit cache
-        knows it from the last minute (its events say each change), else read; fresh: read from the game (right
-        after a declaration of ours the cache may still have the one before). None when it cannot be read"""
-        try:
-            if fresh:
-                said = ((await self.call_exposed(KIT, "kit.revision", None, KIT_CALL_MS, shared=True, most=KIT_MOST))
-                        or {}).get("result")
-            else:
-                said = await self.kit_read("kit.revision")
-        except ApiError:
-            return None
-        revision = said.get("revision") if isinstance(said, dict) else None
-        return revision if isinstance(revision, str) and revision else None
-
-    async def holders_from(self, rows, want=None):
-        """kit.apps read (after a kit.ready, the link back, the extensions changed): the apps that hold the link made
-        what it says, all of them (those that run with link "live"); the activity of the ones that run goes to the
-        reactions; the titles are kept for status. want: the local declarations (app -> (extension, declaration)),
-        whose titles stand in for a row without one"""
-        self.apps_seen = (self.ui_session(), copy.deepcopy(rows))
-        live = set()
-        for app in [a for a in self.app_titles if a not in (want or {}) and all(r["id"] != a for r in rows)]:
-            del self.app_titles[app]          # (an app the game has no more: its title went with it)
-        for row in rows:
-            app = row["id"]
-            title = row.get("title")
-            if not isinstance(title, str) or not title:
-                title = ((want or {}).get(app, (None, {}))[1] or {}).get("title")
-            if isinstance(title, str) and title:
-                self.app_titles[app] = title
-            if row.get("on") is not True:
-                continue
-            if row.get("link") == "live":
-                live.add(app)
-            self.set_activity(app, row.get("pace"))   # None (an app without a pace): not known, forgotten
-        self.holders_are(live)
-
-    async def app_paced(self, app, activity):
-        """an app's activity changed (kit.option activity): the reactions told, in turn with its kit.app events"""
-        if self.reacting is None:
-            self.reacting = asyncio.Lock()
-        async with self.reacting:
-            self.set_activity(app, activity)
-
-    async def extension_running(self, eid, why):
-        """the Proc of a local extension once it runs (Host.ensure). The caller may go while it starts: the start goes
-        on (the Future is the host's, others wait for it too)"""
-        inner = asyncio.wrap_future(self.local.ensure(eid, why))
-        inner.add_done_callback(_seen)
-        return await asyncio.shield(inner)
-
-    async def app_runs(self, app, on, link=None, pace=None):
-        """an app started or stopped (its kit.app event, reconcile_local_apps): while it runs the reactions its
-        extension's manifest declares for it are set (Host.app_reactions; local/reactions.py app_started), owner the
-        app, they hear its activity (pace), and it holds the link when it wants it live (link "live"); when it stops
-        they go, with what an agent set with it as owner, and it lets go of the link. An extension whose capability a reaction calls and that never described itself is started
-        first"""
-        if self.reacting is None:
-            self.reacting = asyncio.Lock()
-        try:
-            async with self.reacting:
-                if not on:
-                    self.hold(app, False)
-                    await self.reactor.app_stopped(app)
-                    return
-                self.hold(app, link == "live")
-                specs = [s for s in await asyncio.to_thread(self.local.app_reactions, app) or [] if isinstance(s, dict)]
-                for cap in {s.get("call") for s in specs}:
-                    found = await asyncio.to_thread(self.local.capability, cap)
-                    if found is not None and found[1] is None and found[0]["enabled"] \
-                            and found[0].get("described") is None:
-                        try:
-                            await self.extension_running(found[0]["id"], f"a reaction of the app {app}")
-                        except ApiError:      # it cannot start: the reaction is not taken, and said below
-                            pass
-                problems = await self.reactor.app_started(app, specs)
-                self.set_activity(app, pace)  # after app_started (a start forgets the last run's); None: not known
-                for line in problems if specs else []:
-                    self.journal.add("INFO", f"local extensions: {line}")
-        except Exception as e:                # a bug: said, and the daemon goes on
-            self.journal.add("INFO", f"local extensions: the reactions of the app {app} failed: {e!r}")
-
-    def local_event(self, eid, item):
-        """(an extension's reader thread) an item of one of its sources: an event of the addon "local" in the journal
-        (topic <extension>.<source>), and the reactions hear it"""
-        self.journal.add("EVENT", json.dumps({"a": LOCAL, "t": item["kind"], "d": item}, ensure_ascii=False))
-        self.soon(self.reactor.item(item))
+                self.soon(apps.reconcile_local_apps())
 
     def local_changed(self, revision):
         """(any thread) the local extensions changed: local.changed in the journal; the reactions look again at which
         of their sources are the game's, WuxianKit's window is told their list when it is another, and the drive
         which apps their programs drive now"""
         self.journal.add("EVENT", json.dumps({"a": LOCAL, "t": "local.changed", "d": {"revision": revision}}))
-        self.versions_local = None            # status's versions read their manifests again
+        self.version_report.versions_local = None   # status's versions read their manifests again
         self.soon(self.reactor.refresh())
-        self.roster_again()
-        self.soon(self.drive_sync())          # a process started or stopped: the apps it drives
-
-    def extension_calls(self, eid, cap, args, chain=None):
-        """(an extension's reader thread) its call {cap, args}: a Future of the result (ApiError as local_call's).
-        chain: the caller chain of the call it is serving, which this call goes on (one hop longer: local_call ends
-        a chain of more than MAX_CHAIN hops as a loop)"""
-        caller = {"by": "extension", "id": eid, "chain": [x for x in chain or [] if isinstance(x, str)] + [f"ext:{eid}"]}
-
-        async def value():
-            return (await self.local_call(cap, args, caller=caller))["result"]
-        fut = self.soon(value())
-        if fut is None:
-            raise ApiError(503, "stopping", "the daemon is shutting down")
-        return fut
-
-    def kit_extension_ids(self):
-        """(the local host's taken) the ids of the extensions WuxianKit lists in the manifest known now, each with
-        the addon that brings it ({id: addon}): a local extension that is not registered yet cannot have one of them,
-        but for one in the game only whose own addon it is; {} when no manifest is known"""
-        manifest = self.kit_manifest_known() or {}
-        return {x["id"]: x.get("addon") for x in manifest.get("extensions") or []
-                if isinstance(x, dict) and isinstance(x.get("id"), str)}
-
-    def game_side_known(self):
-        """(the local host's game_side) what the game says of the extensions' game halves now: {online: the game can
-        be reached (the link is up, or stands by: a call opens a session), extensions: {id: {addon, state, version,
-        and an addon's gate, unmet, built, floor: why WuxianKit did not load it (outdated / too_old)}} as the WuxianKit
-        manifest known now lists them}"""
-        manifest = self.kit_manifest_known() or {}
-        keys = ("addon", "state", "version", "gate", "unmet", "built", "floor")
-        return dict(online=bool(self.link_is_up()) or self.link_word() == "standby",
-                    extensions={x["id"]: {k: x.get(k) for k in keys}
-                                for x in manifest.get("extensions") or []
-                                if isinstance(x, dict) and isinstance(x.get("id"), str)})
-
-    def local_verdict(self, eid):
-        """(the local host's verdict) the version report's sentence for a local extension (its item's text, I-B) when
-        that item is not fine, else None. Blocking: it reads .toc files"""
-        report = self.versions()
-        item = next((i for i in report.get("items") or [] if i.get("kind") == "local"
-                     and i.get("id") in (eid, f"local:{eid}") and i.get("state") in compat.SEVERITY), None)
-        return (item or {}).get("text") or None
-
-    def kit_version_known(self):
-        """(the local host's kit_version) the version of WuxianKit in the manifest known now (its kit), or None"""
-        version = (self.kit_manifest_known() or {}).get("kit")
-        return version if isinstance(version, str) and version else None
+        self.apps.roster_again()
+        self.soon(self.apps.drive_sync())     # a process started or stopped: the apps it drives
 
     def game_addons_known(self):
         """(the local host's addons_dir) the game's AddOns folder, or None while the game folder is not known. Never
@@ -2603,499 +1513,6 @@ class Service:
             return client_interface(Path(addons).parent.parent)[1]
         except Exception:
             return None
-
-    def kit_manifest_used(self, manifest):
-        """(a view of WuxianKit, start) the manifest of the game's WuxianKit in force (None: none): what WuxianKit
-        enforces (its limits, I2: local/validate.py rules) and which extensions are its own (builtin / official)
-        are read from it (local/manifest.py use_kit), and the topics the game need not ring for (its quiet topics
-        and the events it marks quiet: daemon/quiet.py); without them, the built-in ones"""
-        local_manifest.use_kit(manifest)
-        self.quiet.use(quiet_base(manifest))
-
-    def kit_manifest_known(self):
-        """the WuxianKit manifest known now without asking the game: a view's, the kit cache's newest, the one kept on
-        disk; None"""
-        view = getattr(self.local_mcp, "kit_tools", None) or self.kit_view
-        manifest = getattr(view, "manifest", None)
-        if isinstance(manifest, dict):
-            return manifest
-        kept = list(self.kit_cache.manifests.values())
-        if kept:
-            return kept[-1]
-        from ..paths import state_dir
-        path = state_dir() / "kit-manifest.json"
-        try:                                  # (each round asks: read again only when the file changed)
-            st = path.stat()
-            mark = (str(path), st.st_mtime_ns, st.st_size)
-            if self.manifest_read is not None and self.manifest_read[0] == mark:
-                return self.manifest_read[1]
-            manifest = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return None
-        manifest = manifest if isinstance(manifest, dict) else None
-        self.manifest_read = (mark, manifest)
-        return manifest
-
-    @staticmethod
-    def kit_kind(manifest, cap):
-        """the kind of a capability of the game's WuxianKit as its manifest says (one that answers with a proposal,
-        proposes, counts as do); None when no extension that is on has it"""
-        for ext in (manifest or {}).get("extensions") or []:
-            if not isinstance(ext, dict) or ext.get("state") != "on":
-                continue
-            for c in ext.get("capabilities") or []:
-                if isinstance(c, dict) and c.get("id") == cap:
-                    return "do" if c.get("proposes") else c.get("kind")
-        return None
-
-    def cap_kind(self, cap):
-        """see / keep / point / say / do of a capability, a local extension's or the game's WuxianKit's; None"""
-        kind = self.local.kind_of(cap)
-        if kind is not None:
-            return kind
-        return self.kit_kind(self.kit_manifest_known(), cap)
-
-    @staticmethod
-    def local_error(e, cap):
-        """the ApiError of a local capability's call that failed (or whose extension did not start), its code one of
-        the protocol's reasons (notes.REASONS): the extension's busy and cancelled answers, call_error's, the host's
-        needs_approval as it is; whatever else keeps the extension from running (off, stopped, a bad command, the
-        daemon stopping, ...) is down"""
-        if not isinstance(e, ApiError):
-            code = getattr(e, "code", None)
-            if code == 2:
-                return ApiError(429, "busy", f"{cap}: {e.message}")
-            if code == 3:
-                return ApiError(499, "cancelled", f"{cap}: {e.message}")
-            e = call_error(e, cap)
-        if e.code in REASONS:
-            return e
-        return ApiError(503, "down", str(e.message), **e.extra)
-
-    async def local_call(self, cap, args=None, timeout_ms=None, caller=None):
-        """a capability called: a local extension's (started when it does not run: the start is not the call's time),
-        else the game's WuxianKit's (see, keep or point only: say and do are proposals, a later step). It has
-        timeout_ms when given, else the timeout it declared (CALL_TIMEOUT without one, and for the game's): a local
-        extension is told that deadline, told when the time is over (and asked whether it still lives) and when the
-        caller went (this coroutine cancelled). caller: who calls ({by, app?, id?, chain?}; default by "agent");
-        its chain is the hops the call came by, more than MAX_CHAIN is a loop.
-        {result}; ApiError with one of the protocol's reasons as its code (notes.REASONS): no_capability, bad_args,
-        failed, timeout, busy, cancelled, down (it cannot start: why, with the end of its output; for the game's: the
-        game is not online), needs_approval (the player has not allowed its command yet), not_allowed (a say or do),
-        loop; bad_request when the request itself is wrong"""
-        if not isinstance(cap, str) or not re.match(r"^[a-z][a-z0-9_]*\.[a-z0-9_.]+\Z", cap):
-            raise ApiError(400, "bad_request", "cap: a capability id, <extension>.<name> (voice.say, sense.bags)")
-        if args is not None and not isinstance(args, dict):
-            raise ApiError(400, "bad_args", f"{cap}: args is an object of its arguments by name")
-        seconds = None if timeout_ms is None else self.timeout_seconds(timeout_ms, None)
-        caller = dict(caller) if isinstance(caller, dict) else {"by": "agent"}
-        chain = caller.get("chain")
-        if chain is not None:
-            if not isinstance(chain, list) or not all(isinstance(x, str) for x in chain):
-                raise ApiError(400, "bad_request", "caller.chain: a list of texts (the hops the call came by)")
-            if len(chain) > MAX_CHAIN:
-                raise ApiError(409, "loop", f"{cap}: the call came by more than {MAX_CHAIN} hops "
-                                            f"({' > '.join(chain)}): capabilities that call each other in a circle")
-        found = await asyncio.to_thread(self.local.capability, cap)
-        if found is not None:
-            entry, described = found
-            eid = entry["id"]
-            if not entry["enabled"]:
-                raise ApiError(404, "no_capability", f"{cap}: the local extension {eid} is off (extension_set turns it "
-                                                     f"on)")
-            if described is None and entry.get("described") is not None:
-                raise ApiError(404, "no_capability", self.no_such(eid, entry))
-            try:
-                proc = await self.extension_running(eid, f"a call of {cap}")
-            except ApiError as e:
-                raise self.local_error(e, cap) from None
-            if described is None:                          # it had not described itself before this start
-                found = await asyncio.to_thread(self.local.capability, cap)
-                described = found[1] if found else None
-                if described is None:
-                    raise ApiError(404, "no_capability", self.no_such(eid, found[0] if found else entry))
-            limit = seconds if seconds is not None else float(described.get("timeout") or CALL_TIMEOUT)
-            fut = self.local.call(proc, described["name"], args, caller, deadline_ms=int(limit * 1000))
-            waiter = asyncio.wrap_future(fut)
-            waiter.add_done_callback(_seen)
-            try:
-                done, _ = await asyncio.wait({waiter}, timeout=limit)
-            except asyncio.CancelledError:                 # the caller went: the extension is told
-                self.local.cancel_call(proc, fut)
-                raise
-            if not done:
-                self.local.cancel_call(proc, fut, ping=True)
-                raise ApiError(504, "timeout", f"{cap} did not answer within {limit:g} s (extension_logs shows what "
-                                               f"it did)")
-            if waiter.cancelled():
-                raise ApiError(499, "cancelled", f"{cap}: the call was cancelled")
-            error = waiter.exception()
-            if error is not None:
-                raise self.local_error(error, cap) from None
-            return dict(result=waiter.result())
-        manifest = self.kit_manifest_known()
-        kind = self.kit_kind(manifest, cap)
-        if kind is None and self.link_is_up():
-            try:
-                view = await self.page_kit()
-                manifest = await view.current(wait=True)
-            except Exception:
-                manifest = None
-            kind = self.kit_kind(manifest, cap)
-        if kind is None:
-            raise ApiError(404, "no_capability", f"no capability {cap}: no local extension has it (local_extensions "
-                                                 f"lists them), and the game's WuxianKit has no extension that is on "
-                                                 f"with it (or the game is not online)")
-        if kind not in ALLOWED_KINDS:
-            raise ApiError(403, "not_allowed", f"{cap} is a {kind} capability: a proposal the player confirms; only see, "
-                                               f"keep and point capabilities can be called this way")
-        try:
-            answer = await self.call_exposed(KIT, cap, args, int((seconds or CALL_TIMEOUT) * 1000), most=KIT_MOST)
-        except ApiError as e:
-            if e.code == "call_failed":
-                first, _, rest = str(e.message or "").partition("\n")
-                raise ApiError(422, "failed", f"{cap}: {first}") from None
-            if e.code == "timeout":
-                raise ApiError(504, "timeout", f"{cap}: {e.message}") from None
-            raise ApiError(503, "down", f"{cap}: the game is not online ({e.code}: {e.message})") from None
-        return dict(result=(answer or {}).get("result"))
-
-    @staticmethod
-    def no_such(eid, entry):
-        names = [c["id"] for c in ((entry or {}).get("described") or {}).get("capabilities") or []]
-        return f"the local extension {eid} has no such capability (it has: {', '.join(names) or 'none'})"
-
-    async def local_extensions(self):
-        """{revision, extensions: [row]} (local/host.py Host.row)"""
-        return await asyncio.to_thread(self.local.listing)
-
-    async def local_manifest(self):
-        """{revision, extensions}: the enabled local extensions as WuxianKit's manifest lists an extension (mcp/kit.py
-        renders them as it renders the game's)"""
-        return await asyncio.to_thread(self.local.manifest_entries)
-
-    async def extension_add(self, path, replace=False, sha256=None):
-        """registers a local extension by its folder (or its wuxian-extension.json): its row; its apps are told to
-        WuxianKit now while the game is online (reconcile_local_apps). Where the setting asks nobody
-        (extension_approval "auto"), one that starts on use is started here once, only to learn what it can do
-        (Host.describe): its tools and options are there before its first call. Else that is done when the player
-        allows its command (extension_approve). path may be a package (.zip) instead: it is installed into the
-        extensions folder: its row with package {file, replaced}; that one always waits for the player. Over the
-        version there only with replace true (the player said so): without it needs_replace (409) answers old, new,
-        changes and same, and nothing is touched (Host.add_package). sha256 (with replace): the package that was
-        compared, new.package.sha256 of that answer; another file there by now answers changed (409)"""
-        row = await asyncio.to_thread(self.local.add, path, replace, sha256)
-        self.notes.forgive(row["id"])                      # (a package over the version there: its notes are tried anew)
-        if self.extension_approval == "auto" and row.get("enabled") and row.get("start") == "use" \
-                and row.get("allowed") and not row.get("error") and row.get("where") != "game":
-            self.local.describe(row["id"]).add_done_callback(_seen)   # in the background: its row says how it went
-        return self.reconcile_later(row)
-
-    def reconcile_later(self, answer):
-        """(the loop) a round of reconcile_local_apps in the background, the answer given meanwhile with reconcile
-        "pending": the round waits for the game (from standby a session opens first, seconds), and a tool or the App
-        should not (12-05: extension_add answered after the whole round). The apps' rows say how it went; a round the
-        game cannot take now is owed until it can"""
-        self.reconcile_owed = True
-        self.reconciling = self.soon(self.reconcile_local_apps())
-        return dict(answer, reconcile="pending") if isinstance(answer, dict) else answer
-
-    async def extension_remove(self, id):
-        """stops a local extension and takes it off the registry: {removed, id, path, kept, addons}. A linked one's
-        folder stays, one in the extensions folder goes to its .removed (kept), its game addons go out of the game's
-        AddOns (addons); WuxianKit forgets its apps, now while the game is online, else at its next kit.ready"""
-        res = await asyncio.to_thread(self.local.remove, id)
-        self.notes.forgive(id)
-        self.drive.forget(res.get("id") or id)      # where its apps' wakes got, its reports not sent yet
-        return self.reconcile_later(res)
-
-    async def extension_load(self, id):
-        """checks a local extension and (re)starts it: {row, check, addons, restart, hint} (its game addons are
-        installed first where the game has none or another version); its apps are made what its manifest says now.
-        One in the game only has no process: its addons are installed and, while the game is online, run there now
-        (loaded: [{folder, ok, error, check}], as `load` does it), and its row says how the game lists it then. Its
-        Lua is checked before anything is installed: a syntax error leaves the game's AddOns as it was (422
-        check_failed, as `load` answers it; the findings in the error's `addons`)"""
-        before = await asyncio.to_thread(self.local.get, id)
-        if before.get("where") == "game" and before.get("enabled"):
-            found = (await self.extension_check(before["id"])).get("addons") or []
-            bad = [(a, f) for a in found for f in a["errors"] if f.get("code") in ("syntax", "unreadable")]
-            if bad:
-                (a, f), more = bad[0], len(bad) - 1
-                at = f"{a['folder']}/{f['file']}:{f['line']}: " if f.get("file") else f"{a['folder']}: "
-                raise ApiError(422, "check_failed", f"extension_load {before['id']}: nothing installed, {at}{f['message']}"
-                                                    + (f" ({f['hint']})" if f.get("hint") else "")
-                                                    + (f"; {more} more of the kind: extension_check lists them"
-                                                       if more else ""), addons=found)
-        res = await asyncio.to_thread(self.local.load_, id)
-        row = res["row"]
-        self.notes.forgive(row["id"])         # loaded again: its notes are tried at once
-        res = self.reconcile_later(res)
-        if row.get("where") == "game":
-            res["loaded"] = await self.game_loaded(res.get("addons") or [])
-            res["row"] = await self.extension_waiting(row["id"], fresh=bool(res["loaded"]))
-            if res.get("restart") and res["loaded"] and all(x["ok"] for x in res["loaded"]):
-                res["hint"] = "; ".join(x for x in (res.get("hint"), "its files ran in the running game just now "
-                                                    "(loaded): list the tools again, its wk_ tools may be there; the "
-                                                    "game itself takes a new addon or new files only when it starts")
-                                        if x)
-        return res
-
-    async def game_loaded(self, addons):
-        """(extension_load) the addons of an extension in the game only run in the running game now, each as `load
-        <folder>` does it: [{folder, ok, error: the first one, or None, check: the findings of its check}]; [] while
-        the game is not online. Only those that are in AddOns as the extension has them"""
-        if not self.link_is_up():
-            return []
-        out = []
-        for a in addons:
-            if a.get("state") not in ("installed", "current"):
-                continue
-            try:
-                done = await self.load(a["folder"], mode="addon")
-            except ApiError as e:
-                out.append(dict(folder=a["folder"], ok=False, error=e.message, check=e.extra.get("check")))
-                continue
-            bad = next((f for f in done["files"] if not f["ok"]), None)
-            out.append(dict(folder=a["folder"], ok=bool(done["ok"]),
-                            error=f"{bad['file']}: {bad['error']}" if bad else None, check=done.get("check")))
-        return out
-
-    async def extension_waiting(self, id, fresh=False):
-        """(extension_wait, extension_load) a local extension's row with its game half as the game lists it now: when
-        it has one and the link is up, the view of WuxianKit is brought up to date first (what kit.changed told it
-        is read; fresh: the game is asked whatever was heard)"""
-        row = await asyncio.to_thread(self.local.get, id)
-        if row.get("game") is None or not self.link_is_up():
-            return row
-        try:
-            view = await self.page_kit()
-            if fresh:
-                view.stale = True
-            await asyncio.wait_for(view.current(wait=True), 15)
-        except Exception:                     # the game went away meanwhile: the row says what is known
-            pass
-        return await asyncio.to_thread(self.local.get, id)
-
-    async def extension_wait(self, id, seconds=120):
-        """waits for what only the player can do before a local extension works (its row's player): {row, was,
-        timeout}. was: the row's player when the wait began (None: nothing to wait for, answered at once); it ends
-        when that is done (the row's player is then the next thing, or None), or after seconds (WAIT_MAX at most):
-        timeout true. A game that is restarted goes away first: after restart_game, start_game is the same wait.
-        update (game.state outdated: WuxianKit did not load its game half for its version) is settled, answered at
-        once: nothing ends it but a new version of the extension or of WuxianKit, and a restart after that"""
-        if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or seconds != seconds or seconds < 0:
-            raise ApiError(400, "bad_request", f"seconds: how long to wait, 0 to {WAIT_MAX:g}")
-        end = time.monotonic() + min(float(seconds), WAIT_MAX)
-        row = await self.extension_waiting(id)
-        was = row.get("player")
-        if was is None or was.get("action") == "update":
-            return dict(row=row, was=was, timeout=False)
-        same = {was["action"]} | ({"start_game"} if was["action"] == "restart_game" else set())
-        while True:
-            left = end - time.monotonic()
-            if left <= 0:
-                return dict(row=row, was=was, timeout=True)
-            await asyncio.sleep(min(WAIT_STEP, left))
-            row = await self.extension_waiting(id)
-            if (row.get("player") or {}).get("action") not in same:
-                return dict(row=row, was=was, timeout=False)
-
-    async def extension_approve(self, id, fingerprint=None):
-        """the player allows a local extension's command to run (Host.approve; as it is now: a changed command asks
-        again). fingerprint: the row's and the summary's, as the player saw them: when the extension is something
-        else by now the answer is changed (409) and nothing is approved. Its row, with installed: what became of
-        its game addons, which go into the game's AddOns with the
-        yes (None: nothing was tried; {ok: true, addons, restart, hint}; {ok: false, code, message, addons}). The
-        host starts it then: for good when it starts with 无限工坊 (start "workshop"), else,
-        when it never said what it can do, only to learn that; its apps are declared"""
-        row = await asyncio.to_thread(self.local.approve, id, "player", fingerprint)
-        eid = row["id"]
-        self.notes.forgive(eid)
-        return self.reconcile_later(dict(await asyncio.to_thread(self.local.get, eid), installed=row.get("installed")))
-
-    async def extension_stop(self, id):
-        """stops a local extension (shutdown, then its process tree): its row. One in the game only has no process:
-        its row with stopped false and a note"""
-        row = await asyncio.to_thread(self.local.stop, id)
-        if row.get("where") == "game":
-            row = dict(row, stopped=False, note="it is in the game only and has no process to stop: the player turns "
-                                                "it off in the game (/wk), extension_set {\"enabled\": false} makes "
-                                                "the workshop leave it alone, extension_remove takes its addons out")
-        return row
-
-    async def extension_set(self, id, enabled=None, options=None):
-        """turns a local extension on or off, and sets some of its options: its row. On: its apps are declared; off:
-        WuxianKit forgets them (now while the game is online, else at its next kit.ready)"""
-        row = await asyncio.to_thread(self.local.set, id, enabled, options)
-        if enabled is not None:
-            self.notes.forgive(row["id"])
-            return self.reconcile_later(row)
-        return row
-
-    async def extension_check(self, id):
-        """a local extension (an id, or the full path of a folder) checked without touching its running process:
-        {ok, problems, capabilities, tests?}. One in the game only: its manifest and each of its addons' sources
-        checked as `check` checks an addon (agent/lint.py; nothing is asked of the game): addons [{folder, path,
-        ok, errors, warnings}], ok false when one has errors"""
-        res = await asyncio.to_thread(self.local.check, id)
-        if res.get("where") == "game":
-            for a in res.get("addons") or []:
-                try:
-                    report = await asyncio.to_thread(lint.check, a["path"], self.game_addons_known())
-                    a.update(ok=not report["errors"], errors=report["errors"], warnings=report["warnings"])
-                except (lint.LintError, OSError) as e:
-                    a.update(ok=False, errors=[dict(file="", line=0, code="unreadable", message=str(e), hint="")],
-                             warnings=[])
-            res["ok"] = bool(res["ok"]) and all(a["ok"] for a in res.get("addons") or [])
-        return res
-
-    async def extension_logs(self, id, since=0, limit=200):
-        """a local extension's output by line: {lines: [{n, text}], next, total, reset, cut, row}"""
-        return await asyncio.to_thread(self.local.logs, id, since, limit)
-
-    async def extension_pack(self, id, to=None):
-        """a local extension's folder as a package, one .zip another computer's extension_add takes (Host.pack):
-        {id, version, file, size, files, unpacked, sha256, skipped, summary, warnings}; summary: what whoever gets
-        it will see of it, warnings: what to look at before it is sent. to: a folder or the .zip's path (a full
-        path); not given: %WUXIAN_HOME%\\packages"""
-        return await asyncio.to_thread(self.local.pack, id, to)
-
-    async def extension_summary(self, id=None, path=None):
-        """the facts of an extension before it is approved, shared or replaced (Host.summary, local/summary.py): of a
-        registered one (id), or of what lies at a full path: a package (.zip; nothing is installed), an extension's
-        folder, an addon folder in the game's AddOns that gives WuxianKit an extension"""
-        if id is None and path is None:
-            raise ApiError(400, "bad_request", "id: a registered extension, or path: the full path of a package, an "
-                                               "extension's folder or a game addon's folder")
-        return await asyncio.to_thread(self.local.summary, id, path)
-
-    async def extension_install(self, id, replace=None):
-        """a local extension's game addons put into the game's AddOns now (Host.install): {id, addons, restart,
-        hint}. replace: [{folder, there}], the folders of an addon's name that are not the extension's and are
-        replaced (the player's 替换), each only while the version it says is still there; not given: none"""
-        if local_gameside.replace_list(replace) is None:
-            raise ApiError(400, "bad_request", "replace: the folders in the game's AddOns to replace, [{folder, there}] "
-                                               "(there: the version the folder says now, or null)")
-        return await asyncio.to_thread(self.local.install, id, replace)
-
-    async def new_extension(self, id, title=None, folder=None, addon=None, where=None):
-        """a new local extension from the template (scaffold.new_extension_files) in folder (default
-        %WUXIAN_HOME%\\extensions\\<id>; new or empty), registered: {row, files, guide}. addon (a folder name): it
-        brings a game half too, addons/<addon> (a WuxianKit extension <id>_game), which extension_load installs.
-        where (scaffold.extension_where): game (in the game only: the WuxianKit extension <id> in addons/<addon>, no
-        process; it is used at once, as an addon new_addon makes), local or both; None: both with an addon, else
-        local"""
-        if addon is not None and (not isinstance(addon, str) or not addon.strip()):
-            raise ApiError(400, "bad_request", "addon: the folder name of the extension's game addon (WuxianVoice)")
-        addon = addon.strip() if addon else None
-        if where is not None and not isinstance(where, str):
-            raise ApiError(400, "bad_request", "where: game, local or both")
-        try:
-            where, addon = scaffold.extension_where(id, addon, where)
-        except scaffold.ScaffoldError as e:
-            raise ApiError(400, getattr(e, "code", "bad_request"), str(e)) from None
-        taken = self.local.taken_ids()
-        bad = local_manifest.id_problem(id, taken=local_manifest.not_own(taken, [addon]) if where == "game" else taken)
-        if bad:
-            raise ApiError(400, "bad_request", f"id: {bad['message']}: {bad['hint']}")
-        if title is not None and not isinstance(title, str):
-            raise ApiError(400, "bad_request", "title: text")
-        if folder is None or (isinstance(folder, str) and not folder.strip()):
-            from ..paths import home
-            path = home() / "extensions" / id
-        elif not isinstance(folder, str) or not Path(folder.strip()).is_absolute():
-            raise ApiError(400, "bad_request", "folder: the full path of the new extension's folder (new or empty)")
-        else:
-            path = Path(folder.strip())
-        if path.exists() and (not path.is_dir() or any(path.iterdir())):
-            raise ApiError(409, "folder_not_empty", f"{path} is not empty: give another folder, or extension_add an "
-                                                    f"extension that is there")
-        make = getattr(scaffold, "new_extension_files", None)
-        if make is None:
-            raise ApiError(501, "not_available", "this build of 无限工坊 has no extension template "
-                                                 "(scaffold.new_extension_files)")
-        try:
-            files = await asyncio.to_thread(make, str(path), id, title, addon=addon, taken=taken, where=where)
-        except scaffold.ScaffoldError as e:
-            raise ApiError(400, getattr(e, "code", "bad_request"), str(e)) from None
-        self.journal.add("INFO", f"new local extension {id} in {path}" + (" (in the game only)" if where == "game"
-                                                                          else ""))
-        row = await self.extension_add(str(path))
-        if where == "game":
-            return dict(row=row, files=[str(f) for f in files or []],
-                        guide=f"Read {path}\\addons\\{addon}\\AGENT.md and guide {{\"topic\": \"game-extension\"}}. "
-                              f"Edit addons\\{addon}\\{addon}.lua, then extension_load {{\"id\": \"{id}\"}} (it checks "
-                              f"the files, installs the addon into the game's AddOns and runs it in the running game), "
-                              f"call its wk_{id}_ tools (list the tools again), read errors and logs when something "
-                              f"fails. The game lists a new addon when it starts: extension_wait {{\"id\": \"{id}\"}} "
-                              f"waits for what the player has to do (the row's player)")
-        return dict(row=row, files=[str(f) for f in files or []],
-                    guide=f"Read {path}\\AGENT.md and guide {{\"topic\": \"local-extension\"}} (the whole "
-                          f"chapter). Edit main.py, then "
-                          f"extension_load {{\"id\": \"{id}\"}} (it checks, restarts and runs its tests), call its "
-                          f"wk_{id}_ tools, read extension_logs when something fails"
-                          + (f". Its game half is addons\\{addon}: extension_load installs it into the game's AddOns "
-                             f"(the game finds a new addon when it starts)" if addon else ""))
-
-    async def reaction_call(self, cap, args, caller):
-        """(the reactions) a capability called for a reaction: its result"""
-        return (await self.local_call(cap, args, None, caller))["result"]
-
-    async def reactions_hear(self, entries):
-        """(the reactions) the game sources they hear changed: the temporary app "reactions" opened with them as its
-        hear (kit.app.open; again at each kit.ready), stopped when there are none. The game away: owed, and done
-        when the link is back (link_came_up) or at its kit.ready. WuxianKit's refusal is an ApiError not_heard with
-        its words"""
-        self.reaction_hears = [e for e in entries or [] if isinstance(e, str)]
-        if not self.link_is_up():
-            self.reactions_owed = True
-            return
-        self.reactions_owed = False
-        if not self.reaction_hears:
-            if self.reactions_open:
-                try:
-                    await self.call_exposed(KIT, "kit.app.stop", {"app": REACTIONS_APP}, KIT_CALL_MS, most=KIT_MOST)
-                except ApiError:
-                    pass
-            self.reactions_open = False
-            return
-        decl = dict(app=REACTIONS_APP, lease=0, minutes=REACTIONS_MINUTES,     # plumbing: a temporary app, not shown
-                    temp=dict(title="反射", hear=list(self.reaction_hears), hidden=True, digest=False))
-        try:
-            await self.call_exposed(KIT, "kit.app.open", decl, KIT_CALL_MS, most=KIT_MOST)
-        except ApiError as e:
-            if e.code == "call_failed":
-                raise ApiError(400, "not_heard", str(e.message or "").partition("\n")[0]) from None
-            return
-        self.reactions_open = True
-
-    async def reactions_hear_again(self, owed=False):
-        """kit.ready: the reactions' app opened again in the new UI session. owed (the link is back): only when
-        what they hear changed while the game could not be told"""
-        if not (self.reactions_owed if owed else self.reaction_hears):
-            return
-        try:
-            await self.reactions_hear(list(self.reaction_hears))
-        except ApiError as e:
-            self.journal.add("INFO", f"reactions: the game did not take what they hear: {e.message}")
-
-    async def reactions(self):
-        """{reactions: [...]}"""
-        return dict(reactions=self.reactor.list())
-
-    async def reaction_set(self, spec):
-        """a reaction set (one with its id replaced): that reaction. ApiError bad_args with the engine's words"""
-        try:
-            return await self.reactor.set(spec)
-        except ReactionError as e:
-            raise ApiError(400, "bad_args", str(e)) from None
-
-    async def reaction_clear(self, id=None, owner=None):
-        """{cleared: n}: the reaction id, the reactions of owner (an app id), or (neither) all"""
-        if id is not None and not isinstance(id, str) or owner is not None and not isinstance(owner, str):
-            raise ApiError(400, "bad_request", "id, owner: texts")
-        return dict(cleared=await self.reactor.clear(id=id, owner=owner))
 
     async def history(self, addon=None, vid=None, against="now"):
         """kept versions (agent/history.py): no addon = the addons that have some; an addon = its versions, newest
@@ -3358,8 +1775,8 @@ class Service:
         session before, whose results went with it; whoever waits for one hears so now rather than at its timeout. The
         new session may run another WuxianKit, or none: the views of it ask again"""
         self.kit_cache.forget()
-        self.kit_changed()
-        self.reconcile_owed = True            # the local apps: at its link-up (and its kit.ready)
+        self.access.kit_changed()
+        self.apps.reconcile_owed = True       # the local apps: at its link-up (and its kit.ready)
         if not last_job:
             return
         for job in [j for j in list(self.pending) if j <= last_job]:      # a copy: the asyncio side pops too
@@ -3956,15 +2373,15 @@ class Service:
             os.replace(tmp, path)
             self.journal.add("INFO", "settings: " + ", ".join(f"{k}={v}" for k, v in update.items()))
             if "link_mode" in update:
-                self.link_settings_from(stored)      # 常开: the link opens a session by itself
+                self.linkctl.link_settings_from(stored)   # 常开: the link opens a session by itself
             if self.extension_approval != approval_before:   # what is allowed changed: the rows (the page reads them
                 await asyncio.to_thread(self.local.changed)  # again) and the apps the extensions declare
-                self.reconcile_later({})
+                self.apps.reconcile_later({})
         answer = dict(mode=self.mode, capture=self.worker.capture_wanted, capture_in_use=self.worker.capture,
                       game_dir=self.game_dir, extension_approval=self.extension_approval,
                       language=stored.get("language", "auto"), onboarded=bool(stored.get("onboarded", False)),
                       font_scale=stored["font_scale"] if stored.get("font_scale") in FONT_SCALES else 100)
-        answer["link_mode"] = self.link_mode
+        answer["link_mode"] = self.linkctl.link_mode
         if update and self.mode != mode_before:
             try:
                 answer["install"] = await self.install()

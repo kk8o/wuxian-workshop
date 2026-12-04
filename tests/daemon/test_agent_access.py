@@ -365,7 +365,7 @@ class BeforeMcpIsBuilt(unittest.TestCase):
                 self.assertIsNone(handle.mcp.endpoint)
                 kit = request(handle, "GET", "/api/agent_access")["kit"]
                 self.assertIsNotNone(handle.mcp.endpoint)                     # built for the page ...
-                self.assertIsNone(handle.service.kit_view)                    # ... and its view of the kit used
+                self.assertIsNone(handle.service.access.kit_view)                    # ... and its view of the kit used
                 self.assertEqual((kit["version"], kit["tools"]), ("0.4.0", len(WK)))
             finally:
                 handle.stop()
@@ -399,7 +399,7 @@ class AgentAccessApi(unittest.TestCase):
         cls.tmp.cleanup()
 
     def setUp(self):
-        self.handle.service.mcp_reports.clear()
+        self.handle.service.access.mcp_reports.clear()
 
     def report(self, pid, version=None, agents=(), kit=None, source_changed=False):
         version = version or self.handle.service.version
@@ -487,7 +487,7 @@ class AgentAccessApi(unittest.TestCase):
     def test_a_report_silent_too_long_goes(self):
         self.report(201, agents=[self.agent()])
         self.assertIn(201, self.stdio_rows())
-        with mock.patch.object(type(self.handle.service), "MCP_GONE", -1):
+        with mock.patch.object(type(self.handle.service.access), "MCP_GONE", -1):
             self.assertNotIn(201, self.stdio_rows())
         self.assertNotIn(201, self.stdio_rows())                              # forgotten, not just hidden
 
@@ -504,11 +504,11 @@ class AgentAccessApi(unittest.TestCase):
         svc = self.handle.service
         request(self.handle, "GET", "/api/agent_access?refresh=1")
         end = time.monotonic() + 10                     # the daemon's own reconciling at its start (owed: kit.local.set,
-        while time.monotonic() < end and (svc.reconcile_owed or svc.reconciled is None):    # kit.apps) done first: it
+        while time.monotonic() < end and (svc.apps.reconcile_owed or svc.apps.reconciled is None):    # kit.apps) done first: it
             time.sleep(0.05)                            # is no ask of the page's
         asked = len(self.game.asked)
         with mock.patch.object(svc, "link_word", return_value="standby"):
-            svc.kit_changed()                                                  # (a view that would ask)
+            svc.access.kit_changed()                                                  # (a view that would ask)
             for _ in range(3):
                 access = request(self.handle, "GET", "/api/agent_access")
                 self.assertEqual((access["kit"]["revision"], access["kit_state"]), ("r1", "running"))

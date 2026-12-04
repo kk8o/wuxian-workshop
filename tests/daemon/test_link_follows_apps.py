@@ -16,7 +16,7 @@ from unittest import mock
 from tests.daemon.test_standby_daemon import Worker
 from wuxianworkshop.daemon.api import ApiError
 from wuxianworkshop.daemon.journal import Journal
-from wuxianworkshop.daemon import service
+from wuxianworkshop.daemon import linkctl
 from wuxianworkshop.daemon.service import Service
 from wuxianworkshop.paths import settings_file
 from wuxianworkshop.transport import link
@@ -43,7 +43,7 @@ class Settings(unittest.IsolatedAsyncioTestCase):
                              ({"link_mode": "auto"}, "auto"),
                              ({"link_mode": "sometimes"}, "auto")):
             svc = self.service(stored)
-            self.assertEqual(svc.link_mode, mode, stored)
+            self.assertEqual(svc.linkctl.link_mode, mode, stored)
             self.assertEqual(svc.worker.settings, [(mode == "always", link.IDLE)], stored)
 
     async def test_two_modes(self):
@@ -53,9 +53,9 @@ class Settings(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res["link_mode"], "always")
         kept = json.loads(settings_file().read_text(encoding="utf-8"))
         self.assertEqual((kept["link_mode"], kept["language"]), ("always", "en"))
-        self.assertEqual(self.service().link_mode, "always")                    # the next start keeps it
+        self.assertEqual(self.service().linkctl.link_mode, "always")                    # the next start keeps it
         await svc.settings(dict(language="zh-CN"))                              # other settings leave it be
-        self.assertEqual(self.service().link_mode, "always")
+        self.assertEqual(self.service().linkctl.link_mode, "always")
         for bad in ("demand", "sometimes", None, True):
             with self.assertRaises(ApiError) as e:
                 await svc.settings(dict(link_mode=bad))
@@ -174,13 +174,13 @@ class Holders(unittest.IsolatedAsyncioTestCase):
                 {"id": "local_one", "title": "本机的", "on": True, "link": "live", "local": {"id": "fx"}},
                 {"id": "off_one", "title": "停着的", "on": False, "link": "live", "pace": "lively"},
                 {"id": "guild", "title": "公会聊天", "on": True, "pace": "normal"}]
-        await self.svc.holders_from(rows)
+        await self.svc.apps.holders_from(rows)
         self.assertEqual(await self.held(), ["companion", "local_one"])
         self.assertEqual(self.paces, [("companion", "quiet"), ("local_one", None), ("guild", "normal")])
         status = (await self.svc.status())["link"]
         self.assertEqual(status["held_by"], [{"id": "companion", "title": "语音搭子"},
                                              {"id": "local_one", "title": "本机的"}])
-        await self.svc.holders_from([{"id": "companion", "on": False}])     # it stopped meanwhile
+        await self.svc.apps.holders_from([{"id": "companion", "on": False}])     # it stopped meanwhile
         self.assertEqual((await self.held(), self.told[-1]), ([], (False, link.IDLE)))
 
     async def test_the_loop_hears_who_keeps_the_link(self):
@@ -195,13 +195,13 @@ class Holders(unittest.IsolatedAsyncioTestCase):
         rows = [{"id": "voice", "title": "语音搭子", "on": True, "link": "live"},
                 {"id": "cocreate", "title": "数据共创", "on": True, "link": "live"},
                 {"id": "guild", "title": "公会聊天", "on": True}]
-        await self.svc.holders_from(rows)
+        await self.svc.apps.holders_from(rows)
         self.assertEqual((self.told[-1], kept[-1]), ((True, link.IDLE), ("数据共创", "语音搭子")))
         n = len(kept)
-        await self.svc.holders_from(rows)                                    # read again, nothing new: not told again
+        await self.svc.apps.holders_from(rows)                                    # read again, nothing new: not told again
         self.assertEqual(len(kept), n)
         rows[0]["title"] = "语音搭子 2"                                       # the same holders, one renamed
-        await self.svc.holders_from(rows)
+        await self.svc.apps.holders_from(rows)
         self.assertEqual(kept[-1], ("数据共创", "语音搭子 2"))
         await self.svc.settings(dict(link_mode="always"))
         self.assertEqual((self.told[-1], kept[-1]), ((True, link.IDLE), ()))
@@ -212,7 +212,7 @@ class Holders(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((self.told[-1], kept[-1]), ((True, link.IDLE), ("语音搭子 2",)))
         self.svc.game_gone()                                                 # they hold it on into the next process
         self.assertEqual((self.told[-1], kept[-1]), ((True, link.IDLE), ("语音搭子 2",)))
-        await self.svc.holders_from([])                                      # ... till kit.apps says none run
+        await self.svc.apps.holders_from([])                                      # ... till kit.apps says none run
         self.assertEqual((self.told[-1], kept[-1]), ((False, link.IDLE), ()))
 
     async def test_kit_ready_reads_kit_apps(self):
@@ -222,10 +222,10 @@ class Holders(unittest.IsolatedAsyncioTestCase):
         async def kit_read(name, args=None):
             asked.append(name)
             return rows
-        with mock.patch.object(self.svc, "kit_read", kit_read), mock.patch.object(self.svc, "link_is_up", lambda: True), \
+        with mock.patch.object(self.svc.kitside, "kit_read", kit_read), mock.patch.object(self.svc, "link_is_up", lambda: True), \
                 mock.patch.object(self.svc, "ui_session", lambda: 7), \
-                mock.patch.object(self.svc, "tell_roster", mock.AsyncMock()), \
-                mock.patch.object(self.svc, "reactions_hear_again", mock.AsyncMock()):
+                mock.patch.object(self.svc.apps, "tell_roster", mock.AsyncMock()), \
+                mock.patch.object(self.svc.localext, "reactions_hear_again", mock.AsyncMock()):
             self.emit("kit.ready", {"revision": "r1", "version": "0.7.0"})
             await self.settle()
             self.assertEqual(asked, ["kit.apps"])
@@ -242,11 +242,11 @@ class Holders(unittest.IsolatedAsyncioTestCase):
 
         async def gone(name, args=None):
             raise ApiError(409, "link_down", "no frames")
-        self.svc.hold("companion", True)
-        with mock.patch.object(self.svc, "kit_read", gone), mock.patch.object(self.svc, "link_is_up", lambda: True), \
+        self.svc.linkctl.hold("companion", True)
+        with mock.patch.object(self.svc.kitside, "kit_read", gone), mock.patch.object(self.svc, "link_is_up", lambda: True), \
                 mock.patch.object(self.svc, "ui_session", lambda: 7), \
-                mock.patch.object(self.svc, "tell_roster", mock.AsyncMock()):
-            await self.svc.reconcile_local_apps()
+                mock.patch.object(self.svc.apps, "tell_roster", mock.AsyncMock()):
+            await self.svc.apps.reconcile_local_apps()
         self.assertEqual(await self.held(), ["companion"])                  # not read: kept as it was
 
     async def test_a_wuxiankit_that_is_too_old_is_told_nothing(self):
@@ -260,10 +260,10 @@ class Holders(unittest.IsolatedAsyncioTestCase):
             asked.append(name)
             return {"result": {}}
         self.assertEqual((await self.svc.status())["kit"], {"version": None})    # no game seen: nothing said
-        with mock.patch.object(self.svc, "kit_read", kit_read), mock.patch.object(self.svc, "link_is_up", lambda: True), \
+        with mock.patch.object(self.svc.kitside, "kit_read", kit_read), mock.patch.object(self.svc, "link_is_up", lambda: True), \
                 mock.patch.object(self.svc, "ui_session", lambda: 7), \
                 mock.patch.object(self.svc, "call_exposed", call_exposed), \
-                mock.patch.object(self.svc, "reactions_hear_again", mock.AsyncMock()):
+                mock.patch.object(self.svc.localext, "reactions_hear_again", mock.AsyncMock()):
             for version in ("0.6.0", "0.6.1"):
                 self.emit("kit.ready", {"revision": "r1", "version": version})
                 await self.settle()
@@ -289,12 +289,12 @@ class Holders(unittest.IsolatedAsyncioTestCase):
                 self.svc.kit_event("kit.ready", {"version": "0.9.0", "revision": "r2"})
                 return {"revision": "r1"}
             return {"revision": "r1", "kit": "0.6.1"}
-        with mock.patch.object(self.svc, "kit_read", kit_read), \
-                mock.patch.object(self.svc, "kit_manifest_known", lambda: None), \
-                mock.patch.object(self.svc, "reconcile_local_apps", mock.AsyncMock()), \
-                mock.patch.object(self.svc, "reactions_hear_again", mock.AsyncMock()):
-            self.assertEqual(await self.svc.kit_asked(), "0.9.0")
-        self.assertIsNone(self.svc.kit_outdated())
+        with mock.patch.object(self.svc.kitside, "kit_read", kit_read), \
+                mock.patch.object(self.svc.kitside, "kit_manifest_known", lambda: None), \
+                mock.patch.object(self.svc.apps, "reconcile_local_apps", mock.AsyncMock()), \
+                mock.patch.object(self.svc.localext, "reactions_hear_again", mock.AsyncMock()):
+            self.assertEqual(await self.svc.kitside.kit_asked(), "0.9.0")
+        self.assertIsNone(self.svc.kitside.kit_outdated())
 
     async def test_the_version_is_asked_when_no_kit_ready_said_it(self):
         """this program started while the game ran on: the manifest known when its revision is the game's, else the
@@ -305,18 +305,18 @@ class Holders(unittest.IsolatedAsyncioTestCase):
         async def kit_read(name, args=None):
             asked.append(name)
             return {"kit.revision": {"revision": game["revision"]}, "kit.manifest": game}.get(name, [])
-        with mock.patch.object(self.svc, "kit_read", kit_read), mock.patch.object(self.svc, "link_is_up", lambda: True), \
+        with mock.patch.object(self.svc.kitside, "kit_read", kit_read), mock.patch.object(self.svc, "link_is_up", lambda: True), \
                 mock.patch.object(self.svc, "ui_session", lambda: 7), \
-                mock.patch.object(self.svc, "tell_roster", mock.AsyncMock()) as told, \
-                mock.patch.object(self.svc, "kit_manifest_known", lambda: {"revision": "r1", "kit": "0.7.0"}):
-            await self.svc.reconcile_local_apps()                           # the one kept is another's: asked
+                mock.patch.object(self.svc.apps, "tell_roster", mock.AsyncMock()) as told, \
+                mock.patch.object(self.svc.kitside, "kit_manifest_known", lambda: {"revision": "r1", "kit": "0.7.0"}):
+            await self.svc.apps.reconcile_local_apps()                           # the one kept is another's: asked
             self.assertEqual(asked, ["kit.revision", "kit.manifest"])
             self.assertEqual((await self.svc.status())["kit"]["outdated"], {"needs": "0.7.0", "has": "0.6.1"})
             told.assert_not_awaited()
             self.svc.worker.on_game_gone()
             asked.clear()
             game.update(revision="r1")                                       # the one kept is the game's: its version
-            await self.svc.reconcile_local_apps()
+            await self.svc.apps.reconcile_local_apps()
             self.assertEqual(asked, ["kit.revision", "kit.apps"])
             self.assertEqual((await self.svc.status())["kit"], {"version": "0.7.0"})
             told.assert_awaited()
@@ -334,12 +334,12 @@ class Holders(unittest.IsolatedAsyncioTestCase):
         async def call_exposed(addon, name, args=None, timeout_ms=10000, shared=None, most=None):
             called.append(name)
             return {"result": {}}
-        with mock.patch.object(self.svc, "kit_read", kit_read), mock.patch.object(self.svc, "link_is_up", lambda: True), \
+        with mock.patch.object(self.svc.kitside, "kit_read", kit_read), mock.patch.object(self.svc, "link_is_up", lambda: True), \
                 mock.patch.object(self.svc, "ui_session", lambda: 7), \
                 mock.patch.object(self.svc, "call_exposed", call_exposed), \
-                mock.patch.object(self.svc, "drive_sync", mock.AsyncMock()) as synced:
-            await self.svc.reconcile_local_apps()
-            await self.svc.reconcile_local_apps(ready=True)
+                mock.patch.object(self.svc.apps, "drive_sync", mock.AsyncMock()) as synced:
+            await self.svc.apps.reconcile_local_apps()
+            await self.svc.apps.reconcile_local_apps(ready=True)
         self.assertEqual(read, ["kit.revision", "kit.revision"])          # asked quietly (not listed in the game)
         self.assertEqual(called, [])
         self.assertEqual(synced.await_count, 2)
@@ -353,14 +353,14 @@ class Holders(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.held(), self.told[-1]), (["companion"], (True, link.IDLE)))
         self.svc.open_failed("no frames")                                    # the next game not up yet: kept
         self.assertEqual(await self.held(), ["companion"])
-        self.svc.holders_kept -= service.HOLD_KEPT                           # failing that much later: let go
+        self.svc.linkctl.holders_kept -= linkctl.HOLD_KEPT                           # failing that much later: let go
         self.svc.open_failed("no frames")
         self.assertEqual((await self.held(), self.told[-1]), ([], (False, link.IDLE)))
         self.emit("kit.app", {"app": "companion", "on": True, "link": "live"})
         await self.settle()
         self.svc.worker.on_game_gone()
-        await self.svc.holders_from([{"id": "companion", "on": False, "link": "live"}])   # the new game: not running
-        self.assertEqual((await self.held(), self.svc.holders_kept), ([], None))
+        await self.svc.apps.holders_from([{"id": "companion", "on": False, "link": "live"}])   # the new game: not running
+        self.assertEqual((await self.held(), self.svc.linkctl.holders_kept), ([], None))
 
 
 class LoopSaysTheGameIsGone(unittest.TestCase):

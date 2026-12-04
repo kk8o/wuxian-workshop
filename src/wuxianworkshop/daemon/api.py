@@ -10,6 +10,7 @@ from ..paths import daemon_file
 LOG_KINDS = ("ERR", "OUT", "WARN", "BLOCKED", "DROPPED", "RUN", "RELOAD", "EVENT", "SNAP", "WATCH", "SLOTS", "INFO")
 
 
+MAX_TIMEOUT_MS = 600_000
 READ_WAITS = (0.01, 0.02, 0.05)         # seconds between reads of a daemon.json that is being replaced
 
 
@@ -45,6 +46,22 @@ class ApiError(Exception):
 
     def body(self):
         return {"error": dict(code=self.code, message=self.message, **self.extra), **self.extra}
+
+
+def timeout_seconds(ms, default):
+    """a request's timeout_ms (default when None) in seconds; ApiError bad_request when it is no number up to
+    MAX_TIMEOUT_MS"""
+    if ms is None:
+        ms = default
+    if not isinstance(ms, (int, float)) or isinstance(ms, bool) or not 0 < ms <= MAX_TIMEOUT_MS:
+        raise ApiError(400, "bad_request", f"timeout_ms: a number of milliseconds up to {MAX_TIMEOUT_MS}")
+    return ms / 1000
+
+
+def retrieved(fut):
+    """(a done callback) a Future nobody may await any more: its exception counts as seen"""
+    if not fut.cancelled():
+        fut.exception()
 
 
 _RUN = re.compile(r"^(\d+) (ok|error) (.*)$", re.S)

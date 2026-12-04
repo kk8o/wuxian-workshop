@@ -189,7 +189,7 @@ class LocalDaemon:
         cls.svc = cls.handle.service
         cls.kit = Kit(cls.svc)
         cls.svc.call_exposed = cls.kit.call_exposed
-        cls.svc.kit_manifest_known = lambda: KIT_MANIFEST
+        cls.svc.kitside.kit_manifest_known = lambda: KIT_MANIFEST
         cls.addons = addons
 
     @classmethod
@@ -209,9 +209,9 @@ class LocalDaemon:
         self.kit.syncs = False
         self.kit.hashes.clear()
         self.kit.refuse.clear()
-        self.svc.kit_manifest_known = lambda: KIT_MANIFEST
-        self.svc.sync_missing = None
-        self.svc.ready_session = None                      # (one UI session for all the tests: each a new one)
+        self.svc.kitside.kit_manifest_known = lambda: KIT_MANIFEST
+        self.svc.apps.sync_missing = None
+        self.svc.apps.ready_session = None                      # (one UI session for all the tests: each a new one)
 
     def tearDown(self):
         self.ok("POST", "/api/reactions/clear", {})
@@ -237,7 +237,7 @@ class LocalDaemon:
 
     def settled(self):
         """the background round of reconciling the last change started (reconcile_later) has ended"""
-        future = self.svc.reconciling
+        future = self.svc.apps.reconciling
         if future is not None:
             try:
                 future.result(30)
@@ -322,7 +322,7 @@ class LocalApi(LocalDaemon, unittest.TestCase):
         self.assertIsNone(host.kit())                                          # (this manifest does not say)
         host.client_interface()                                                # never an error
         folder = make_extension(self.root / "ext" / "zed", "zed")
-        with mock.patch.object(self.svc, "kit_manifest_known", return_value=dict(ZED_MANIFEST, kit="0.7.1")):
+        with mock.patch.object(self.svc.kitside, "kit_manifest_known", return_value=dict(ZED_MANIFEST, kit="0.7.1")):
             self.assertEqual((host.taken_ids(), host.kit()), ({"zed": None}, "0.7.1"))
             self.assertIn("zed", self.fails("POST", "/api/local/add", {"path": str(folder)}, 400, "bad_manifest"))
         self.ok("POST", "/api/local/add", {"path": str(folder)})               # free again: it is added
@@ -531,7 +531,7 @@ class LocalApi(LocalDaemon, unittest.TestCase):
         self.fails("POST", "/api/local/add", {"path": str(out / "junk.zip")}, 400, "bad_package")
         self.fails("POST", "/api/local/add", {"path": str(out / "none.zip")}, 400, "bad_package")
         taken = K.pack(make_extension(self.root / "ext" / "zed2", "zed"), out)["file"]
-        with mock.patch.object(self.svc, "kit_manifest_known", return_value=ZED_MANIFEST):   # an id WuxianKit has
+        with mock.patch.object(self.svc.kitside, "kit_manifest_known", return_value=ZED_MANIFEST):   # an id WuxianKit has
             status, res = self.call("POST", "/api/local/add", {"path": taken})
         self.assertEqual((status, res["error"]["code"]), (400, "bad_package"), res)
         self.assertTrue(res["problems"])
@@ -660,7 +660,7 @@ class LocalApi(LocalDaemon, unittest.TestCase):
     def test_apps_synced(self):
         """I3: a WuxianKit that takes kit.local.sync gets a round in one call, and one more with the declarations it
         lacks; nothing else is asked (no kit.apps, describe, declare, forget, kit.local.set)"""
-        self.svc.kit_manifest_known = lambda: SYNC_MANIFEST
+        self.svc.kitside.kit_manifest_known = lambda: SYNC_MANIFEST
         self.kit.syncs = True
         app = {"app": "companion", "title": "语音搭子", "prompt": "companion", "hear": ["game:combat"]}
         _, folder = self.add(apps=[app])
@@ -670,7 +670,7 @@ class LocalApi(LocalDaemon, unittest.TestCase):
         time.sleep(0.3)
         syncs = self.kit.asked("kit.local.sync")
         self.assertEqual([[a.get("decl") for a in s["apps"]] for s in syncs[-2:]], [[None], [app]])
-        self.assertEqual(syncs[-1]["apps"][0]["hash"], self.svc.sync_hash(app))
+        self.assertEqual(syncs[-1]["apps"][0]["hash"], self.svc.apps.sync_hash(app))
         self.assertEqual([r["id"] for r in self.kit.roster], ["fx"])
         # (the list itself goes when it changes, as before: kit.local.set; the round's sync then has the same one)
         lone = {n for n, _ in self.kit.calls} - {"kit.local.sync", "kit.local.set", "kit.revision", "kit.manifest"}
@@ -703,7 +703,7 @@ class LocalApi(LocalDaemon, unittest.TestCase):
     def test_an_older_kit_without_sync(self):
         """a manifest that lists kit.local.sync kept from another WuxianKit, the game's has none: the round goes the
         older way, and does not try kit.local.sync again in this UI session"""
-        self.svc.kit_manifest_known = lambda: SYNC_MANIFEST
+        self.svc.kitside.kit_manifest_known = lambda: SYNC_MANIFEST
         app = {"app": "companion", "title": "语音搭子", "prompt": "companion", "hear": ["game:combat"]}
         self.add(apps=[app])
         self.assertTrue(until(lambda: self.kit.asked("kit.app.declare")), self.kit.calls)

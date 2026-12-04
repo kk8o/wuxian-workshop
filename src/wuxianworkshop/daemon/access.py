@@ -1,0 +1,262 @@
+"""Agent 接入 on the 扩展 page (Service.access): WuxianKit's tools as agents get them, the apps an agent can be handed,
+and the MCP servers that serve agents now (the daemon's own /mcp, and each stdio `wuxian mcp` by its reports).
+
+Needs: the backend the page's own view of WuxianKit reads through (the Service), the program's version and start,
+getters of the daemon's /mcp server and of its lazy builder (both set by the server after the service is made), the kit
+side (its reads), the local apps (the kit.apps rows the last round read), and link_word / ui_session / addons_dir."""
+import asyncio
+import copy
+import os
+import time
+
+from .. import compat, extensions
+from .api import ApiError
+
+
+class AgentAccess:
+    MCP_GONE = 75                             # seconds without a report before a stdio server counts as gone (it reports every 20)
+
+    def __init__(self, *, backend, version, started, mcp, lazy, kitside, apps, link_word, ui_session, addons_dir):
+        self.backend, self.version, self.started, self.mcp, self.lazy = backend, version, started, mcp, lazy
+        self.kitside, self.apps = kitside, apps
+        self.link_word, self.ui_session, self.addons_dir = link_word, ui_session, addons_dir
+        self.mcp_reports = {}        # pid -> what a stdio MCP server last reported (mcp_report): the 扩展 page's Agent 接入
+        self.kit_view = None         # mcp.kit.KitTools of the page, made when it first looks
+
+    def view_known(self):
+        """the daemon's view of WuxianKit that is there now (/mcp's, else the page's own), or None"""
+        return getattr(self.mcp(), "kit_tools", None) or self.kit_view
+
+    @staticmethod
+    def number(v):
+        return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+    @staticmethod
+    def word(v):
+        return v if isinstance(v, str) else None
+
+    def report_agent(self, a):
+        """one agent of a report, as far as it is what Presence makes (anything else left out)"""
+        c = a.get("client") if isinstance(a.get("client"), dict) else None
+        client = {"name": c["name"], "version": self.word(c.get("version"))} if c and self.word(c.get("name")) else None
+        calls, tools = self.number(a.get("calls")), self.number(a.get("tools"))
+        return dict(client=client, protocol=self.word(a.get("protocol")), first=self.number(a.get("first")),
+                    last=self.number(a.get("last")), listed=self.number(a.get("listed")), calls=int(calls or 0),
+                    tools=int(tools) if tools is not None else None, revision=self.word(a.get("revision")))
+
+    def mcp_report(self, body):
+        """a stdio MCP server's report (mcp.server.report): kept by its pid until it has been silent MCP_GONE seconds;
+        what is not of the report's shape is left out"""
+        if not isinstance(body, dict) or not isinstance(body.get("pid"), int) or isinstance(body.get("pid"), bool):
+            raise ApiError(400, "bad_request", "pid: the MCP server's process id")
+        agents = body.get("agents")
+        if agents is not None and not isinstance(agents, list):
+            raise ApiError(400, "bad_request", "agents: a list")
+        kit = body.get("kit") if isinstance(body.get("kit"), dict) else None
+        tools = self.number((kit or {}).get("tools"))
+        record = dict(pid=body["pid"], version=self.word(body.get("version")), started=self.number(body.get("started")),
+                      source_changed=body.get("source_changed") is True,
+                      agents=[self.report_agent(a) for a in agents or [] if isinstance(a, dict)][:20],
+                      kit=None if kit is None else dict(tools=int(tools or 0), revision=self.word(kit.get("revision"))),
+                      seen=time.time())
+        self.mcp_reports[record["pid"]] = record
+        self.forget_silent()
+        return dict(ok=True)
+
+    def forget_silent(self):
+        now = time.time()
+        for pid, record in list(self.mcp_reports.items()):
+            if now - record["seen"] > self.MCP_GONE:
+                self.mcp_reports.pop(pid, None)
+
+    def agents_seen(self):
+        """{seen, stale}: the agents of the MCP servers that serve them now, and how many of the stdio ones run older
+        code than this program (as access_row says stale)"""
+        stale = seen = 0
+        now = time.time()
+        for record in list(self.mcp_reports.values()):
+            if now - record.get("seen", now) > self.MCP_GONE:
+                continue
+            seen += max(1, len(record.get("agents") or []))
+            older = compat.compare(record.get("version"), self.version)
+            if record.get("version") is None or (older is not None and older < 0) or record.get("source_changed"):
+                stale += 1
+        presence = getattr(self.mcp(), "presence", None)
+        if presence is not None:
+            try:
+                seen += len(presence.view())
+            except Exception:
+                pass
+        return dict(seen=seen, stale=stale)
+
+    def kit_views(self):
+        """the views of the game's WuxianKit the daemon keeps: its own /mcp's (shared with the 扩展 page)"""
+        kit = getattr(self.mcp(), "kit_tools", None)
+        return [k for k in (kit, self.kit_view) if k is not None]
+
+    def kit_changed(self):
+        """(any thread) WuxianKit may be another now (a new UI session, an install or a removal): the views ask the
+        game again at their next look"""
+        for kit in self.kit_views():
+            kit.stale = True
+
+    async def agent_access(self, refresh=False):
+        """{kit: the game's WuxianKit as the agents' tools come from it (None: none, or never seen), kit_state (running;
+        cached: the game away, the last one kept; absent: not in the AddOns folder; stopped: installed but not running;
+        unknown: the game away and none seen), kit_addon: what the game folder holds of it ({there, version}; None: no game
+        folder), servers: the MCP servers that serve agents now, a row per agent, each with its state against this program
+        and that kit}. The kit is /mcp's own view of it (the page's own when there is no /mcp): read from the game when it
+        is online, else the manifest kept on disk. An extension's tools are its capabilities'; wk_docs, wk_wait and
+        wk_propose go with WuxianKit's own (kit). Asked before /mcp is built, it has it built now and waits: its view of the
+        kit is the one to use, and the mcp package is not imported on this loop. While the link stands by the game is
+        not asked (the page asks every 20 s, and each ask from standby opens a session): what the view knows answers,
+        until refresh (the player's 刷新) or a session that is open anyway"""
+        from ..mcp import kit as kit_tools
+        view = await self.page_kit()
+        if refresh:
+            view.stale = True
+        asked = refresh or self.link_word() != "standby"
+        await view.current(wait=True, ask=asked)
+        try:
+            addons = self.addons_dir()
+        except ApiError:
+            addons = None
+        kit_addon = None
+        if addons is not None:                               # installed but not running: disabled, or a restart away
+            there, version = await asyncio.to_thread(extensions.installed, addons, kit_tools.ADDON)
+            kit_addon = dict(there=there, version=version)
+        manifest, kit = view.manifest, None
+        if manifest:
+            exts, names = [], set(view.ids.values())
+            for eid, ext in view.exts.items():               # the view's: what it could read of the manifest
+                caps = [c for c in ext.get("capabilities") or [] if isinstance(c, dict) and c.get("id") in names]
+                exts.append(dict(id=eid, title=kit_tools.text(ext.get("title")) or None, version=self.word(ext.get("version")),
+                                 addon=self.word(ext.get("addon")), builtin=bool(ext.get("builtin")),
+                                 state=self.word(ext.get("state")),
+                                 tools=[dict(name=kit_tools.tool_name(c["id"]), cap=c["id"], kind=c.get("kind"),
+                                             label=kit_tools.kind_label(c)[0], title=kit_tools.text(c.get("title")) or None)
+                                        for c in caps]))
+            general = [dict(name=t.name, cap=None, kind=None, label="Proposal" if t.name == kit_tools.PROPOSE.name else "Read",
+                            title=t.title) for t in view.tools if t.name not in view.ids]
+            own = next((e for e in exts if e["id"] == "kit"), None)
+            if own is None:
+                own = dict(id="kit", title=None, version=self.word(manifest.get("kit")), addon=None, builtin=True,
+                           state="on", tools=[])
+                exts.insert(0, own)
+            own["tools"] += general
+            kit = dict(version=self.word(manifest.get("kit")), protocol=manifest.get("protocol"),
+                       revision=self.word(manifest.get("revision")), language=self.word(manifest.get("language")),
+                       tools=len(view.tools), extensions=exts, source="cache" if view.away or view.checked is None else "game",
+                       newer=bool(kit_tools.newer(manifest)))
+        if kit is not None:
+            kit_state = "cached" if kit["source"] == "cache" else "running"
+        elif view.away or (not asked and view.checked is None and (kit_addon or {}).get("there")):
+            kit_state = "unknown"                            # (standing by, never asked: not known whether it runs)
+        else:
+            kit_state = "stopped" if kit_addon and kit_addon["there"] else "absent"
+        self.forget_silent()
+        rows = []
+        for record in list(self.mcp_reports.values()):
+            for agent in record["agents"] or [None]:          # a process no agent has talked to yet: one row
+                rows.append(self.access_row("stdio", record, agent, kit))
+        local = self.mcp()
+        if local is not None and getattr(local, "presence", None) is not None:
+            record = dict(pid=os.getpid(), version=self.version, started=round(self.started), source_changed=False)
+            for agent in local.presence.view():
+                rows.append(self.access_row("http", record, agent, kit))
+        rows.sort(key=lambda r: -(r["last"] or 0))
+        return dict(kit=kit, kit_state=kit_state, kit_addon=kit_addon, servers=rows, program=self.version, now=time.time())
+
+    async def page_kit(self):
+        """the view of the game's WuxianKit the pages read: /mcp's own (had built now when it is not yet: its view is the
+        one to use, and the mcp package is not imported on this loop), else one of the pages' own"""
+        lazy = self.lazy()
+        if lazy is not None and not lazy.built.is_set():
+            lazy.wanted.set()
+            await lazy.built.wait()
+        from ..mcp import kit as kit_tools
+        view = getattr(self.mcp(), "kit_tools", None)
+        if view is None:
+            if self.kit_view is None:
+                self.kit_view = kit_tools.KitTools(self.backend)
+            view = self.kit_view
+        return view
+
+    async def kit_apps(self, refresh=False):
+        """WuxianKit's apps for the 接入 Agent page: {online, apps: [{id, title, by, addon, temp (a temporary app: an
+        agent's, not remembered), prompt, start (the line that hands the app to an agent; None: it has no prompt, or a
+        WuxianKit before it), on, blocked (why it cannot start while off), extension {id, title, on} | None, skill
+        {name, title, description, needs, mcp} | None}]}. online: the game's WuxianKit answered kit.apps; else the apps
+        of the manifest kept on disk (none without one), on and blocked None. blocked comes from kit.apps (WuxianKit
+        0.6), never from kit.app.status: that is the agent's
+        heartbeat and would keep the app alive. The skill is the one the app's prompt names in the app's docs folder
+        (the manifest says it, kit.apps does not), else the one wk_docs gives by that name; the extension, the app's
+        own as kit.apps and the manifest say it. While the link stands by the game is not asked (as agent_access): the
+        rows the last round read in this UI session answer, their on as kit.app events said it since, until refresh"""
+        from ..mcp import kit as kit_tools
+        view = await self.page_kit()
+        if refresh:
+            view.stale = True
+        asked = refresh or self.link_word() != "standby"
+        manifest = await view.current(wait=True, ask=asked)
+        live = None
+        seen = self.apps.apps_seen
+        if manifest and not asked and seen is not None and seen[0] == self.ui_session():
+            live = copy.deepcopy(seen[1])
+        elif manifest and not view.away and asked:
+            try:
+                live = await self.kitside.kit_read("kit.apps")
+            except ApiError:                                 # the game away, or it runs no WuxianKit
+                live = None
+            if not isinstance(live, list):
+                live = None
+        known = {a["id"]: a for a in kit_tools.apps_of(manifest)}
+        rows = kit_tools.apps_of({"apps": live}) if live is not None else list(known.values())
+        states = {a.get("id"): a for a in live or [] if isinstance(a, dict)}
+        skills = await view.skills() if manifest else []
+        out = []
+        for a in rows:
+            kept = known.get(a["id"]) or {}
+            state = states.get(a["id"]) or {}
+            on = state.get("on") if isinstance(state.get("on"), bool) else None
+            blocked = state.get("blocked") if isinstance(state.get("blocked"), str) else None
+            eid, docs = a["extension"] or kept.get("extension"), a["docs"] or kept.get("docs")
+            skill = None
+            if a["prompt"]:
+                skill = (next((s for s in skills if docs and s["docs"] == docs and s["name"] == a["prompt"]), None)
+                         or next((s for s in skills if s["prompt"] == a["prompt"]), None))
+            ext = view.exts.get(eid) if eid else None
+            start = a["start"] or kept.get("start")
+            out.append(dict(id=a["id"], title=a["title"], by=self.word(a["by"]), addon=a["addon"], temp=a["temp"], prompt=a["prompt"], start=start, on=on, blocked=blocked,
+                            extension=None if ext is None else dict(
+                                id=ext.get("id"), title=kit_tools.text(ext.get("title")) or ext.get("id"),
+                                on=ext.get("state") == "on"),
+                            skill=None if skill is None else dict(
+                                name=skill["prompt"], title=skill["title"], description=skill["description"],
+                                needs=list(skill["needs"]), mcp=[dict(m) for m in skill["mcp"]])))
+        return dict(online=live is not None, apps=out)
+
+    def access_row(self, kind, record, agent, kit):
+        """one agent of an MCP server (a Presence record; None: a server no agent has talked to yet), and its state: stale
+        (the server runs older code than this program: restart the agent's session), unlisted (it has not asked for the
+        tools yet), no_kit (the tools it got have no wk_ ones though the game has WuxianKit), behind (they came from
+        another manifest, or the game runs no WuxianKit any more: an agent that hears of list changes lists them again on
+        its own, others need a restart), current. What it got is its last tool list"""
+        from ..mcp.server import version_key
+        agent = agent or {}
+        got = dict(tools=agent.get("tools"), revision=agent.get("revision")) if agent.get("listed") else None
+        if version_key(record.get("version")) < version_key(self.version) or record.get("source_changed"):
+            state = "stale"
+        elif got is None:
+            state = "unlisted"
+        elif kit is not None and not kit["newer"] and not got.get("tools"):
+            state = "no_kit"
+        elif got.get("revision") != kit["revision"] if kit is not None else got.get("tools"):
+            state = "behind"
+        else:
+            state = "current"
+        client = agent.get("client") if isinstance(agent.get("client"), dict) else None
+        return dict(kind=kind, pid=record.get("pid"), version=record.get("version"), started=record.get("started"),
+                    client=client, protocol=agent.get("protocol"), first=agent.get("first"), last=agent.get("last"),
+                    calls=agent.get("calls") or 0, listed=agent.get("listed"), tools=(got or {}).get("tools"),
+                    revision=(got or {}).get("revision"), state=state)

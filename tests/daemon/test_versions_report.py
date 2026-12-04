@@ -15,7 +15,7 @@ from unittest import mock
 from tests.daemon.test_standby_daemon import Worker
 from wuxianworkshop import __version__, compat
 from wuxianworkshop.daemon.journal import Journal
-from wuxianworkshop.daemon import service
+from wuxianworkshop.daemon import service, versions
 from wuxianworkshop.daemon.service import KIT_NEEDS, Service
 from wuxianworkshop.mcp import server
 
@@ -44,10 +44,10 @@ class Versions(unittest.TestCase):
         self.svc.worker.comp = SimpleNamespace(current=5, sessions={5: SimpleNamespace(version_text=version)})
 
     def items(self, **kw):
-        return {i["id"]: i for i in self.svc.versions(**kw)["items"]}
+        return {i["id"]: i for i in self.svc.version_report.versions(**kw)["items"]}
 
     def hint(self, item="wowbridge"):
-        return asyncio.run(self.svc.version_hint(item))
+        return asyncio.run(self.svc.version_report.version_hint(item))
 
     def test_running_against_installed(self):
         """WoWBridge and WuxianKit: pending while the game runs another version than the .toc says; the WuxianKit
@@ -55,14 +55,14 @@ class Versions(unittest.TestCase):
         toc(self.addons / "WoWBridge", "99.0.1")                    # newer than any App: the .toc decides
         self.hello("99.0.0")
         toc(self.addons / "WuxianKit", "0.7.1", "workshop 0.10.0")
-        self.svc.kit_seen = "0.7.0"
+        self.svc.kitside.kit_seen = "0.7.0"
         items = self.items()
         self.assertEqual((items["wowbridge"]["running"], items["wowbridge"]["installed"], items["wowbridge"]["state"]),
                          ("99.0.0", "99.0.1", "pending"))
         self.assertEqual((items["wuxiankit"]["running"], items["wuxiankit"]["installed"], items["wuxiankit"]["state"],
                           items["wuxiankit"]["needs"]), ("0.7.0", "0.7.1", "pending", {"workshop": "0.10.0"}))
         self.assertEqual(self.hint(), f"WoWBridge 99.0.1 is installed but the game still runs 99.0.0: {compat.RESTART}")
-        self.svc.kit_seen = "0.6.1"
+        self.svc.kitside.kit_seen = "0.6.1"
         self.assertEqual(self.items()["workshop"]["unmet"], [dict(name="WuxianKit", needs=KIT_NEEDS, has="0.6.1")])
         self.hello("99.0.1")
         self.assertIsNone(self.hint())
@@ -96,14 +96,14 @@ class Versions(unittest.TestCase):
             {"id": "foo", "addon": "Foo", "state": "on", "toc": "1.0"},
             {"id": "bar", "addon": "Bar", "state": "outdated", "toc": "2.0", "needs": {"EllesmereUI": "9.0"},
              "unmet": [{"name": "EllesmereUI", "needs": "9.0", "has": "8.0"}]}]}
-        self.svc.kit_seen = "0.7.1"
-        with mock.patch.object(self.svc, "kit_manifest_known", lambda: manifest):
+        self.svc.kitside.kit_seen = "0.7.1"
+        with mock.patch.object(self.svc.kitside, "kit_manifest_known", lambda: manifest):
             items = self.items()
             self.assertEqual((items["Foo"]["kind"], items["Foo"]["running"], items["Foo"]["installed"],
                               items["Foo"]["state"]), ("addon", "1.0", "1.1", "pending"))
             self.assertEqual((items["Bar"]["state"], items["Bar"]["unmet"]),        # the game read EllesmereUI 8.0
                              ("blocked", [dict(name="EllesmereUI", needs="9.0.0", has="8.0")]))
-            self.svc.kit_seen = "0.7.0"
+            self.svc.kitside.kit_seen = "0.7.0"
             self.assertNotIn("Foo", self.items())
 
     def test_a_gated_row_that_is_loaded(self):
@@ -115,8 +115,8 @@ class Versions(unittest.TestCase):
         manifest = {"kit": "0.10.0", "extensions": [
             {"id": "gated", "addon": "Gated", "state": "on", "gate": "outdated", "toc": "1.0",
              "needs": {"Other": "2.0"}, "unmet": [{"name": "Other", "needs": "2.0", "has": "1.0"}]}]}
-        self.svc.kit_seen = "0.10.0"
-        with mock.patch.object(self.svc, "kit_manifest_known", lambda: manifest):
+        self.svc.kitside.kit_seen = "0.10.0"
+        with mock.patch.object(self.svc.kitside, "kit_manifest_known", lambda: manifest):
             gated = self.items()["Gated"]
         self.assertEqual((gated["state"], gated["unmet"]), ("blocked", [dict(name="Other", needs="2.0.0", has="1.0")]))
 
@@ -126,26 +126,26 @@ class Versions(unittest.TestCase):
         toc(self.addons / "WuxianKit", "0.7.1", extra="## X-WuxianKit-Floor: 0.6.0\n")
         toc(self.addons / "Old", "1.0", "WuxianKit 0.5.0", extra="## X-WuxianKit-Extension: old\n")
         toc(self.addons / "Plain", "1.0", "WuxianKit 0.5.0")              # no extension: not judged
-        self.assertEqual(self.svc.versions_snapshot()["folders"]["WuxianKit"]["floor"], "0.6.0")
-        with mock.patch.object(self.svc, "versions_local_rows", lambda: [
+        self.assertEqual(self.svc.version_report.versions_snapshot()["folders"]["WuxianKit"]["floor"], "0.6.0")
+        with mock.patch.object(self.svc.version_report, "versions_local_rows", lambda: [
                 dict(id="plain", title="Plain", version="1.0", requires={}, addons=["Plain"])]):
-            report = self.svc.versions()
+            report = self.svc.version_report.versions()
         items = {i["id"]: i for i in report["items"]}
         self.assertNotIn("Old", items)                                    # neither catalog nor reported: no item
         self.assertEqual((items["plain"]["state"], items["plain"]["old"]), ("blocked", {"built": "0.5.0", "floor": "0.6.0"}))
         manifest = {"kit": "0.7.1", "floor": "0.5", "extensions": [{"id": "old", "addon": "Old", "state": "on", "toc": "1.0"}]}
-        self.svc.kit_seen = "0.7.1"
-        with mock.patch.object(self.svc, "kit_manifest_known", lambda: manifest):
-            self.assertEqual(self.svc.versions_snapshot()["folders"]["WuxianKit"]["floor"], "0.5.0")
+        self.svc.kitside.kit_seen = "0.7.1"
+        with mock.patch.object(self.svc.kitside, "kit_manifest_known", lambda: manifest):
+            self.assertEqual(self.svc.version_report.versions_snapshot()["folders"]["WuxianKit"]["floor"], "0.5.0")
             self.assertEqual(self.items()["Old"]["state"], "ok")
             manifest["floor"] = "0.6"
             old = self.items()["Old"]
             self.assertEqual((old["state"], old["old"], old["action"]), ("blocked", {"built": "0.5.0", "floor": "0.6.0"},
                                                                          "none"))
-            self.assertEqual(self.svc.versions()["next"]["text"], "Old was made for WuxianKit 0.5.0; WuxianKit 0.7.1 runs "
+            self.assertEqual(self.svc.version_report.versions()["next"]["text"], "Old was made for WuxianKit 0.5.0; WuxianKit 0.7.1 runs "
                                                                   "extensions made for 0.6.0 or later: update Old")
             del manifest["floor"]                                        # the running WuxianKit has none
-            self.assertIsNone(self.svc.versions_snapshot()["folders"]["WuxianKit"]["floor"])
+            self.assertIsNone(self.svc.version_report.versions_snapshot()["folders"]["WuxianKit"]["floor"])
 
     def test_local_extensions(self):
         """a local extension: requires.kit not met makes it blocked (it still starts), its addons' X-Wuxian-Requires
@@ -153,8 +153,8 @@ class Versions(unittest.TestCase):
         toc(self.addons / "WuxianKit", "0.7.0")
         toc(self.addons / "WuxianVoice", "1.0", "workshop 99.0")
         rows = [dict(id="voice", title="语音", version="1.0", requires={"kit": "0.7.1"}, addons=["WuxianVoice"])]
-        with mock.patch.object(self.svc, "versions_local_rows", lambda: rows):
-            report = self.svc.versions()
+        with mock.patch.object(self.svc.version_report, "versions_local_rows", lambda: rows):
+            report = self.svc.version_report.versions()
         items = {i["id"]: i for i in report["items"]}
         self.assertNotIn("WuxianVoice", items)
         self.assertEqual((items["voice"]["kind"], items["voice"]["state"], items["voice"]["needs"]),
@@ -164,12 +164,12 @@ class Versions(unittest.TestCase):
     def test_agents(self):
         """the stdio MCP servers that reported: one that runs an older program is stale (restart_agent)"""
         self.assertEqual(self.items()["mcp"]["state"], "unknown")
-        self.svc.mcp_reports[1] = dict(pid=1, version=__version__, agents=[{}], source_changed=False, seen=time.time())
+        self.svc.access.mcp_reports[1] = dict(pid=1, version=__version__, agents=[{}], source_changed=False, seen=time.time())
         self.assertEqual(self.items()["mcp"]["state"], "ok")
-        self.svc.mcp_reports[2] = dict(pid=2, version="0.0.1", agents=[], source_changed=False, seen=time.time())
-        report = self.svc.versions()
+        self.svc.access.mcp_reports[2] = dict(pid=2, version="0.0.1", agents=[], source_changed=False, seen=time.time())
+        report = self.svc.version_report.versions()
         self.assertEqual((report["next"]["action"], report["next"]["id"]), ("restart_agent", "mcp"))
-        self.svc.mcp_reports[2]["seen"] = time.time() - 600                    # gone: not counted
+        self.svc.access.mcp_reports[2]["seen"] = time.time() - 600                    # gone: not counted
         self.assertEqual(self.items()["mcp"]["state"], "ok")
 
     def test_never_a_failure(self):
@@ -179,14 +179,14 @@ class Versions(unittest.TestCase):
             return [e for e in self.svc.journal.since(0, 1000)[0] if "versions:" in e["text"]]
         with mock.patch.object(compat, "judge", side_effect=ValueError("boom")):
             for _ in range(3):
-                self.assertEqual(self.svc.versions(), dict(next=None, items=[]))
+                self.assertEqual(self.svc.version_report.versions(), dict(next=None, items=[]))
         self.assertEqual(len(said()), 1)
         with mock.patch.object(compat, "judge", side_effect=ValueError("bang")):
-            self.svc.versions()
+            self.svc.version_report.versions()
         self.assertEqual(len(said()), 2)
-        self.svc.versions()
+        self.svc.version_report.versions()
         with mock.patch.object(compat, "judge", side_effect=ValueError("bang")):
-            self.svc.versions()
+            self.svc.version_report.versions()
         self.assertEqual(len(said()), 3)
 
     def test_the_local_rows_are_kept(self):
@@ -203,10 +203,10 @@ class Versions(unittest.TestCase):
             self.assertEqual(self.items()["voice"]["installed"], "1.1")
             self.assertEqual(len(reads), 1)
             with mock.patch.object(self.svc, "soon", lambda coro: coro.close()), \
-                    mock.patch.object(self.svc, "roster_again"):
+                    mock.patch.object(self.svc.apps, "roster_again"):
                 self.svc.local_changed(7)
             self.assertEqual(self.items()["voice"]["installed"], "1.2")
-            self.svc.versions_local = (time.monotonic() - service.LOCAL_KEPT - 1, self.svc.versions_local[1])
+            self.svc.version_report.versions_local = (time.monotonic() - versions.LOCAL_KEPT - 1, self.svc.version_report.versions_local[1])
             self.assertEqual(self.items()["voice"]["installed"], "1.3")
 
     def test_the_hosts_version_rows(self):
@@ -231,7 +231,7 @@ class Versions(unittest.TestCase):
         in memory only, never the website"""
         from wuxianworkshop import extensions
         toc(self.addons / "WuxianKit", "0.10.0")
-        self.svc.kit_seen = "0.10.0"
+        self.svc.kitside.kit_seen = "0.10.0"
         store = extensions.catalog_store()
         store.parent.mkdir(parents=True, exist_ok=True)
         store.write_text('{"addons": [{"id": "wuxiankit", "folder": "WuxianKit", "version": "0.10.1"}]}',
@@ -255,11 +255,11 @@ class Versions(unittest.TestCase):
         self.assertIn("update WuxianKit to 0.10.1", items["wuxiankit"]["text"])
         reads = []
         self.svc.ext_catalog.refresh = lambda: reads.append(1) or setattr(self.svc.ext_catalog, "checked", time.time())
-        self.svc.catalog_check()
-        self.svc.catalog_check()                                                    # just read: not again
+        self.svc.catalog.catalog_check()
+        self.svc.catalog.catalog_check()                                                    # just read: not again
         self.assertEqual(len(reads), 1)
-        self.svc.ext_catalog.checked = time.time() - self.svc.CATALOG_AGE
-        self.svc.catalog_check()
+        self.svc.ext_catalog.checked = time.time() - self.svc.catalog.CATALOG_AGE
+        self.svc.catalog.catalog_check()
         self.assertEqual(len(reads), 2)
         self.assertFalse(Service(lambda on_debug, log: Worker(), journal=Journal(), sync_addons=True,
                                  read_catalog=False).read_catalog)
@@ -267,12 +267,12 @@ class Versions(unittest.TestCase):
         self.assertTrue(real.read_catalog)
         made = start(real)["wuxian-catalog"]
         self.assertEqual((made.args[0], made.kwargs["first"], made.kwargs["every"]),
-                         (real.catalog_check, service.CATALOG_FIRST, Service.CATALOG_AGE))
+                         (real.catalog.catalog_check, service.CATALOG_FIRST, real.catalog.CATALOG_AGE))
 
     def test_the_update_state_in_the_snapshot(self):
         """update_app's sentence follows the updater's state (versions_snapshot's app.update)"""
         self.svc.updater = SimpleNamespace(status=lambda: dict(state="ready", latest="99.0.0"))
-        report = self.svc.versions()
+        report = self.svc.version_report.versions()
         self.assertEqual(report["items"][0]["id"], "workshop")
         self.assertIn("重启并更新 (Restart and update)", report["items"][0]["text"])
 
@@ -280,13 +280,13 @@ class Versions(unittest.TestCase):
         """local_verdict: the text of a local extension's item when it is not fine (the host's player update), else
         None"""
         toc(self.addons / "WuxianKit", "0.10.0")
-        self.svc.kit_seen = "0.10.0"
+        self.svc.kitside.kit_seen = "0.10.0"
         rows = [dict(id="voice", title="语音", version="1.0", requires={"kit": "0.11.0"}, addons=[])]
-        with mock.patch.object(self.svc, "versions_local_rows", lambda: rows):
-            self.assertTrue(self.svc.local_verdict("voice").startswith("语音 needs WuxianKit 0.11.0"))
+        with mock.patch.object(self.svc.version_report, "versions_local_rows", lambda: rows):
+            self.assertTrue(self.svc.version_report.local_verdict("voice").startswith("语音 needs WuxianKit 0.11.0"))
             rows[0]["requires"] = {"kit": "0.10.0"}
-            self.assertIsNone(self.svc.local_verdict("voice"))
-            self.assertIsNone(self.svc.local_verdict("nobody"))
+            self.assertIsNone(self.svc.version_report.local_verdict("voice"))
+            self.assertIsNone(self.svc.version_report.local_verdict("nobody"))
 
 
 class McpStatus(unittest.TestCase):

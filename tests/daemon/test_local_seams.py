@@ -88,13 +88,13 @@ class LocalSeams(LocalDaemon, unittest.TestCase):
             self.assertTrue(until(lambda: self.kit.asked("kit.app.declare")), self.kit.calls)
             time.sleep(0.2)
             self.assertEqual([d["app"] for d in self.kit.asked("kit.app.declare")], ["companion"])
-            self.assertEqual(self.svc.app_held, {"snapper": "disabled"})
+            self.assertEqual(self.svc.apps.app_held, {"snapper": "disabled"})
             held.clear()                                                       # enabled, the UI reloaded
             self.kit.calls.clear()
             self.kit.emit("kit.ready", {})
             self.assertTrue(until(lambda: self.kit.asked("kit.app.declare")), self.kit.calls)
             self.assertEqual([d["app"] for d in self.kit.asked("kit.app.declare")], ["snapper"])
-            self.assertEqual(self.svc.app_held, {})
+            self.assertEqual(self.svc.apps.app_held, {})
 
     def test_turned_off_while_the_game_is_away(self):
         self.add(apps=[APP])
@@ -116,12 +116,12 @@ class LocalSeams(LocalDaemon, unittest.TestCase):
             self.ok("POST", "/api/local/set", {"id": "fx", "enabled": False})
             self.ok("POST", "/api/reactions/set", {"id": "g", "hear": "game:quest", "call": "sense.bags"})
         self.assertEqual(self.kit.calls, [])
-        self.assertTrue(self.svc.reactions_owed)
+        self.assertTrue(self.svc.localext.reactions_owed)
         self.svc.link_came_up(5)
         self.assertTrue(until(lambda: self.kit.asked("kit.app.forget") and self.kit.asked("kit.app.open")), self.kit.calls)
         self.assertEqual(self.kit.asked("kit.app.forget"), [{"app": "companion"}])
         self.assertEqual(self.kit.asked("kit.app.open")[-1]["temp"]["hear"], ["game:quest"])
-        self.assertFalse(self.svc.reactions_owed)
+        self.assertFalse(self.svc.localext.reactions_owed)
         self.kit.calls.clear()
         self.svc.link_came_up(5)                       # nothing owed, the same UI session: nothing asked, nothing opened
         time.sleep(0.3)
@@ -146,9 +146,9 @@ class LocalSeams(LocalDaemon, unittest.TestCase):
         time.sleep(0.3)
         self.assertEqual(len(self.kit.asked("kit.apps")), 1)                  # once
         self.assertEqual(self.kit.asked("kit.app.describe"), [])              # the revision they agreed in: as it was
-        self.assertFalse(self.svc.reconcile_owed)
+        self.assertFalse(self.svc.apps.reconcile_owed)
         self.kit.calls.clear()
-        with mock.patch("wuxianworkshop.daemon.service.RECONCILE_STALE", 0.0):  # an hour on: once more
+        with mock.patch("wuxianworkshop.daemon.localapps.RECONCILE_STALE", 0.0):  # an hour on: once more
             self.svc.link_came_up(5)
             self.assertTrue(until(lambda: self.kit.asked("kit.apps")), self.kit.calls)
         self.kit.calls.clear()
@@ -303,12 +303,12 @@ class LocalSeams(LocalDaemon, unittest.TestCase):
 
     def test_an_extensions_own_call_goes_on_the_chain_it_serves(self):
         self.add()
-        got = self.svc.extension_calls("fx", "fx.echo", {"text": "x"}, ["reaction:r1", "ext:a"]).result(30)
+        got = self.svc.localext.extension_calls("fx", "fx.echo", {"text": "x"}, ["reaction:r1", "ext:a"]).result(30)
         self.assertEqual(got["caller"], {"by": "extension", "id": "fx", "chain": ["reaction:r1", "ext:a", "ext:fx"]})
-        got = self.svc.extension_calls("fx", "fx.echo", {}).result(30)
+        got = self.svc.localext.extension_calls("fx", "fx.echo", {}).result(30)
         self.assertEqual(got["caller"], {"by": "extension", "id": "fx", "chain": ["ext:fx"]})
         with self.assertRaises(ApiError) as e:                                 # the fifth hop
-            self.svc.extension_calls("fx", "fx.echo", {}, ["reaction:r1", "ext:a", "ext:b", "ext:fx"]).result(30)
+            self.svc.localext.extension_calls("fx", "fx.echo", {}, ["reaction:r1", "ext:a", "ext:b", "ext:fx"]).result(30)
         self.assertEqual((e.exception.status, e.exception.code), (409, "loop"))
 
     # --- the reasons

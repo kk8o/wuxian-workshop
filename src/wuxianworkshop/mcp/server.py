@@ -411,7 +411,8 @@ CATALOG_FIELDS = ("id", "title", "summary", "folder", "version", "installed", "s
 def catalog_gate(listing, entry):
     """compat.install_gate's verdict for a catalog entry ({code, text, unmet} or None) from what the extensions listing
     says: this App's version, and the WuxianKit installed in the game's AddOns (its catalog row). The daemon's own
-    verdict (Service.install_gate) also weighs the WuxianKit the game runs now: that one is used where it is at hand"""
+    verdict (daemon/versions.py VersionReport.install_gate) also weighs the WuxianKit the game runs now: that one is
+    used where it is at hand"""
     folders = {}
     for a in listing.get("addons") or []:
         if isinstance(a, dict) and isinstance(a.get("folder"), str):

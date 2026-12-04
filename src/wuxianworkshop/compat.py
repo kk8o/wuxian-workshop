@@ -22,7 +22,7 @@ game's WuxianKit reports them) and local extensions with a game half (addons, or
 judged (one without is never too old; its requires.kit still counts as a minimum); the `workshop` item plays no part,
 WuxianKit itself and its built-in extensions are never too old.
 
-The judge (judge()) is a pure function over a plain snapshot of what the daemon knows (Service.versions_snapshot):
+The judge (judge()) is a pure function over a plain snapshot of what the daemon knows (daemon/versions.py VersionReport.versions_snapshot):
 
     {"app": {"version": "0.10.1", "latest": "0.10.2" | None,      # this App, and the update feed's newer one
              "update": the updater's state (updater.py: available / downloading / ready / unsupported / idle /

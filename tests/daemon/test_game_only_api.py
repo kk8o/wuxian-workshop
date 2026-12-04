@@ -9,7 +9,7 @@ from unittest import mock
 
 from tests.daemon.test_local_api import KIT_MANIFEST, LocalDaemon
 from tests.local.util import make_extension
-from wuxianworkshop.daemon import service as service_module
+from wuxianworkshop.daemon import localext
 
 RESTART = {"action": "restart_game", "text": "请重启游戏：新装的插件「LootPeek」重启后才会载入"}
 
@@ -26,7 +26,7 @@ class GameOnly(LocalDaemon, unittest.TestCase):
 
     def setUp(self):
         super().setUp()
-        step = mock.patch.object(service_module, "WAIT_STEP", 0.05)
+        step = mock.patch.object(localext, "WAIT_STEP", 0.05)
         step.start()
         self.addCleanup(step.stop)
 
@@ -143,7 +143,7 @@ class GameOnly(LocalDaemon, unittest.TestCase):
         self.assertGreaterEqual(time.monotonic() - t0, 0.25)
         self.assertEqual(self.wait(0)["timeout"], True)                         # 0: only a look
         t0 = time.monotonic()
-        with mock.patch.object(self.svc, "kit_manifest_known",
+        with mock.patch.object(self.svc.kitside, "kit_manifest_known",
                                lambda: listed() if time.monotonic() - t0 > 0.3 else KIT_MANIFEST):
             res = self.wait(30)
         self.assertEqual((res["was"], res["timeout"]), (RESTART, False))
@@ -156,12 +156,12 @@ class GameOnly(LocalDaemon, unittest.TestCase):
         self.new()
         self.ok("POST", "/api/local/load", {"id": "loot_peek"})
         t0 = time.monotonic()
-        with mock.patch.object(self.svc, "kit_manifest_known",
+        with mock.patch.object(self.svc.kitside, "kit_manifest_known",
                                lambda: listed("off") if time.monotonic() - t0 > 0.2 else KIT_MANIFEST):
             res = self.wait(30)
         self.assertEqual((res["was"], res["timeout"], res["row"]["game"]["state"]), (RESTART, False, "off"))
         self.assertEqual(res["row"]["player"], {"action": "turn_on", "text": "请在游戏里输入 /wk，打开扩展「掉落一瞥」"})
-        with mock.patch.object(self.svc, "kit_manifest_known", lambda: listed("disabled")):
+        with mock.patch.object(self.svc.kitside, "kit_manifest_known", lambda: listed("disabled")):
             self.assertEqual(self.wait()["row"]["player"],
                              {"action": "enable_addon", "text": "请在游戏的插件列表里启用「LootPeek」，然后重载界面"})
 
@@ -174,7 +174,7 @@ class GameOnly(LocalDaemon, unittest.TestCase):
             row = self.wait()["row"]
             self.assertEqual((row["game"]["state"], row["player"]["action"]), ("offline", "start_game"))
             t0 = time.monotonic()
-            with mock.patch.object(self.svc, "extension_waiting", wraps=self.svc.extension_waiting) as looked:
+            with mock.patch.object(self.svc.localext, "extension_waiting", wraps=self.svc.localext.extension_waiting) as looked:
                 res = self.wait(0.3)
             self.assertEqual((res["was"]["action"], res["timeout"]), ("start_game", True))
             self.assertGreaterEqual(looked.call_count, 3)                      # it looked again and again
@@ -186,27 +186,27 @@ class GameOnly(LocalDaemon, unittest.TestCase):
         self.new()
         self.ok("POST", "/api/local/load", {"id": "loot_peek"})
         unmet = [dict(name="WuxianKit", needs="0.11.0", has="0.10.0")]
-        with mock.patch.object(self.svc, "kit_manifest_known",
+        with mock.patch.object(self.svc.kitside, "kit_manifest_known",
                                lambda: listed("outdated", gate="outdated", unmet=unmet)), \
-                mock.patch.object(self.svc, "local_verdict", lambda eid: f"the report's sentence for {eid}"):
+                mock.patch.object(self.svc.version_report, "local_verdict", lambda eid: f"the report's sentence for {eid}"):
             t0 = time.monotonic()
             res = self.wait(30)
             self.assertLess(time.monotonic() - t0, 10)
             self.assertEqual((res["timeout"], res["row"]["game"]["state"]), (False, "outdated"))
             self.assertEqual(res["was"], {"action": "update", "text": "the report's sentence for loot_peek"})
-        with mock.patch.object(self.svc, "kit_manifest_known",
+        with mock.patch.object(self.svc.kitside, "kit_manifest_known",
                                lambda: listed("outdated", gate="outdated", unmet=unmet)), \
-                mock.patch.object(self.svc, "local_verdict", lambda eid: None):
+                mock.patch.object(self.svc.version_report, "local_verdict", lambda eid: None):
             self.assertEqual(self.wait()["row"]["player"]["text"],
                              "LootPeek needs WuxianKit 0.11.0 (the game has 0.10.0): update WuxianKit on the App's "
                              "Extensions (扩展) page, then restart the game fully")
-        with mock.patch.object(self.svc, "kit_manifest_known",
+        with mock.patch.object(self.svc.kitside, "kit_manifest_known",
                                lambda: listed("too_old", gate="too_old", built="0.5.0", floor="0.6.0")), \
-                mock.patch.object(self.svc, "local_verdict", lambda eid: None):
+                mock.patch.object(self.svc.version_report, "local_verdict", lambda eid: None):
             row = self.wait()["row"]
             self.assertEqual((row["game"]["state"], row["player"]["action"]), ("outdated", "update"))
             self.assertIn("was made for WuxianKit 0.5.0", row["player"]["text"])
-        with mock.patch.object(self.svc, "kit_manifest_known", lambda: listed("on", gate="outdated", unmet=unmet)):
+        with mock.patch.object(self.svc.kitside, "kit_manifest_known", lambda: listed("on", gate="outdated", unmet=unmet)):
             self.assertEqual(self.wait()["row"]["game"]["state"], "on")          # loaded anyway: it runs
         row = self.wait()["row"]                                                 # the real verdict: a string or none
         self.assertNotEqual((row["player"] or {}).get("action"), "update")
@@ -222,14 +222,14 @@ class GameOnly(LocalDaemon, unittest.TestCase):
         self.assertIn("extension_wait", message)
         self.assertEqual(self.wait(0.1, "fx")["timeout"], True)
         t0 = time.monotonic()
-        waited = self.svc.extension_waiting
+        waited = self.svc.localext.extension_waiting
 
         async def then_approved(eid, **kw):
             if time.monotonic() - t0 > 0.2 and self.svc.local.rows()[0]["approval"] != "ok":
                 await self.svc.extension_approve("fx")
             return await waited(eid, **kw)
 
-        with mock.patch.object(self.svc, "extension_waiting", then_approved):
+        with mock.patch.object(self.svc.localext, "extension_waiting", then_approved):
             res = self.wait(30, "fx")
         self.assertEqual((res["was"], res["timeout"], res["row"]["player"], res["row"]["approval"]),
                          (approve, False, None, "ok"))
