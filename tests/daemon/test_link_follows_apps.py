@@ -233,7 +233,10 @@ class Holders(unittest.IsolatedAsyncioTestCase):
             self.assertIn(("companion", "normal"), self.paces)
             self.assertEqual((await self.svc.status())["kit"], {"version": "0.7.0"})
             rows = []                                                        # the link back: it runs no more
-            self.svc.link_came_up(7)
+            self.svc.link_came_up(7)                                         # a session of the same UI session:
+            await self.settle()                                              # nothing owed, kit.apps not read
+            self.assertEqual((asked, await self.held()), (["kit.apps"], ["companion"]))
+            self.svc.link_came_up(8)                                         # another one's: read
             await self.settle()
             self.assertEqual(await self.held(), [])
 

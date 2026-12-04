@@ -99,6 +99,8 @@ WAIT_STEP = 2.0              # seconds between its looks at the extension's row
 CATALOG_FIRST = 10           # seconds after start that the daemon reads the extension catalog first (then CATALOG_AGE)
 LOCAL_KEPT = 30.0            # seconds the local extensions read for status's versions stand at most (a change of
                              # theirs, local_changed, forgets them at once)
+RECONCILE_STALE = 3600.0     # seconds after which a link that comes up reconciles the local apps again though nothing
+                             # was owed (link_came_up): a kit.app event lost while the game could not tell it
 
 
 def short_list(numbers, most=12):
@@ -243,6 +245,12 @@ class Service:
         self.loop = None                     # the server's asyncio loop (set before start()): what kit events start
         self.declaring = None                # an asyncio.Lock: one round of reconciling the local apps at a time
         self.app_memory = {}                 # app -> (our declaration, WuxianKit's of it) as JSON when they last agreed
+        self.app_checked = {}                # app -> (UI session, WuxianKit's revision) in which they last agreed: no
+                                             # kit.app.describe of it while both are the same
+        self.reconcile_owed = True           # a round of reconcile_local_apps is owed (the daemon started, another
+                                             # game process or UI session, the extensions changed while the game
+                                             # could not be told, a round that did not get through): link_came_up
+        self.reconciled = None               # (UI session, time.monotonic()) of the last round that got through
         self.app_held = {}                   # app -> the game state of its extension's addon that keeps it undeclared
         self.roster_told = None              # (UI session, the roster as JSON) WuxianKit was last told (tell_roster)
         self.roster_sent = 0                 # how many times it was told (local_option: once for a change)
@@ -597,6 +605,7 @@ class Service:
         process gets its session without waiting for a doorbell no one may see (the window covered), and kit.apps,
         read once it is up, says which run (holders_are). Openings that fail HOLD_KEPT s after give them up"""
         self.kit_seen, self.kit_missing = None, False
+        self.reconcile_owed = True            # its WuxianKit has none of the apps yet: at its link-up
         with self.holding:
             if self.holders:
                 self.holders_kept = time.monotonic()
@@ -1884,10 +1893,19 @@ class Service:
 
     def link_came_up(self, sid):
         """(worker thread) the game can be told things again and no kit.ready says so: this program started while
-        the game ran on, or the game was covered, minimized or behind a loading screen. The local extensions' apps
-        are reconciled (what was added, removed or turned off meanwhile), and the reactions' temporary app made
-        what was asked of it meanwhile. After a login or a reload this comes first and kit.ready does it again"""
-        self.soon(self.reconcile_local_apps())
+        the game ran on, the game was covered, minimized or behind a loading screen, or a session opened from
+        standby. The local extensions' apps are reconciled when a round is owed (reconcile_owed: this program's
+        first, another game process or UI session, what was added, removed or turned off meanwhile), in another UI
+        session than the last round's, or RECONCILE_STALE s after it; else the drive only hears that the link is
+        up (it reads an app's status when that is not fresh). 12-03 to 12-05 a round in each of some 1,200
+        sessions from standby: kit.apps, a kit.app.describe of each app, each session longer for it. The reactions'
+        temporary app is made what was asked of it meanwhile. After a login or a reload this comes first and
+        kit.ready does it again"""
+        last = self.reconciled
+        if self.reconcile_owed or last is None or last[0] != sid or time.monotonic() - last[1] >= RECONCILE_STALE:
+            self.soon(self.reconcile_local_apps())
+        else:
+            self.soon(self.drive_sync("up"))
         self.soon(self.reactions_hear_again(owed=True))
 
     def kit_event(self, topic, data):
@@ -1922,6 +1940,11 @@ class Service:
             self.soon(self.app_paced(data["app"], data.get("value")))
         elif topic == "kit.local.option" and isinstance(data, dict):
             self.soon(self.local_option(data))
+        elif topic == "kit.dropped" and isinstance(data, dict) and isinstance(data.get("topics"), dict) \
+                and any(isinstance(t, str) and t.startswith("kit.app") for t in data["topics"]):
+            self.reconcile_owed = True        # an app's start or stop not heard: kit.apps now, or at the next link-up
+            if self.link_is_up():
+                self.soon(self.reconcile_local_apps())
 
     # the WuxianKit in the game: which one runs, and whether it is one the local side works with
 
@@ -2104,12 +2127,16 @@ class Service:
         stopped (their kit.app event may have been missed). An app a program drives that runs in the game while that
         program does not is stopped (why "extension"). Last, the drive is told which apps to keep open now
         (drive_sync). A WuxianKit older than KIT_NEEDS is told none of it (kit_outdated), and a game that runs none
-        (kit_missing) is asked nothing more"""
+        (kit_missing) is asked nothing more. An app that agreed in this UI session while WuxianKit's revision (its
+        manifest's hash, the apps' declarations in it) is the same is not described again (app_checked). A round
+        that did not get through (the game away, kit.apps not read) leaves one owed (reconcile_owed: link_came_up)"""
         if self.declaring is None:
             self.declaring = asyncio.Lock()
         try:
             async with self.declaring:
-                if self.ui_session() is None or not self.link_is_up():
+                self.reconcile_owed = True    # until this round gets through (one before it may have cleared it)
+                session = self.ui_session()
+                if session is None or not self.link_is_up():
                     return
                 was = self.kit_outdated()
                 await self.kit_asked()
@@ -2117,6 +2144,7 @@ class Service:
                     # no WuxianKit in this game: nothing to tell it. A call of it would only be a red line, and a
                     # notice, in the player's game (0.10.2, a player's report)
                     await self.drive_sync()
+                    self.reconciled_in(session)
                     return
                 old = self.kit_outdated()
                 if old:
@@ -2125,16 +2153,18 @@ class Service:
                                                  f"than the {old['needs']} this 无限工坊 works with: it is told "
                                                  f"nothing of them (no list, no apps, no reports) until it is updated")
                     await self.drive_sync()
+                    self.reconciled_in(session)
                     return
                 await self.tell_roster(ready)
                 want = {}
                 for eid, decl in await asyncio.to_thread(self.local.declarations):
                     if isinstance(decl, dict) and isinstance(decl.get("app"), str):
                         want.setdefault(decl["app"], (eid, decl))
+                read = True
                 try:
                     rows = await self.kit_read("kit.apps")
-                except ApiError:              # the game went away, or it runs no WuxianKit
-                    rows = None
+                except ApiError as e:         # the game went away, or it runs no WuxianKit
+                    rows, read = None, e.code == "call_failed"
                 if isinstance(rows, list):
                     rows = [r for r in rows if isinstance(r, dict) and isinstance(r.get("id"), str)]
                     await self.holders_from(rows, want)
@@ -2162,9 +2192,16 @@ class Service:
                         self.journal.add("INFO", f"local extension {row['local'].get('id')}: its app {row['id']} is "
                                                  f"no longer declared: WuxianKit forgot it")
                     self.app_memory.pop(row["id"], None)
+                    self.app_checked.pop(row["id"], None)
                     await self.app_runs(row["id"], False)
                 for app in [a for a in self.app_memory if a not in want]:
                     del self.app_memory[app]
+                for app in [a for a in self.app_checked if a not in want]:
+                    del self.app_checked[app]
+                if ready:                     # WuxianKit began anew: what it has is looked at once more
+                    self.app_checked.clear()
+                revision = await self.kit_revision() if want else None
+                agreed, declared = [], False
                 held = await asyncio.to_thread(self.local.held_games)
                 for app, (eid, decl) in want.items():
                     state, names = held.get(eid) or (None, ())
@@ -2174,26 +2211,61 @@ class Service:
                                                      f"addon, which is not loaded ({state}): declared once it is")
                         self.app_held[app] = state
                         self.app_memory.pop(app, None)
+                        self.app_checked.pop(app, None)
                         continue
                     self.app_held.pop(app, None)
                     ours = json.dumps(decl, sort_keys=True, ensure_ascii=False, default=repr)
+                    if revision is not None and self.app_checked.get(app) == (session, revision) \
+                            and (self.app_memory.get(app) or (None,))[0] == ours:
+                        agreed.append(app)    # nothing of it changed on either side since they agreed
+                        continue
+                    self.app_checked.pop(app, None)
                     theirs = await self.app_described(app)
                     if theirs is not None and self.app_memory.get(app) == (ours, theirs):
+                        agreed.append(app)
                         continue
                     result = await self.declare(eid, decl)
                     if result is None:
                         return                # the game went away: at the next kit.ready
                     self.app_memory.pop(app, None)
                     if result == "ok":
+                        declared = True
                         theirs = await self.app_described(app)
                         if theirs is not None:
                             self.app_memory[app] = (ours, theirs)
+                            agreed.append(app)
+                if declared:                  # the declarations made it another revision: the one they agree in
+                    revision = await self.kit_revision(fresh=True)
+                if revision is not None and self.ui_session() == session:
+                    for app in agreed:
+                        self.app_checked[app] = (session, revision)
                 for row in rows:              # the apps' own reactions: there while the app runs
                     if row["id"] in want and (row.get("on") is True or ready and row.get("on") is False):
                         await self.app_runs(row["id"], row["on"], link=row.get("link"), pace=row.get("pace"))
                 await self.drive_sync("ready" if ready else "up")
+                if read:
+                    self.reconciled_in(session)
         except Exception as e:                # a bug: said, and the daemon goes on
             self.journal.add("INFO", f"local extensions: reconciling their apps failed: {e!r}")
+
+    def reconciled_in(self, session):
+        """a round of reconcile_local_apps got through in this UI session: none is owed until something says so"""
+        self.reconcile_owed, self.reconciled = False, (session, time.monotonic())
+
+    async def kit_revision(self, fresh=False):
+        """WuxianKit's revision now (the hash of its manifest, which has every app's declaration), as the kit cache
+        knows it from the last minute (its events say each change), else read; fresh: read from the game (right
+        after a declaration of ours the cache may still have the one before). None when it cannot be read"""
+        try:
+            if fresh:
+                said = ((await self.call_exposed(KIT, "kit.revision", None, 10000, shared=True, most=KIT_MOST))
+                        or {}).get("result")
+            else:
+                said = await self.kit_read("kit.revision")
+        except ApiError:
+            return None
+        revision = said.get("revision") if isinstance(said, dict) else None
+        return revision if isinstance(revision, str) and revision else None
 
     async def holders_from(self, rows, want=None):
         """kit.apps read (after a kit.ready, the link back, the extensions changed): the apps that hold the link made
@@ -3073,6 +3145,7 @@ class Service:
         new session may run another WuxianKit, or none: the views of it ask again"""
         self.kit_cache.forget()
         self.kit_changed()
+        self.reconcile_owed = True            # the local apps: at its link-up (and its kit.ready)
         if not last_job:
             return
         for job in [j for j in list(self.pending) if j <= last_job]:      # a copy: the asyncio side pops too

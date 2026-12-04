@@ -9,6 +9,7 @@ go into the FakeGame's AddOns folder."""
 import asyncio
 import concurrent.futures
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -66,13 +67,21 @@ class Kit:
     def emit(self, topic, data):
         self.svc.on_debug("EVENT", json.dumps({"a": "WuxianKit", "t": topic, "d": data}))
 
+    def revision(self):
+        """the manifest's revision: another whenever the apps' declarations are, as WuxianKit's hash has them"""
+        if not self.apps:
+            return KIT_MANIFEST["revision"]
+        return "r1-" + hashlib.sha1(json.dumps(self.apps, sort_keys=True).encode()).hexdigest()[:8]
+
     async def call_exposed(self, addon, name, args=None, timeout_ms=10000, shared=None, most=None):
         self.calls.append((name, args))
         if name == "kit.app.declare":
             result = {"app": args["app"], "changed": self.apps.get(args["app"]) != args}
             self.apps[args["app"]] = json.loads(json.dumps(args))
         elif name == "kit.revision":
-            result = {"revision": "r1"}
+            result = {"revision": self.revision()}
+        elif name == "kit.manifest":
+            result = dict(KIT_MANIFEST, revision=self.revision())
         elif name == "kit.apps":
             result = [dict(id=app, on=app in self.on, local=decl.get("local"),
                            **{k: decl[k] for k in ("driver", "link") if k in decl}) for app, decl in self.apps.items()]
