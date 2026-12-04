@@ -511,8 +511,34 @@ def check_option(o, i, names, out):
 REPORT_STATES = ("run", "done", "failed", "retry")
 REPORT_FIELDS = ("app", "key", "state", "step", "text", "done", "total", "retry", "data")
 REPORT_KEY_MAX, REPORT_TEXT_MAX = LIMITS["report.key.bytes"], LIMITS["report.text.bytes"]   # (defaults: rules())
-REPORT_DATA_MAX = LIMITS["report.data.bytes"]   # bytes of data as compact JSON (default: rules())
+REPORT_DATA_MAX = LIMITS["report.data.bytes"]   # bytes of data as WoWBridge writes it (default: rules())
 CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
+WIRE_ESCAPED = re.compile(r'[\x00-\x1f"\\]')     # what WoWBridge's JSON writes as \u00XX: six bytes each
+
+
+def wire_size(v):
+    """the bytes of v as WoWBridge's Json.lua writes it, which is how WuxianKit measures a report's data
+    (report.data.bytes): compact, a quote, a backslash and a control character six bytes each, a whole number as its
+    digits (up to 2^53), another as %.14g, one that is not finite as null. (WuxianKit cuts a text of a report's data to
+    500 bytes and drops what is deeper than 6 levels before it measures; this does not: it may refuse what WuxianKit
+    would cut, never take what it refuses.) TypeError for what is no JSON value"""
+    if v is None:
+        return 4
+    if isinstance(v, bool):
+        return 4 if v else 5
+    if isinstance(v, (int, float)):
+        if not finite(v):
+            return 4
+        if v == int(v) and abs(v) <= 2 ** 53:
+            return len("%.0f" % v)
+        return len("%.14g" % v)
+    if isinstance(v, str):
+        return len(v.encode("utf-8")) + 2 + 5 * len(WIRE_ESCAPED.findall(v))
+    if isinstance(v, (list, tuple)):
+        return max(2, 1 + sum(wire_size(x) + 1 for x in v))
+    if isinstance(v, dict):
+        return 2 if not v else 1 + sum(wire_size(str(k)) + wire_size(x) + 2 for k, x in v.items())
+    raise TypeError(f"no JSON value: {type(v).__name__}")
 
 
 def check_report(report):
@@ -521,7 +547,8 @@ def check_report(report):
     without control characters; state: one of REPORT_STATES; step: the app's own name of the step (report.step); text:
     one line of plain text of at most report.text.bytes (its spaces run together; an empty one counts as not given);
     done, total: numbers, not negative (report.count.nonneg); retry: a Unix time; data: an object of at most
-    REPORT_DATA_MAX bytes as JSON. What is None counts as not given and is left out. The limits are rules()'s"""
+    REPORT_DATA_MAX bytes as WoWBridge writes it (wire_size). What is None counts as not given and is left out. The
+    limits are rules()'s"""
     r = rules()
     if not isinstance(report, dict):
         return None, "a report is a JSON object {app, key, state, ...}"
@@ -568,8 +595,8 @@ def check_report(report):
     data = report.get("data")
     if data is not None:
         try:
-            size = len(json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")) \
-                if isinstance(data, dict) else None
+            json.dumps(data, allow_nan=False)      # (JSON, every number finite: else ValueError)
+            size = wire_size(data) if isinstance(data, dict) else None
         except (TypeError, ValueError, RecursionError):
             size = None
         if size is None or size > r["report.data.bytes"]:

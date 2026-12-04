@@ -81,7 +81,9 @@ LEGACY = "0.7.0"                           # what an undeclared extension was ma
 DEPTH = 4                                  # steps a chain is followed at most
 SEVERITY = {"blocked": 3, "pending": 2, "update": 1}
 NAME = re.compile(r"^[A-Za-z0-9_!][A-Za-z0-9_.!-]{0,63}\Z")
-NEEDS = re.compile(r"^\d{1,6}(\.\d{1,6}){0,2}\Z")
+NEEDS = re.compile(r"^\d{1,6}(\.\d{1,6}){0,2}\Z", re.ASCII)
+ASCII_SPACE = " \t\n\v\f\r"                # what parts an item's words: ASCII white space only, as Lua's %s (no
+SPACE = re.compile(f"[{ASCII_SPACE}]+")    # U+3000, no U+00A0: shared cases, tests/fixtures/shared/cases.json)
 HAS = re.compile(r"^\s*v?(\d{1,9}(?:\.\d{1,9})*)")
 RESTART = "restart the game fully (not /reload: the game reads .toc files and new files only when it starts)"
 CLOSE = (f"close the game fully (not /reload) so {APP_TITLE} puts its new WoWBridge in place, then start the game "
@@ -100,9 +102,10 @@ def canon(name):
 
 def needs_version(v):
     """a declared minimum as kept ("0.7" -> "0.7.0"), or None when it is not 1 to 3 dot-separated numbers"""
-    if not isinstance(v, str) or not NEEDS.match(v.strip()):
+    v = v.strip(ASCII_SPACE) if isinstance(v, str) else None
+    if v is None or not NEEDS.match(v):
         return None
-    parts = [str(int(p)) for p in v.strip().split(".")]
+    parts = [str(int(p)) for p in v.split(".")]
     return ".".join(parts + ["0"] * (3 - len(parts)))
 
 
@@ -111,7 +114,7 @@ def parse_requires(text):
     higher version"""
     out = {}
     for item in str(text or "").split(","):
-        words = item.split()
+        words = SPACE.split(item.strip(ASCII_SPACE))
         if len(words) != 2 or not NAME.match(words[0]):
             continue
         version = needs_version(words[1])
