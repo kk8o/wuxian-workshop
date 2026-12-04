@@ -277,7 +277,8 @@ class Holders(unittest.IsolatedAsyncioTestCase):
                 asked.clear()
                 self.emit("kit.ready", {"revision": "r1", "version": version})
                 await self.settle()
-                self.assertIn("kit.local.set", asked, version)
+                # told the list: kit.local.set, or from 0.10.3 on kit.local.sync (its kit.ready says so)
+                self.assertTrue({"kit.local.set", "kit.local.sync"} & set(asked), (version, asked))
                 self.assertNotIn("outdated", (await self.svc.status())["kit"])
             self.svc.worker.on_game_gone()                                   # another game: not known again
             self.assertEqual((await self.svc.status())["kit"], {"version": None})
