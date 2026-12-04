@@ -110,6 +110,9 @@ POUR = 4                        # ... from which it pours the rest of a long ans
 STANDBY = 5                     # ... from which it stands by: a session only while things pass (a stamped packet opens
                                 # one, its data rings the doorbell, idle= ends it); "here", "bye", "rest"; BYE frames
                                 # (0.9.14)
+QUIET = 6                       # ... from which it takes "quiet" (topics that wait for the next session rather than
+                                # ring): an older one notes the command in its debug window as unknown, and counts it
+                                # as a request (the session's idle time starts over), so it is not told
 POUR_ACK = 4.0                  # seconds within which a segment of a pour is acknowledged
 OPEN_WAIT = 12.0                # seconds after a stamped packet within which frames must come, else the opening failed:
                                 # longer than the addon's STAMP_TTL (8 s, up to 9 by its whole-second clock) and the
@@ -414,6 +417,7 @@ class Companion(AgentCommands):
         self.quiet = None             # the quiet topics as last asked
         self.quiet_told = None        # ... as the game was last told in this game process (None: not yet)
         self.quiet_due = False        # the next packet says them: a session began, or they changed
+        self.quiet_ok = False         # the addon of this game process takes them (QUIET: a HELLO or PONG said so)
 
     def note(self, text, echo=True):
         self.events.append((round(self.clock(), 3), text))
@@ -436,6 +440,7 @@ class Companion(AgentCommands):
         self.said_here = False                      # "here" once at the start of each game process (also in a session)
         self.unanswered, self.back_said = 0, None
         self.quiet_told, self.quiet_due = None, True    # the quiet topics: this process has not heard them
+        self.quiet_ok = False                           # ... nor said whether it takes them
         self.floor = 1                              # slots below were written by an earlier program in this process
         return len([r for r in stale if r[0] != MB.WELCOME])
 
@@ -563,6 +568,9 @@ class Companion(AgentCommands):
             # an older addon loaded: on as ever (a PONG too: a session seen without its HELLO, after a restart)
             self.legacy, self.session, self.opening = True, True, None
             self.note(f"session {s.sid}: addon {f.get('v')} does not stand by: the link stays up (until the game restarts)")
+        if kind in ("HELLO", "PONG") and (features >= QUIET) != self.quiet_ok:
+            self.quiet_ok = features >= QUIET           # (the addon's word: a hot-loaded older one says less)
+            self.quiet_due = self.quiet_due or self.quiet_ok
         if kind == "BYE":
             self._bye(s, f.get("why") or "hide", k, now)
             return
@@ -772,7 +780,7 @@ class Companion(AgentCommands):
     def _quiet_record(self, now):
         """the "quiet" record for a packet going now when one is due (a session began, the set changed, a "here"),
         else None; taking it counts as telling the game (a packet that could not be written makes it due again)"""
-        if not self.quiet_due or not self.standing_by():
+        if not self.quiet_due or not self.standing_by() or not self.quiet_ok:
             return None
         q = self._quiet_ask()
         if q is None:
@@ -784,7 +792,7 @@ class Companion(AgentCommands):
         """the quiet topics asked again each round: changed, the next packet says them; narrowed (someone listens to a
         topic the game holds back) while no session is on, a "here" says them at once, so what the game keeps of them
         rings now rather than with the next session"""
-        if not self.standing_by():
+        if not self.standing_by() or not self.quiet_ok:
             return
         before = self.quiet
         q = self._quiet_ask()

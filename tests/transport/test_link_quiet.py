@@ -8,7 +8,7 @@ from pathlib import Path
 from wuxianworkshop.core import frame as F, mailbox as MB
 from wuxianworkshop.transport import link
 
-HELLO = b"HELLO;v=0.10.3;s=9;k=%d;m=1;p=P1-1;f=5;j=0"
+HELLO = b"HELLO;v=0.10.3;s=9;k=%d;m=1;p=P1-1;f=6;j=0"
 
 
 class Quiet(unittest.TestCase):
@@ -23,6 +23,7 @@ class Quiet(unittest.TestCase):
         self.c.standby = True
         self.c.quiet_now = lambda: self.quiet
         self.c.new_process("P1-1")
+        self.c.quiet_ok = True                          # (a HELLO of this process said QUIET before)
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -169,8 +170,24 @@ class Quiet(unittest.TestCase):
         self.c.tick()
         self.c.new_process("P2-2")
         self.assertIsNone(self.c.quiet_told)
+        self.assertFalse(self.c.quiet_ok)               # what the new process's addon takes: not known yet
+        self.c.quiet_ok = True
         self.c.tick()
         self.assertEqual(self.said(1), "guide.*,kit.dropped,kit.extension")
+
+    def test_an_addon_that_stands_by_without_quiet_hears_none(self):
+        """WoWBridge 0.9.14 to 0.10.2 (f=5) stand by but note "quiet" as an unknown command and count it as a request:
+        not told until a HELLO or PONG says QUIET (f=6), and then at once"""
+        self.c.new_process("P2-2")
+        self.c.tick()
+        self.assertEqual([d.split(b" ")[0] for _, d in self.records(1)], [b"here"])
+        self.c.on_frame(F.TYPE_CONTROL, 9, 1, b"HELLO;v=0.10.2;s=9;k=2;m=1;p=P2-2;f=5;j=0")
+        self.assertFalse(self.c.quiet_ok or self.c.legacy)
+        self.t += link.PRESENCE_EVERY
+        self.c.tick()
+        self.assertTrue(all(self.said(n) is None for n in range(1, self.c.slot)))
+        self.c.on_frame(F.TYPE_CONTROL, 9, 2, b"PONG;id=1;k=3;f=6;v=0.10.3")
+        self.assertTrue(self.c.quiet_ok and self.c.quiet_due)
 
     def test_a_failing_set_keeps_the_last(self):
         self.c.tick()

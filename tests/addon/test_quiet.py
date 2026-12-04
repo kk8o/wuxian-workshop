@@ -164,6 +164,25 @@ class Quiet(unittest.TestCase):
         finally:
             s.close()
 
+    def test_the_app_tells_the_addon_once_it_said_it_takes_them(self):
+        """the whole way: the companion says nothing of them until the addon's HELLO says QUIET (f=6); then the next
+        packet carries them, and from then on what nobody listens to waits"""
+        s, comp = self.start()
+        try:
+            comp.quiet_now = lambda: ("guide.*", "kit.dropped")
+            self.assertFalse(comp.quiet_ok)                     # this process said nothing yet
+            self.emit(s, "kit.ready")                           # loud: a session, its HELLO says f=6
+            s.run(8)
+            self.assertTrue(comp.quiet_ok)
+            self.assertEqual(self.quiet(s), ["guide.*", "kit.dropped"])
+            s.run(320)                                          # the session ends (idle: 300 s here)
+            self.assertStandsBy(s, comp)
+            self.emit(s, "guide.change")
+            s.run(4)
+            self.assertStandsBy(s, comp)                        # waits for the next session
+        finally:
+            s.close()
+
     def test_events_ringing_counts_only_the_loud_ones(self):
         s, comp = self.start()
         try:

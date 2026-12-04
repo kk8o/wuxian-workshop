@@ -86,8 +86,9 @@ L.VERSION = "0.10.2"
 -- .toc before Inflate.lua came, until the game restarts, does not load it);
 -- 4 (0.9.13): also pours a long answer's rest (the data call "pour", TYPE_POUR messages);
 -- 5 (0.9.14): also stands by: a session only while things pass (a stamped packet opens one, the addon's data rings the
--- doorbell, idle= ends it, "hold" keeps it), "here", "bye", "rest", BYE frames, o= in HELLO
-L.FEATURES = ns.Inflate and 5 or 2
+-- doorbell, idle= ends it, "hold" keeps it), "here", "bye", "rest", BYE frames, o= in HELLO;
+-- 6 (0.10.3): also takes "quiet" (event topics that wait for the next session rather than ring the doorbell)
+L.FEATURES = ns.Inflate and 6 or 2
 
 -- the first byte of a message; Send's `kind` picks it
 L.TYPE_TEXT, L.TYPE_DEBUG, L.TYPE_RUN, L.TYPE_RELOAD, L.TYPE_TEST, L.TYPE_EVENT, L.TYPE_BATCH = 0, 1, 2, 3, 4, 5, 6
