@@ -501,8 +501,7 @@ local function Acked(m, now)
 	stats.acked, stats.sum = stats.acked + n, stats.sum + dt * n
 	if dt > stats.max then stats.max = dt end
 	if m.pour then                                -- a segment the companion has: its pour hears so (Agent.lua keeps the answer)
-		local ok, err = pcall(m.pour.Acked, m.segment)
-		if not ok then geterrorhandler()(err) end
+		ns.Try(m.pour.Acked, m.segment)
 	end
 	if m.kind == "long" then
 		L.Send(("LONG DONE id=%d bytes=%d parts=%d shown_again=%d time=%.1fs draw=%.1f/%.1fms"):format(m.id, m.size, #m.frags,
@@ -630,8 +629,7 @@ local function OnPacket(pkt)
 		for _, m in ipairs(queue) do m.again = 0 end    -- what went up while nobody read it goes again within rto
 	end
 	for _, r in ipairs(pkt.records) do     -- one record failing does not lose the others (the slot is read once)
-		local ok, err = pcall(Record, r, pkt)
-		if not ok then geterrorhandler()(err) end
+		ns.Try(Record, r, pkt)
 	end
 end
 
@@ -890,8 +888,7 @@ function Pouring(now)
 	end
 	while ahead < POUR_AHEAD and pours[1] do
 		local p = pours[1]
-		local ok, text, segment = pcall(p.Next)
-		if not ok then geterrorhandler()(text) end
+		local ok, text, segment = ns.Try(p.Next)
 		if ok and text then
 			L.Send(text, "pour", p, segment)
 			ahead = ahead + 1

@@ -11,6 +11,10 @@
 -- Developer side: until WoWBridge loads, the errors (with their stack), warnings and print() output of the addons loading
 -- in between are kept in WuxianWorkshopEarly (at most EARLY_MAX of each); WoWBridge (Debug.lua) reports them and sets
 -- .taken, after which nothing more is kept there.
+-- One capture (0.10.3): this file's handler and event frame are the only ones; WoWBridge listens to them
+-- (WuxianWorkshopCapture.Listen) rather than hooking the handler and the events again, so the player's collection, the
+-- debug window and the app see the same errors with the same stack, taken once (two handlers took two, each starting
+-- at a different level).
 local addonName = ...
 
 local MAX_ENTRIES = 200
@@ -171,6 +175,36 @@ local function OnError(msg, stack)
 	Collect("ERR", msg, stack)
 end
 
+-- who else hears the errors and events: name -> { needs = function(msg) whether it wants this error's stack, error =
+-- function(msg, stack) (stack nil when nobody wanted it), event = function(event, ...) }; one a name, listening again
+-- replaces it (a hot load of WoWBridge)
+local listeners = {}
+
+-- the stack from the erring function on: without the handlers' own lines (this one's, and WoWBridge's: Debug.lua's
+-- handler before 0.10.3, its Try now) and the C calls into them
+local OWN = { "^%[[^%]]*!WuxianWorkshop[/\\]Core%.lua\"?%][^\n]*\n", "^%[[^%]]*WoWBridge[/\\]Debug%.lua\"?%][^\n]*\n",
+	"^%[C%]: %?\n" }
+local function Trim(stack)
+	local cut = true
+	while cut do
+		cut = false
+		for _, pattern in ipairs(OWN) do
+			local n
+			stack, n = stack:gsub(pattern, "")
+			cut = cut or n > 0
+		end
+	end
+	return stack:sub(1, 1500)
+end
+
+WuxianWorkshopCapture = {
+	version = 1,
+	Listen = function(name, listener)
+		if type(name) == "string" and (listener == nil or type(listener) == "table") then listeners[name] = listener end
+	end,
+	Trim = Trim,
+}
+
 local function SetReport(on)
 	db.settings.report = on
 	if on then
@@ -245,10 +279,17 @@ if seterrorhandler and geterrorhandler then
 	seterrorhandler(function(msg, ...)
 		local text = tostring(msg)
 		local ok, need = pcall(NeedsStack, text)
-		-- taken here, in the handler itself, so that its level (3) is the erring function's
+		need = need or not ok
+		for _, l in pairs(listeners) do
+			if need then break end
+			local fine, wants = pcall(l.needs, text)
+			need = wants or not fine
+		end
+		-- taken here, in the handler itself (a level deeper would be ours), then trimmed to the erring function's
 		local stack
-		if need or not ok then stack = debugstack and debugstack(3) or "" end
+		if need then stack = Trim(debugstack and debugstack(2) or "") end
 		pcall(OnError, text, stack)
+		for _, l in pairs(listeners) do pcall(l.error, text, stack) end
 		if previous then return previous(msg, ...) end
 	end)
 end
@@ -276,5 +317,10 @@ events:SetScript("OnEvent", function(_, event, ...)
 	else
 		local addon, func = ...
 		pcall(Collect, "BLOCKED", ("%s %s %s"):format(event, tostring(addon), tostring(func)), "", tostring(addon))
+	end
+	if event ~= "ADDON_LOADED" then
+		for _, l in pairs(listeners) do
+			if l.event then pcall(l.event, event, ...) end
+		end
 	end
 end)

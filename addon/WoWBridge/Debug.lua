@@ -72,23 +72,52 @@ local function FlushOut()
 	D.Queue("OUT " .. text)
 end
 
--- an error seen before (on its line in the debug window, and sent already when forwarding) only counts: no stack is
--- taken (debugstack is the dear part of an error flood); the window's [详情] keeps the first one
-local function OnError(msg)
+-- whether an error wants its stack: one seen before (on its line in the debug window, and sent already when forwarding)
+-- only counts, no stack is taken (debugstack is the dear part of an error flood); the window's [详情] keeps the first one
+local function Needs(msg)
+	return not ns.Console.Has("ERR", msg) or (Enabled() and not seen["ERR " .. msg])
+end
+
+-- an error, with the stack the one capture took (nil when nobody wanted it)
+local function OnError(msg, stack)
 	D.stats.errors = D.stats.errors + 1
 	msg = tostring(msg)
 	local text = "ERR " .. msg
-	local forward = Enabled()
-	local stack
-	if not ns.Console.Has("ERR", msg) or (forward and not seen[text]) then
-		-- the stack from the error on: without this handler's own line and the C call into it
-		stack = debugstack and debugstack(3) or ""
-		stack = stack:gsub("^%[[^%]]*WoWBridge[/\\]Debug%.lua%][^\n]*\n", ""):gsub("^%[C%]: %?\n", ""):sub(1, 1500)
-	end
 	ns.Console.Add("ERR", msg, stack)
-	if not forward then return end
+	if not Enabled() then return end
 	if seen[text] then return Seen(text) end
 	Seen(text, stack)
+end
+
+-- the stack from the erring function on: without the handlers' own lines and the C calls into them (as
+-- !WuxianWorkshop's Trim: the same stack whichever took it)
+local OWN = { "^%[[^%]]*!WuxianWorkshop[/\\]Core%.lua\"?%][^\n]*\n", "^%[[^%]]*WoWBridge[/\\]Debug%.lua\"?%][^\n]*\n",
+	"^%[C%]: %?\n" }
+local function Trim(stack)
+	local cut = true
+	while cut do
+		cut = false
+		for _, pattern in ipairs(OWN) do
+			local n
+			stack, n = stack:gsub(pattern, "")
+			cut = cut or n > 0
+		end
+	end
+	return stack:sub(1, 1500)
+end
+
+-- an error inside xpcall: to the client's handler (the one capture), with the stack of where it happened, still there
+local function Report(e)
+	geterrorhandler()(e)
+	return e
+end
+
+-- fn(...) so that an error in it goes to the error handler (the debug window, the app, the player's collection) with
+-- its own stack, and not to the caller: ok and fn's values, or false and the error. pcall then geterrorhandler()(err)
+-- reported it with the stack of the reporting line, the erring function's already gone
+function ns.Try(fn, ...)
+	local n, args = select("#", ...), { ... }
+	return xpcall(function() return fn(unpack(args, 1, n)) end, Report)
 end
 
 local function OnPrint(...)
@@ -140,27 +169,47 @@ function D.Start()
 	for _, text in ipairs(waiting) do ns.Link.Send(text, "debug") end
 end
 
--- the hooks: every error handler and print handler before ours still runs
-if seterrorhandler and geterrorhandler then
-	local previous = geterrorhandler()
-	seterrorhandler(function(msg, ...)
-		pcall(OnError, msg)
-		if previous then return previous(msg, ...) end
-	end)
+-- the hooks, set once (a hot load of this file changes what they call: D.hear): every error handler and print handler
+-- before ours still runs. Errors, warnings and blocked actions come from !WuxianWorkshop's one capture when it is there
+-- (it loads first); without it, from a handler and an event frame of our own, the stack taken and trimmed alike
+D.hear = { needs = Needs, error = OnError, event = function(event, ...) return OnDebugEvent(nil, event, ...) end,
+	print = OnPrint }
+if not ns.debugHooked then
+	ns.debugHooked = true
+	local hub = WuxianWorkshopCapture
+	if hub and hub.Listen then
+		hub.Listen("WoWBridge", {
+			needs = function(msg) return ns.Debug.hear.needs(msg) end,
+			error = function(msg, stack) return ns.Debug.hear.error(msg, stack) end,
+			event = function(...) return ns.Debug.hear.event(...) end,
+		})
+	else
+		if seterrorhandler and geterrorhandler then
+			local previous = geterrorhandler()
+			seterrorhandler(function(msg, ...)
+				local text = tostring(msg)
+				local ok, need = pcall(ns.Debug.hear.needs, text)
+				local stack
+				if need or not ok then stack = Trim(debugstack and debugstack(2) or "") end   -- (here: see Trim)
+				pcall(ns.Debug.hear.error, text, stack)
+				if previous then return previous(msg, ...) end
+			end)
+		end
+		local events = CreateFrame("Frame")
+		for _, e in ipairs({ "LUA_WARNING", "ADDON_ACTION_BLOCKED", "ADDON_ACTION_FORBIDDEN" }) do
+			pcall(events.RegisterEvent, events, e)  -- an event this client does not know is skipped
+		end
+		events:SetScript("OnEvent", function(_, ...) pcall(ns.Debug.hear.event, ...) end)
+	end
+	if setprinthandler and getprinthandler then
+		local previous = getprinthandler()
+		setprinthandler(function(...)
+			pcall(ns.Debug.hear.print, ...)
+			if (ns.agentRuns or 0) > 0 then return end   -- the agent's code: its prints go to it and the Console only
+			return previous(...)
+		end)
+	end
 end
-if setprinthandler and getprinthandler then
-	local previous = getprinthandler()
-	setprinthandler(function(...)
-		pcall(OnPrint, ...)
-		if (ns.agentRuns or 0) > 0 then return end    -- the agent's code: its prints go to it and the Console only
-		return previous(...)
-	end)
-end
-local events = CreateFrame("Frame")
-for _, e in ipairs({ "LUA_WARNING", "ADDON_ACTION_BLOCKED", "ADDON_ACTION_FORBIDDEN" }) do
-	pcall(events.RegisterEvent, events, e)          -- an event this client does not know is skipped
-end
-events:SetScript("OnEvent", function(...) pcall(OnDebugEvent, ...) end)
 
 -- what !WuxianWorkshop (loaded before other addons) kept from before WoWBridge loaded: report it, and tell it to keep
 -- nothing more
@@ -169,15 +218,12 @@ if early and not early.taken then
 	early.taken = true
 	D.stats.errors = D.stats.errors + #early.errors
 	D.stats.warnings = D.stats.warnings + #early.warnings
-	for _, e in ipairs(early.errors) do
-		ns.Console.Add("ERR", e.msg, (e.stack:gsub("^%[[^%]]*!WuxianWorkshop[/\\]Core%.lua%][^\n]*\n", ""):sub(1, 1500)))
-	end
+	for _, e in ipairs(early.errors) do ns.Console.Add("ERR", e.msg, Trim(e.stack or "")) end
 	for _, w in ipairs(early.warnings) do ns.Console.Add("WARN", w) end
 	for _, line in ipairs(early.prints) do pcall(OnPrint, line) end     -- the window, and the app when forwarding
 	if Enabled() then
 		for _, e in ipairs(early.errors) do
-			local stack = e.stack:gsub("^%[[^%]]*!WuxianWorkshop[/\\]Core%.lua%][^\n]*\n", ""):gsub("^%[C%]: %?\n", "")
-			Seen("ERR " .. e.msg, (stack:sub(1, 1500) .. "(before WoWBridge loaded)"))
+			Seen("ERR " .. e.msg, Trim(e.stack or "") .. "(before WoWBridge loaded)")
 		end
 		for _, w in ipairs(early.warnings) do Seen("WARN " .. w) end
 	end

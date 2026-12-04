@@ -493,8 +493,7 @@ local function Pour(req)
 	local function Tell()
 		local fn = a.name and ns.ProgressWatcher and ns.ProgressWatcher(a.addon, a.name)
 		if not fn then return end
-		local fine, err = pcall(fn, { id = key, sent = a.sent, size = #a.s, seconds = GetTime() - a.t0 })
-		if not fine then geterrorhandler()(err) end
+		ns.Try(fn, { id = key, sent = a.sent, size = #a.s, seconds = GetTime() - a.t0 })
 	end
 	function p.Next()
 		local i = list[at]

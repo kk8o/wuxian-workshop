@@ -348,9 +348,7 @@ end
 -- error handler (the debug window), not into the click that opened it
 function Kit.Open(page)
 	if not Kit.Present() then return false end
-	local ok, err = pcall(_G.WuxianKit.Window, _G.WuxianKit, page)
-	if not ok then geterrorhandler()(err) end
-	return ok
+	return (ns.Try(_G.WuxianKit.Window, _G.WuxianKit, page))
 end
 
 SLASH_WOWBRIDGE1 = "/wb"

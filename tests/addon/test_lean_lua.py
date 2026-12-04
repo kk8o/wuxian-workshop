@@ -330,8 +330,9 @@ class ErrorRepeats(unittest.TestCase):
 	"""
 
     def test_a_repeated_error_takes_its_stack_once(self):
-        """the same error 40 times: one stack in each hook (were 40), the count in both; the player's entry, the debug
-        window's [详情] and what goes to the app keep the first stack; a new error takes its own"""
+        """the same error 40 times: one stack (were 40 in each of two hooks; one capture since 0.10.3), the count in both;
+        the player's entry, the debug window's [详情] and what goes to the app keep the first stack; a new error takes
+        its own"""
         got = []
         s = Session(self, early=True)
         comp = link.Companion(s.addons, clock=s.now, log=lambda *_: None, on_debug=lambda kind, text: got.append((kind, text)))
@@ -350,7 +351,7 @@ class ErrorRepeats(unittest.TestCase):
                     g[b"__stack"] = b"[string \"@Interface/AddOns/Foo/Foo.lua\"]:12: in function `LaterStack'\n"
                 s.run(0.2)                                                  # 5 a second: under the rate limit
             stacks = {k.decode(): int(v) for k, v in g[b"__stacks"].items()}
-            self.assertEqual(stacks, {"@!WuxianWorkshop/Core.lua": 1, "@WoWBridge/Debug.lua": 1})
+            self.assertEqual(stacks, {"@!WuxianWorkshop/Core.lua": 1})
             entry = next(iter(g[b"WuxianWorkshopDB"][b"errors"].values()))
             self.assertEqual(entry[b"count"], 40)
             self.assertIn(b"FirstStack", entry[b"stack"])
@@ -367,13 +368,13 @@ class ErrorRepeats(unittest.TestCase):
             self.assertNotIn("LaterStack", detail)
             g[b"__error"](b"Interface/AddOns/Foo/Foo.lua:30: something else")
             stacks = {k.decode(): int(v) for k, v in g[b"__stacks"].items()}
-            self.assertEqual(stacks, {"@!WuxianWorkshop/Core.lua": 2, "@WoWBridge/Debug.lua": 2})
+            self.assertEqual(stacks, {"@!WuxianWorkshop/Core.lua": 2})
         finally:
             s.close()
 
     def test_a_flood_takes_no_stack_while_paused(self):
-        """15 new errors at once: the player's collection takes the stacks of the 10 it keeps, none for the 5 over its
-        rate limit; the debug window takes each new one's"""
+        """15 new errors at once: the player's collection keeps 10, none of the 5 over its rate limit; the debug window
+        wants each new one's stack: 15 taken, once each"""
         s = Session(self, early=True)
         try:
             s.login()
@@ -383,7 +384,7 @@ class ErrorRepeats(unittest.TestCase):
             for i in range(15):
                 g[b"__error"](f"Interface/AddOns/Foo/Foo.lua:1: flood {'x' * i}".encode())
             stacks = {k.decode(): int(v) for k, v in g[b"__stacks"].items()}
-            self.assertEqual(stacks, {"@!WuxianWorkshop/Core.lua": 10, "@WoWBridge/Debug.lua": 15})
+            self.assertEqual(stacks, {"@!WuxianWorkshop/Core.lua": 15})
             self.assertEqual(g[b"WuxianWorkshopDB"][b"dropped"], 5)
         finally:
             s.close()

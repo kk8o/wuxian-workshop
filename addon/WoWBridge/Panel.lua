@@ -179,8 +179,7 @@ local function UseRow(i)
 	row.text:SetWordWrap(false)
 	row:SetScript("OnClick", function(self)
 		if not self.click then return end
-		local ok, err = pcall(self.click)
-		if not ok then geterrorhandler()(err) end
+		ns.Try(self.click)
 	end)
 	row:SetScript("OnEnter", function(self)
 		if self.click then S.Ink(self.text, C.goldL) end
