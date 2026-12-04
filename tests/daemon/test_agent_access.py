@@ -122,6 +122,33 @@ def talk(mcp, *agents):
     return asyncio.run(go())
 
 
+class Away(unittest.IsolatedAsyncioTestCase):
+    async def test_a_game_that_stands_by_and_does_not_answer_is_asked_rarely(self):
+        """after AWAY_TRIES asks in a row without an answer while the link stands by, the view asks again only after
+        AWAY_IDLE seconds (as local/drive.py); online, every AWAY seconds; an answer: every RECHECK"""
+        from wuxianworkshop.mcp import kit
+        game, link = Game(manifest()), ["standby"]
+        game.link_word = lambda: link[0]
+
+        async def away(addon, name, args=None, timeout_ms=10000, shared=None, most=None):
+            game.asked.append(name)
+            raise ApiError(409, "link_down", "no frames came")
+        view = kit.KitTools(game, store=False)
+        game.call_exposed = away
+        waits = []
+        for _ in range(kit.AWAY_TRIES):
+            await view.ask()
+            waits.append(view.recheck())
+        self.assertEqual(waits, [kit.AWAY] * (kit.AWAY_TRIES - 1) + [kit.AWAY_IDLE])
+        self.assertEqual(game.asked, ["kit.revision"] * kit.AWAY_TRIES)
+        link[0] = "online"                                                     # frames come: as before
+        self.assertEqual(view.recheck(), kit.AWAY)
+        link[0] = "standby"
+        del game.call_exposed                                                  # it answers again
+        await view.ask()
+        self.assertEqual((view.away, view.misses, view.recheck()), (False, 0, kit.RECHECK))
+
+
 class Home(unittest.TestCase):
     def setUp(self):
         self.home = tempfile.TemporaryDirectory()
@@ -470,6 +497,21 @@ class AgentAccessApi(unittest.TestCase):
                 request(self.handle, "POST", "/api/mcp/report", body)
             cm.exception.close()
             self.assertEqual(cm.exception.code, 400)
+
+    def test_standing_by_the_page_asks_the_game_nothing(self):
+        """the page asks every 20 s, and each ask of the game from standby opens a session: while the link stands by
+        what the view knows answers, until the player's 刷新"""
+        svc = self.handle.service
+        request(self.handle, "GET", "/api/agent_access?refresh=1")
+        asked = len(self.game.asked)
+        with mock.patch.object(svc, "link_word", return_value="standby"):
+            svc.kit_changed()                                                  # (a view that would ask)
+            for _ in range(3):
+                access = request(self.handle, "GET", "/api/agent_access")
+                self.assertEqual((access["kit"]["revision"], access["kit_state"]), ("r1", "running"))
+            self.assertEqual(len(self.game.asked), asked)                      # nothing asked of the game
+            request(self.handle, "GET", "/api/agent_access?refresh=1")
+            self.assertGreater(len(self.game.asked), asked)                    # the player's 刷新: asked
 
     def test_an_agent_of_the_app_itself(self):
         from mcp import Client

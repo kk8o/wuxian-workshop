@@ -448,6 +448,7 @@ class Beat(Case):
     async def test_kit_ready_and_the_link_back_read_on(self):
         a = await self.running()
         self.game.items, self.game.next, self.game.sent = [item(11), item(12)], 12, 12     # missed meanwhile
+        a.beaten -= 1000                                             # its status read a while ago
         self.drive.sync({"cocreate": "fx"}, "up")
         self.assertTrue(await self.until(lambda: a.cursor == 12))
         self.assertEqual(self.program.reasons(), ["open", "catchup"])
@@ -455,6 +456,24 @@ class Beat(Case):
         self.drive.sync({"cocreate": "fx"}, "ready")
         self.assertTrue(await self.until(lambda: self.program.reasons() == ["open", "catchup", "open"]))
         self.assertEqual(self.program.wakes[-1]["after"], 12)
+
+    async def test_a_session_that_comes_up_asks_nothing_of_a_status_read_lately(self):
+        """12-03 to 12-05: every session from standby read every app's status (some 1,270 kit.app.status in 60 hours):
+        the link back asks only when the last read is older than the heartbeat's every (lease / 3)"""
+        a = await self.running()
+        n = len(self.game.calls)
+        self.drive.sync({"cocreate": "fx"}, "up")
+        await asyncio.sleep(0.2)
+        self.assertEqual(self.game.calls[n:], [])                    # read a moment ago: nothing
+        self.game.items, self.game.next = [item(11)], 11             # a gap known (a wake its pipe took no line of):
+        self.game.sent, a.sent, a.missed = 11, 11, True              # caught up, the status not read again
+        self.drive.sync({"cocreate": "fx"}, "up")
+        self.assertTrue(await self.until(lambda: a.cursor == 11), self.view())
+        self.assertEqual([c for c, _ in self.game.calls[n:]], ["kit.app.recent"])
+        a.beaten -= D.beat_rule(600)[0]                              # lease / 3 ago: read with the session open
+        self.drive.sync({"cocreate": "fx"}, "up")
+        self.assertTrue(await self.until(lambda: len(self.game.calls) == n + 2), self.view())
+        self.assertEqual(self.game.calls[-1][0], "kit.app.status")
 
 
 REPORT = {"app": "cocreate", "key": "1794938824:Horde", "state": "run", "step": "submit", "text": "已上传 3 / 4"}

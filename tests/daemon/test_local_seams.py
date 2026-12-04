@@ -123,10 +123,41 @@ class LocalSeams(LocalDaemon, unittest.TestCase):
         self.assertEqual(self.kit.asked("kit.app.open")[-1]["temp"]["hear"], ["game:quest"])
         self.assertFalse(self.svc.reactions_owed)
         self.kit.calls.clear()
-        self.svc.link_came_up(5)                                               # nothing owed: nothing opened again
-        self.assertTrue(until(lambda: self.kit.asked("kit.apps")))
+        self.svc.link_came_up(5)                       # nothing owed, the same UI session: nothing asked, nothing opened
+        time.sleep(0.3)
+        self.assertEqual(self.kit.calls, [])
+
+    def test_a_session_from_standby_reconciles_nothing(self):
+        """12-03 to 12-05: each of some 1,200 sessions from standby read kit.apps and described every app. A link that
+        comes up reconciles only what is owed: the daemon's first, another game process or UI session, a change the
+        game could not be told; and RECONCILE_STALE s after the last round"""
+        self.add(apps=[APP])
+        time.sleep(0.5)                                                        # (the list told once it settled)
+        self.kit.calls.clear()
+        for _ in range(3):                                                     # sessions opened and over
+            self.svc.link_came_up(5)
+        time.sleep(0.3)
+        self.assertEqual(self.kit.calls, [])
+        self.svc.session_started(5, None)                                      # a new UI session's HELLO: owed
+        self.svc.link_came_up(5)
+        self.assertTrue(until(lambda: self.kit.asked("kit.apps")), self.kit.calls)
         time.sleep(0.2)
-        self.assertEqual(self.kit.asked("kit.app.open"), [])
+        self.svc.link_came_up(5)
+        time.sleep(0.3)
+        self.assertEqual(len(self.kit.asked("kit.apps")), 1)                  # once
+        self.assertEqual(self.kit.asked("kit.app.describe"), [])              # the revision they agreed in: as it was
+        self.assertFalse(self.svc.reconcile_owed)
+        self.kit.calls.clear()
+        with mock.patch("wuxianworkshop.daemon.service.RECONCILE_STALE", 0.0):  # an hour on: once more
+            self.svc.link_came_up(5)
+            self.assertTrue(until(lambda: self.kit.asked("kit.apps")), self.kit.calls)
+        self.kit.calls.clear()
+        self.kit.emit("kit.dropped", {"count": 3, "topics": {"kit.app": 1, "guide.change": 2}})   # one not heard
+        self.assertTrue(until(lambda: self.kit.asked("kit.apps")), self.kit.calls)
+        self.kit.calls.clear()
+        self.kit.emit("kit.dropped", {"count": 9, "topics": {"guide.change": 9}})
+        time.sleep(0.3)
+        self.assertEqual(self.kit.calls, [])
 
     def test_a_changed_manifest_is_declared_when_it_is_loaded(self):
         _, folder = self.add(apps=[APP])
@@ -138,9 +169,14 @@ class LocalSeams(LocalDaemon, unittest.TestCase):
         self.ok("POST", "/api/local/load", {"id": "fx"})
         self.assertEqual([d["title"] for d in self.kit.asked("kit.app.declare")], ["新名字"])
         self.kit.calls.clear()
-        self.ok("POST", "/api/local/load", {"id": "fx"})                       # the same again: compared, not declared
-        self.assertEqual(self.kit.asked("kit.app.describe"), [{"app": "companion"}])
-        self.assertEqual(self.kit.asked("kit.app.declare"), [])
+        self.ok("POST", "/api/local/load", {"id": "fx"})                       # the same again: neither described
+        self.assertEqual(self.kit.asked("kit.app.describe"), [])               # (the same UI session and revision)
+        self.assertEqual(self.kit.asked("kit.app.declare"), [])                # nor declared
+        self.kit.apps["companion"]["title"] = "别的"                            # the game's another (another revision):
+        self.kit.calls.clear()
+        self.ok("POST", "/api/local/load", {"id": "fx"})                       # described, and declared again
+        self.assertEqual(self.kit.asked("kit.app.describe"), [{"app": "companion"}] * 2)
+        self.assertEqual([d["title"] for d in self.kit.asked("kit.app.declare")], ["新名字"])
 
     # --- the reactions an app declares
 

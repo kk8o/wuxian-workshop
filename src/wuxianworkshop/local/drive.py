@@ -18,7 +18,9 @@ each such app one task here, for as long as that holds:
              it began); a process that went without an answer gets the same items again at its next start, as a
              catch-up
     beat     kit.app.status by beat_rule(lease), as `wuxian listen` does it; after a kit.ready or when the link came
-             back the status is read at once and what was missed is caught up
+             back the status is read at once and what was missed is caught up. The link back (up) reads it only when
+             the last read is older than the heartbeat's every (lately): a session from standby comes up for anything
+             (a doorbell, a page, an agent), and reading every app's status in each cost a round of calls each time
     quiet    a game that stands by and did not answer AWAY_TRIES times in a row (out of the world, on the character
              screen) is asked again only every AWAY_IDLE seconds, by open and beat alike: each ask opens a session
              and takes a slot of the game's mailbox (12-04: kit.app.status every 70 s for three hours, about 150
@@ -423,6 +425,10 @@ class Drive:
                 if data.get("on") is False and data.get("why") != "replaced":
                     return str(data.get("why") or "stopped"), False
             else:                                        # ready, up: does it still run, and what was missed
+                if kind == "up" and self.lately(a):      # read a moment ago: a session that came up for something
+                    if a.missed and not a.away:          # else asks nothing of it (a gap known is caught up)
+                        await self.catch_up(a)
+                    continue
                 why = await self.rejoin(a)
                 if why is not None:
                     return why, kind == "ready"
@@ -441,6 +447,16 @@ class Drive:
             a.cursor = a.sent if a.sent is not None else nxt or 0
         elif nxt is not None and nxt < a.cursor:
             a.cursor = nxt
+
+    def lately(self, a):
+        """whether the app's status was read less than its heartbeat's every (beat_rule; an app without a lease: as
+        one of LEASE) ago: the link that came up (up) asks nothing then. Each session that comes up from standby
+        said up, and each read the status of every app: 12-03 to 12-05, some 1,270 kit.app.status in 60 hours.
+        An older one is read: the session is open anyway, and that read is the heartbeat the standby one then
+        need not open a session for"""
+        every, _ = beat_rule(a.status.get("lease"))
+        every = every if every is not None else beat_rule(LEASE)[0]
+        return a.beaten is not None and self.tick() - a.beaten < every
 
     def due(self, a):
         """whether the heartbeat goes now: not while the link stands by and the lease still has room (beat_rule)"""
