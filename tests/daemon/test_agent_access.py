@@ -503,10 +503,10 @@ class AgentAccessApi(unittest.TestCase):
         what the view knows answers, until the player's 刷新"""
         svc = self.handle.service
         request(self.handle, "GET", "/api/agent_access?refresh=1")
-        asked, end = -1, time.monotonic() + 5          # the daemon's own reconciling at its start (owed: kit.local.set,
-        while asked != len(self.game.asked) and time.monotonic() < end:     # kit.apps) may still be going: done first
-            asked = len(self.game.asked)
-            time.sleep(0.3)
+        end = time.monotonic() + 10                     # the daemon's own reconciling at its start (owed: kit.local.set,
+        while time.monotonic() < end and (svc.reconcile_owed or svc.reconciled is None):    # kit.apps) done first: it
+            time.sleep(0.05)                            # is no ask of the page's
+        asked = len(self.game.asked)
         with mock.patch.object(svc, "link_word", return_value="standby"):
             svc.kit_changed()                                                  # (a view that would ask)
             for _ in range(3):

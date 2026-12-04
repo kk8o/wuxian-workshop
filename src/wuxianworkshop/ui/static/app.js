@@ -193,7 +193,7 @@ const CHECK_TEXT = {                           // agent/lint.py's codes, for peo
   'toc-missing': 'toc 里的文件不存在', xml: 'XML 格式错误', undefined: '游戏里是 nil', read: '读不了',
   typo: '疑似拼错', moved: '已改到命名空间', 'api-unknown': '手册里没有', 'global-write': '写了全局变量', protected: '受保护函数',
   'event-restricted': '受限事件', encoding: '不是 UTF-8', 'toc-interface': 'Interface 号不对',
-  'args-missing': '缺少参数', secret: '机密值误用', 'secret-arg': '不收机密值', 'secret-maybe': '受限时是机密值',
+  'args-missing': '缺少参数', secret: '机密值误用', 'secret-arg': '不收机密值', 'secret-maybe': '受限时是机密值', 'secret-unchecked': '机密值未检查',
 };
 const MAX_LOGS = 2000;
 const LOG_SLACK = 200;                         // the kept list grows this far past MAX_LOGS before it is cut back, in one block

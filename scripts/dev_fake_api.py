@@ -1992,9 +1992,12 @@ def create_app(fake=None, ticker=True):
             warnings=[f("Bar.lua", 12, "global-write", "writes the global counter", "forgot local? Globals are shared by every addon (and taint the Blizzard UI when it reads them)"),
                       f("Bar.lua", 30, "typo", "UnitHelth is neither the client's nor this addon's", "did you mean UnitHealth?"),
                       f("Bar.lua", 52, "secret", "UnitHealth returns secret values: comparing it fails in addon code",
-                        "check issecretvalue(x) first, or show it with string.format / SetFormattedText")],
-            notes=[f("Bar.lua", 0, "secret-maybe", "3 results are secret only in restricted states (SecretWhen...): plain out of combat",
-                     "test them with issecretvalue before arithmetic")]))
+                        "check issecretvalue(x) first, or show it with string.format / SetFormattedText"),
+                      f("Bar.lua", 70, "secret-unchecked", "UnitGUID() may return a secret value (SecretWhenUnitIdentityRestricted): "
+                        "passing it to strsplit (a string conversion) fails in addon code",
+                        "in a restricted state it is a secret value: test it first, if issecretvalue and issecretvalue(v) then "
+                        "return end")],
+            notes=[]))
 
     async def agent_access(request):
         return JSONResponse(fake.agent_access())

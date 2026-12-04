@@ -251,7 +251,7 @@ class Endpoints(unittest.TestCase):
         d = self.client.post("/api/check", json={"target": "Bar", "live": True}, headers=AUTH).json()
         self.assertEqual((d["ok"], d["files"], d["live"]), (False, 3, {"checked": 2}))
         self.assertEqual({f["code"] for f in d["errors"]}, {"syntax", "undefined", "args-missing"})
-        self.assertEqual([f["code"] for f in d["notes"]], ["secret-maybe"])
+        self.assertIn("secret-unchecked", [f["code"] for f in d["warnings"]])
         self.assertTrue(all({"file", "line", "code", "message", "hint"} <= set(f) for f in d["errors"] + d["warnings"]))
         self.assertTrue(self.client.post("/api/check", json={"target": "WoWBridge"}, headers=AUTH).json()["ok"])
 
