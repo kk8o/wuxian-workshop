@@ -9,8 +9,12 @@ companion's notes as INFO), addon the first "Interface/AddOns/<name>/" in the te
 that sent it; a request also "request" and "wait". Its JSON comes from the game, so it is read strictly: no NaN or
 Infinity, no lone surrogates, no nesting deeper than Python takes, numbers in their ranges; an event that is not such
 JSON stays an EVENT entry with its text only.
+A text is kept and written with the values of secret fields (token, password, *_key, ...) as REDACTED
+(agent/debuglog.py redact): the ring is the `logs` tool's and the page's. An event's data is not: it is what the
+agent and the apps listen for.
 add() may be called from any thread; since() is what /api/logs returns.
 """
+import bisect
 import heapq
 import json
 import re
@@ -18,7 +22,7 @@ import threading
 import time
 from collections import deque
 
-from ..agent.debuglog import debug_writer
+from ..agent.debuglog import debug_writer, redact
 from .api import parse_run
 
 CAPACITY = 5000
@@ -98,6 +102,7 @@ class Journal:
         event = event_fields(text) if kind == "EVENT" else None
         if event:
             addon, text = event["addon"], event.pop("text")
+        text = redact(text)                   # the ring and debug.log; an event's data stays whole (its listeners')
         with self.lock:
             entry = dict(id=self.next_id, t=round(self.clock(), 3), kind=kind, text=text, addon=addon or addon_of(text), job=job)
             if event:
@@ -123,32 +128,47 @@ class Journal:
     def since(self, since=0, limit=200, kinds=None, tail=False):
         """(entries with id >= since, at most limit, of these kinds; next = the id to ask for next time;
         truncated = entries before the oldest kept one were asked for). tail: the newest limit of them instead of the
-        oldest, still in id order (next is then the journal's next id: there is nothing newer to read)"""
+        oldest, still in id order (next is then the journal's next id: there is nothing newer to read). Each ring is
+        in id order: the first one asked for is found by bisection, and only what is returned is copied (a page
+        polls this every second or so, and the rings hold 8,000 entries)"""
         kinds = set(kinds) if kinds else None
         rings = [e for e in (False, True) if kinds is None or (("EVENT" in kinds) if e else bool(kinds - {"EVENT"}))]
         with self.lock:
-            lists = [list(self.events if e else self.entries) for e in rings]
+            picked = [self._pick(self.events if e else self.entries, since, limit, kinds, tail) for e in rings]
             lost = max([self.lost[e] for e in rings] or [0])
             next_id = self.next_id
-        entries = lists[0] if len(lists) == 1 else list(heapq.merge(*lists, key=lambda e: e["id"]))
+        entries = picked[0] if len(picked) == 1 else list(heapq.merge(*picked, key=lambda e: e["id"]))
         truncated = bool(lost) and since <= lost
         if tail:
-            out = []
-            for e in reversed(entries):
-                if e["id"] < since or len(out) >= limit:
-                    break
+            return entries[-limit:] if limit > 0 else [], next_id, truncated
+        if len(entries) > limit:
+            out = entries[:limit]
+            return out, (out[-1]["id"] + 1 if out else since), truncated   # more to come: resume after the last one
+        return entries, next_id, truncated
+
+    @staticmethod
+    def _pick(ring, since, limit, kinds, tail):
+        """(under the lock) of one ring, the entries a page of since() may take: from the first with id >= since at
+        most limit + 1 (one more tells that more come), or with tail the last limit of them"""
+        n = len(ring)
+        start = bisect.bisect_left(ring, since, key=lambda e: e["id"])
+        out = []
+        if tail:
+            i = n - 1
+            while i >= start and len(out) < limit:
+                e = ring[i]
                 if not kinds or e["kind"] in kinds:
                     out.append(e)
+                i -= 1
             out.reverse()
-            return out, next_id, truncated
-        out = []
-        for e in entries:
-            if e["id"] < since or (kinds and e["kind"] not in kinds):
-                continue
-            if len(out) >= limit:
-                return out, out[-1]["id"] + 1, truncated      # more to come: resume after the last one returned
-            out.append(e)
-        return out, next_id, truncated
+            return out
+        i = start
+        while i < n and len(out) <= limit:
+            e = ring[i]
+            if not kinds or e["kind"] in kinds:
+                out.append(e)
+            i += 1
+        return out
 
     def close(self):
         """let debug.log go (the daemon stops); entries added later still reach it, each opening it for itself"""

@@ -84,10 +84,38 @@ class HttpBackend:
     was turned away for its token, did nothing, so it is sent once more to the daemon that runs now (reconnect(start):
     cli.client.connect, which also starts one, unless the call is a passive one: kit.PASSIVE, the watch of WuxianKit's
     tools). Other failures are reported, never repeated (a run may have run). The asks of WuxianKit's view of what runs
-    (kit.SHARED) say so (shared): the daemon answers them once for all its clients (daemon/kitcache.py)."""
+    (kit.SHARED) say so (shared): the daemon answers them once for all its clients (daemon/kitcache.py). link_word
+    says the link's state as the daemon's status last did (WORD_FRESH), so the watch waits AWAY_IDLE while it stands
+    by, as the daemon's own view does."""
+    WORD_FRESH = 30.0          # seconds a status's link state answers for
 
     def __init__(self, client, reconnect=None):
         self.client, self.reconnect = client, reconnect
+        self.word, self.word_at, self.word_ask = None, None, None
+
+    def link_word(self):
+        """(the loop) "online", "standby" or "offline" as the daemon's last status said, None before one answered; an
+        older one than WORD_FRESH s is asked again in the background (passive: it never starts a daemon)"""
+        stale = self.word_at is None or time.monotonic() - self.word_at >= self.WORD_FRESH
+        if stale and (self.word_ask is None or self.word_ask.done()):
+            try:
+                self.word_ask = asyncio.get_running_loop().create_task(self._ask_word())
+            except RuntimeError:              # no loop: what is known
+                pass
+        return self.word
+
+    async def _ask_word(self):
+        kit_tools.PASSIVE.set(True)           # (this task's own context)
+        try:
+            await self.status()
+        except Exception:
+            self.word, self.word_at = None, time.monotonic()
+
+    def _heard(self, status):
+        link = status.get("link") if isinstance(status, dict) else None
+        if isinstance(link, dict):
+            self.word, self.word_at = link.get("state"), time.monotonic()
+        return status
 
     async def _call(self, name, *args):
         from ..cli.client import DaemonGone, DaemonSlow
@@ -112,7 +140,7 @@ class HttpBackend:
                 raise ApiError(503, "daemon_unreachable", str(e)) from None
 
     async def status(self):
-        return await self._call("status")
+        return self._heard(await self._call("status"))
 
     async def run(self, code, timeout_ms=10000, addon=None):
         return await self._call("run", code, timeout_ms, addon)
@@ -149,8 +177,13 @@ class HttpBackend:
         return await self._call("addon_events", addon, topic, since, limit, wait)
 
     async def call_exposed(self, addon, name, args=None, timeout_ms=10000, most=None):
-        return await self._call("call_exposed", addon, name, args, timeout_ms, kit_tools.SHARED.get(),
-                                *(() if most is None else (most,)))
+        try:
+            return await self._call("call_exposed", addon, name, args, timeout_ms, kit_tools.SHARED.get(),
+                                    *(() if most is None else (most,)))
+        except ApiError as e:
+            if e.code != "call_failed":       # the link may be another now: its state read again at the next look
+                self.word_at = None
+            raise
 
     async def addon_api(self, addon=None, brief=False):
         return await self._call("addon_api", addon, brief, kit_tools.SHARED.get())

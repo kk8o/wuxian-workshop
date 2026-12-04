@@ -1,6 +1,7 @@
 r"""The output of a local extension: <state>\extensions\<id>\output.log (output.1.log before it, each at most LOG_MAX
 bytes). It holds the extension's stderr, whatever it wrote on stdout that is no protocol, and the host's lines on its
-starts and ends (they begin with "-- " and the time, clock()).
+starts and ends (they begin with "-- " and the time, clock()); the values of secret JSON fields as REDACTED
+(agent/debuglog.py redact).
 
 Output writes the file (any thread; one lock per file) and moves it to output.1.log once it is full; Lines indexes a
 file by line as it grows, for the reads by line number (window: what the host's logs() answers with); tail gives the
@@ -13,6 +14,7 @@ import time
 from array import array
 from pathlib import Path
 
+from ..agent.debuglog import redact
 from ..daemon.api import ApiError
 from .registry import replace_retrying
 
@@ -49,7 +51,7 @@ class Output:
         self.path, self.lock, self.file = Path(path), threading.Lock(), None
 
     def write(self, text):
-        data = (str(text).rstrip("\r\n") + "\n").encode("utf-8", "replace")
+        data = (redact(str(text)).rstrip("\r\n") + "\n").encode("utf-8", "replace")     # (secrets stay out)
         with self.lock:
             try:
                 if self.file is None:

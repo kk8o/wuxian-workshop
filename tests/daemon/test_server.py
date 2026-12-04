@@ -497,7 +497,8 @@ class LiveDaemon(unittest.TestCase):
         seen = []
 
         async def call_exposed(addon, name, args=None, timeout_ms=10000, shared=None, most=None):
-            seen.append((addon, name, args, timeout_ms, shared, most))
+            if addon == "Foo":                    # (not the daemon's own round of WuxianKit's calls at link-up)
+                seen.append((addon, name, args, timeout_ms, shared, most))
             return dict(addon=addon, name=name, ok=True, result="长" * 3)
         with mock.patch.object(svc, "call_exposed", call_exposed):
             status, res = self.call("POST", "/api/call", {"addon": "Foo", "name": "big", "most": 4096,

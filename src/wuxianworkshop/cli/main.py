@@ -68,6 +68,7 @@ from ..i18n import tr
 from ..daemon.api import ApiError, read_daemon_json
 from . import mcpconfig
 from .client import connect, reconnect
+from ..local.wakes import AWAY_IDLE, AWAY_TRIES, CATCHUP    # (as the drive waits: local/wakes.py)
 
 PROGRAMS = {                # sub-command -> (the module whose main() runs it, one line for the help)
     "app": ("wuxianworkshop.ui.shell", "the desktop window with the daemon and the tray icon (--background: hidden)"),
@@ -638,7 +639,6 @@ def events_once(client, args):
 
 KIT = "WuxianKit"
 KIT_MOST = 256 * 1024      # bytes an answer of WuxianKit to `listen` may be (without it: 16 MB, waited for as long)
-APP_ID = re.compile(r"^[a-z0-9_]{1,24}\Z")
 EXT_ID = re.compile(r"^[a-z][a-z0-9_]{0,23}\Z")          # a local extension's id (local/manifest.py ID)
 
 
@@ -653,9 +653,6 @@ def summary_changed(changes):
     from ..local import summary
     return summary.changed(changes)
 RETRY = 5.0                 # seconds between tries after a failure (the game away, the daemon gone, a call that failed)
-AWAY_TRIES, AWAY_IDLE = 3, 900.0    # asks in a row a game that stands by did not answer, after which it is asked only
-                                    # every AWAY_IDLE s (each ask opens a session and takes a slot of the game's
-                                    # mailbox), as local/drive.py waits; the link back or a kit.ready asks at once
 clock, sleep, wall = time.monotonic, time.sleep, time.time      # tests replace them
 
 
@@ -676,7 +673,6 @@ class Done(Exception):
         self.code = code
 
 
-CATCHUP = 100       # the items a catch-up asks kit.app.recent for: all an app keeps (WuxianKit's ring)
 
 
 class Listening:
@@ -973,8 +969,9 @@ class Listening:
 
 def cmd_listen(client, args):
     """join a WuxianKit app that runs and print its wakes until it ends (Listening)"""
-    if not APP_ID.match(args.app):
-        say_error("app: lowercase letters, digits and _, at most 24 (the id WuxianKit knows it by)")
+    from ..local.validate import APP_ID_HINT, rules
+    if not rules().app_id(args.app):
+        say_error(f"app: {APP_ID_HINT} (the id WuxianKit knows it by)")
         return 2
     if args.since is not None and args.since < 0:
         say_error("--since: an item id, 0 or more (the NEXT of the last run)")

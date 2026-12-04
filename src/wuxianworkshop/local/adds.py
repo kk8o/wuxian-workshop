@@ -98,7 +98,7 @@ def roster(host):
     WuxianKit knows the game extensions that belong to it (those such an addon registers; and the one of its own id);
     adds: the apps it adds to; options: roster_options(), left out when it has none. One whose manifest
     does not pass is left out. Read anew each time (an extension that is off counts too, and the table keeps only
-    those that are on)"""
+    those that are on). At most the rules' local.max, the first ones"""
     out = []
     with host.lock:
         for e in host.load()["extensions"]:
@@ -117,7 +117,7 @@ def roster(host):
             if options:
                 item["options"] = options
             out.append(item)
-    return out
+    return out[:M.rules()["local.max"]]       # (WuxianKit keeps no more: Builtins.lua's list)
 
 
 ROSTER_OPTION_KEYS = ("default", "hint", "choices", "min", "max", "step", "unit")   # the optional ones, when given

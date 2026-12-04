@@ -69,13 +69,32 @@ def _feed(h, rel, data):
     h.update(rel.encode("utf-8") + b"\0" + hashlib.sha256(data).digest())
 
 
+HASHED = {}                    # str(path) -> ((mtime_ns, size), sha256 of the content): a file read once per change
+HASHED_MOST = 4096
+
+
+def file_hash(p):
+    """the SHA-256 (bytes) of a file's content, read again only when its time or size changed (each row of each
+    listing compared every file of its addons: 12-05, the App's page read them all every few seconds)"""
+    st = p.stat()
+    mark = (st.st_mtime_ns, st.st_size)
+    hit = HASHED.get(str(p))
+    if hit is not None and hit[0] == mark:
+        return hit[1]
+    value = hashlib.sha256(p.read_bytes()).digest()
+    if len(HASHED) >= HASHED_MOST:
+        HASHED.clear()
+    HASHED[str(p)] = (mark, value)
+    return value
+
+
 def digest(path):
     """the SHA-256 (hex) of an addon folder: every file's path relative to it and content, in the order of the paths;
     the mark, the other names that start with a dot and what a package leaves out do not count. OSError when a file
     cannot be read"""
     h = hashlib.sha256()
     for rel, p in _files(path):
-        _feed(h, rel, p.read_bytes())
+        h.update(rel.encode("utf-8") + b"\0" + file_hash(p))   # (as _feed)
     return h.hexdigest()
 
 

@@ -125,6 +125,24 @@ class Daemon(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.svc.quiet.listening()["asks"], 0)
         self.assertEqual(self.worker.quiet_now(), ("kit.dropped", "kit.extension"))   # its grace
 
+    async def test_the_manifest_says_the_base(self):
+        """I2: the manifest's quiet topics and its extensions' events marked quiet; an older one: the built-in set"""
+        manifest = {"revision": "r1", "quiet": ["kit.dropped", "kit.extension"], "extensions": [
+            {"id": "guide", "events": [{"topic": "guide.change", "quiet": True}, {"topic": "guide.wait"}]},
+            {"id": "x", "events": [{"topic": "x.tick", "quiet": True}, "bad"]}]}
+        self.svc.kit_manifest_used(manifest)
+        self.assertEqual(self.worker.quiet_now(), ("kit.dropped", "kit.extension", "guide.change", "x.tick"))
+        task = asyncio.create_task(self.svc.addon_events("WuxianKit", "x.*", -1, 100, 5))
+        await asyncio.sleep(0.05)
+        self.assertEqual(self.worker.quiet_now(), ("kit.dropped", "kit.extension", "guide.change"))
+        task.cancel()
+        self.svc.kit_manifest_used({"revision": "r0", "extensions": []})     # a WuxianKit before I2
+        self.assertEqual(self.worker.quiet_now(), ALL)
+        self.svc.kit_manifest_used(None)
+        self.assertEqual(self.worker.quiet_now(), ALL)
+        self.assertIsNone(Q.base_of({"extensions": []}))
+        self.assertEqual(Q.base_of({"quiet": [], "extensions": []}), ())
+
     async def test_an_ask_that_fails_lifts_nothing(self):
         with self.assertRaises(Exception):
             await self.svc.addon_events("WuxianKit", "guide.change", -2, 100, 5)

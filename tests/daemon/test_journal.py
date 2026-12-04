@@ -136,6 +136,36 @@ class JournalRing(unittest.TestCase):
         entries, nxt, truncated = j.since(8)
         self.assertEqual((entries, nxt, truncated), ([], 8, False))
 
+    def test_pages_of_both_rings(self):
+        j = Journal(capacity=50, event_capacity=50)
+        for i in range(1, 41):
+            if i % 3:
+                j.add("OUT", f"line {i}")
+            else:
+                j.add("EVENT", '{"a":"X","t":"x.y","d":{"n":%d}}' % i)
+        ids = lambda es: [e["id"] for e in es]
+        entries, nxt, _ = j.since(5, limit=4)
+        self.assertEqual((ids(entries), nxt), ([5, 6, 7, 8], 9))
+        entries, nxt, _ = j.since(5, limit=4, kinds=["EVENT"])
+        self.assertEqual((ids(entries), nxt), ([6, 9, 12, 15], 16))
+        entries, nxt, _ = j.since(0, limit=3, tail=True)
+        self.assertEqual((ids(entries), nxt), ([38, 39, 40], 41))
+        entries, nxt, _ = j.since(39, limit=10, tail=True, kinds=["OUT"])
+        self.assertEqual((ids(entries), nxt), ([40], 41))
+        entries, nxt, _ = j.since(37, limit=3)
+        self.assertEqual((ids(entries), nxt), ([37, 38, 39], 40))
+        entries, nxt, _ = j.since(38, limit=3)                    # exactly the rest: nothing more to come
+        self.assertEqual((ids(entries), nxt), ([38, 39, 40], 41))
+
+    def test_secrets_stay_out_of_the_ring_not_out_of_events(self):
+        j = Journal(capacity=10)
+        e = j.add("RUN", '9 ok =call (9 B, 1.0 ms, 1 value): "{\\"token\\":\\"t0k3n\\"}"')
+        self.assertNotIn("t0k3n", e["text"])
+        self.assertEqual(e["job"], 9)
+        e = j.add("EVENT", '{"a":"X","t":"x.info","d":{"token":"t0k3n"}}')
+        self.assertNotIn("t0k3n", e["text"])
+        self.assertEqual(e["data"], {"token": "t0k3n"})            # what the agent listens for stays whole
+
     def test_entry_fields(self):
         j = Journal(capacity=10, clock=lambda: 5.0)
         e = j.add("ERR", "Interface/AddOns/Foo/Core.lua:3: oops\nstack")

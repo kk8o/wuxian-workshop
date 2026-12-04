@@ -41,6 +41,7 @@ class GameOnly(LocalDaemon, unittest.TestCase):
         yet), nothing of it in the game so far and nothing for the player to do"""
         res = self.new()
         row = res["row"]
+        self.assertEqual(row.pop("reconcile", None), "pending")         # its apps told in the background
         self.assertEqual(res["files"], ["wuxian-extension.json", "addons/LootPeek/AGENT.md",
                                         "addons/LootPeek/LootPeek.toc", "addons/LootPeek/LootPeek.lua"])
         self.assertEqual((row["id"], row["where"], row["state"], row["command"], row["pid"], row["start"]),

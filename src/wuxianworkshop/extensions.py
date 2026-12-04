@@ -73,15 +73,31 @@ def catalog_store():
     return state_dir() / KEPT
 
 
+LISTED = {}                    # path -> ((mtime_ns, size), folders): the catalog read once per change of the file
+
+
 def listed_folders(path=None):
-    """the addon folders of the catalog as the daemon last read it; None when it never read one"""
+    """the addon folders of the catalog as the daemon last read it; None when it never read one. Read again only when
+    the file changed (each table of the agents' tools asks, on the daemon's loop)"""
+    path = Path(path or catalog_store())
     try:
-        data = json.loads(Path(path or catalog_store()).read_text(encoding="utf-8"))
+        st = path.stat()
+    except OSError:
+        return None
+    mark = (st.st_mtime_ns, st.st_size)
+    hit = LISTED.get(str(path))
+    if hit is not None and hit[0] == mark:
+        return set(hit[1]) if hit[1] is not None else None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
     if not isinstance(data, dict) or not isinstance(data.get("addons"), list):
-        return None
-    return {a["folder"] for a in data["addons"] if isinstance(a, dict) and isinstance(a.get("folder"), str)}
+        out = None
+    else:
+        out = {a["folder"] for a in data["addons"] if isinstance(a, dict) and isinstance(a.get("folder"), str)}
+    LISTED[str(path)] = (mark, frozenset(out) if out is not None else None)
+    return out
 
 
 def entries(data):

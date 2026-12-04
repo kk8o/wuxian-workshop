@@ -37,7 +37,9 @@ done?, total?, retry?, data?}); the host checks it (validate.check_report) and h
 (at: Unix seconds) and calls kit.app.report with it while the game can be reached. One that did not get there (the
 game away, the call failed) is kept, the newest of each key, REPORT_KEYS keys of an app at most, in the same file, and
 goes again after the next kit.ready or when the link is back, with late: true; one that WuxianKit refuses then is
-dropped. Reports of one app go one at a time, a newer one of the same key in place of one still waiting.
+dropped. Reports of one app go one at a time, a newer one of the same key in place of one still waiting. While the
+link stands by (each call opens a session) a report that only says how far a piece of work in run has got goes at most
+every RUN_EVERY seconds for an app, the newest of each key; one whose state changed goes at once.
 
 Everything here runs on the daemon's asyncio loop. Standard library only.
 """
@@ -51,19 +53,17 @@ from pathlib import Path
 from ..daemon.api import ApiError
 from .registry import write_json
 from .rpc import RpcError
+from .wakes import AWAY_IDLE, AWAY_TRIES, CATCHUP, LEASE, beat_rule  # noqa: F401  (one place: wakes.py)
 
-LEASE = 600                   # an app's lease when its status gives none
-CATCHUP = 100                 # the items a catch-up asks kit.app.recent for: all an app keeps
 REOPEN = 5.0                  # seconds before an app that ended (not by the player) is opened again
 REFUSED, REFUSED_MOST = 5.0, 60.0     # seconds before an app WuxianKit would not open is tried again: the first wait,
                                       # twice as long each time, and the longest
 AWAY, AWAY_MOST = 5.0, 60.0   # ... and while the game does not answer (a link that stands by is asked: each try
                               # costs it a packet); a link that is offline is only looked at, every AWAY seconds
-AWAY_TRIES, AWAY_IDLE = 3, 900.0     # asks in a row a game that stands by did not answer, after which it is asked
-                                     # only every AWAY_IDLE seconds (the module's text: quiet)
 WAKES_MOST = 64               # wakes of one app that wait for its program at most: older ones are dropped, and
                               # caught up from the game once the program reads on
 REPORT_KEYS = 16              # keys of one app whose newest report is kept while the game cannot be told
+RUN_EVERY = 45.0              # seconds between an app's progress reports (run after run) while the link stands by
 FILE = "local-apps.json"      # in the state folder: {cursors: {ext: {app: next}}, reports: {ext: {app: [report]}}}
 
 
@@ -74,17 +74,6 @@ class Absent(Exception):
 
 class Gone(Exception):
     """the extension's process went while a wake waited for its answer: the task of that app ends"""
-
-
-def beat_rule(lease):
-    """(every, slack) of an app's heartbeat for its lease in seconds (LEASE when it gives none), as `wuxian listen`
-    and the SDK's Client.app have it: kit.app.status every max(30, lease / 3) s while the link to the game is online;
-    while it stands by (a heartbeat would open a session for itself alone) not before lease - max(90, lease / 3) s
-    since the last one. (None, None) for a lease of 0: an app without one needs no heartbeat"""
-    if lease == 0 and not isinstance(lease, bool):
-        return None, None
-    lease = lease if isinstance(lease, (int, float)) and not isinstance(lease, bool) and lease > 0 else LEASE
-    return max(30.0, lease / 3), lease - max(90.0, lease / 3)
 
 
 def _id(v):
@@ -161,6 +150,9 @@ class Drive:
         self.stopping = {}            # app id -> the task that tells the game it is driven no more
         self.fresh = {}               # app id -> {key: (extension, report)}: reports on their way to the game
         self.senders = {}             # app id -> the task that sends them
+        self.told = {}                # app id -> {key: the state the game was told last}: run after run is progress
+        self.ran_at = {}              # app id -> tick of its last progress report told while standing by
+        self.woken = {}               # app id -> asyncio.Event: a report came that its sender should look at
         self.flushing = None          # the task that sends the kept ones again
         self.saving = None            # an asyncio.Lock: one write of the file at a time
         self.kept = self.load()       # {"cursors": {ext: {app: next}}, "reports": {ext: {app: [report]}}}
@@ -244,6 +236,8 @@ class Drive:
     def drop(self, a):
         """an app that is driven no more: its task ends; one that ran is stopped in the game (why "extension")"""
         self.apps.pop(a.app, None)
+        self.told.pop(a.app, None)                       # (driven no more: what it was told of its work goes)
+        self.ran_at.pop(a.app, None)
         ran = a.running
         if a.task is not None:
             a.task.cancel()
@@ -261,6 +255,20 @@ class Drive:
         finally:
             if self.stopping.get(a.app) is asyncio.current_task():
                 del self.stopping[a.app]
+
+    async def declared(self, apps):
+        """the apps each enabled extension declares now ({eid: {app}}): a cursor of one that declares an app no more
+        goes (the file kept every app ever driven)"""
+        changed = False
+        for eid, have in apps.items():
+            marks = self.kept["cursors"].get(eid)
+            for app in [a for a in marks or {} if a not in have and a not in self.apps]:
+                del marks[app]
+                changed = True
+            if marks == {}:
+                del self.kept["cursors"][eid]
+        if changed:
+            await self.save()
 
     def forget(self, eid):
         """an extension was removed: where its apps' wakes got and its reports not sent are kept no longer"""
@@ -584,16 +592,50 @@ class Drive:
         box = self.fresh.setdefault(app, collections.OrderedDict())
         box.pop(report["key"], None)
         box[report["key"]] = (eid, dict(report, at=round(self.clock(), 3)))
+        if app in self.woken:
+            self.woken[app].set()
         sender = self.senders.get(app)
         if sender is None or sender.done():
             self.senders[app] = asyncio.ensure_future(self.send(app))
+
+    def progress(self, app, report):
+        """whether the report only says how far a piece of work in run has got (the game was told run of its key)"""
+        return report.get("state") == "run" and (self.told.get(app) or {}).get(report["key"]) == "run"
+
+    def report_due(self, app, box):
+        """the key of the report that may go now (the oldest such), or None while each one waits its turn"""
+        paced = self.link() == "standby" and self.tick() - self.ran_at.get(app, -math.inf) < RUN_EVERY
+        for key, (_, report) in box.items():
+            if not paced or not self.progress(app, report):
+                return key
+        return None
 
     async def send(self, app):
         box = self.fresh.get(app)
         try:
             while box:
-                key, (eid, report) = box.popitem(last=False)
+                key = self.report_due(app, box)
+                if key is None:                          # progress only: the newest of each key, at its time
+                    woken = self.woken.setdefault(app, asyncio.Event())
+                    woken.clear()
+                    left = RUN_EVERY - (self.tick() - self.ran_at.get(app, -math.inf))
+                    try:
+                        await asyncio.wait_for(woken.wait(), max(0.0, left))
+                    except asyncio.TimeoutError:
+                        pass
+                    continue
+                eid, report = box.pop(key)
+                progress = self.progress(app, report)
                 told = await self.tell(eid, report)
+                if told:
+                    states = self.told.setdefault(app, {})
+                    states.pop(key, None)
+                    if report["state"] == "run":         # (a key that ended is not kept: the map stays small)
+                        states[key] = "run"
+                        while len(states) > REPORT_KEYS:
+                            states.pop(next(iter(states)))
+                    if progress and self.link() == "standby":
+                        self.ran_at[app] = self.tick()
                 kept = (self.kept["reports"].get(eid) or {}).get(app) or []
                 rest = [r for r in kept if r.get("key") != key]
                 if told is None:                         # not there: kept, the newest of each key
@@ -607,6 +649,7 @@ class Drive:
         finally:
             if self.senders.get(app) is asyncio.current_task():
                 del self.senders[app]
+                self.woken.pop(app, None)
 
     def forget_reports(self, eid, app):
         apps = self.kept["reports"].get(eid)

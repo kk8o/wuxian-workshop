@@ -7,8 +7,12 @@ Their asks (made under SHARED, or with shared over HTTP) are answered once for a
 game's answer, later ones get it from here while it holds. A describe and a revision hold for the UI session they came in
 (a new session, a reload or a restart, forgets them); WuxianKit's kit.ready and kit.changed events say its revision and
 that a describe may be old; a revision answers for REVISION_FRESH seconds, then the game is asked again (an event may be
-dropped). A manifest is kept by its revision, a hash of it: the same in any session. What an agent asks itself (the
-addon_api and call tools) never comes from here."""
+dropped). A manifest is kept by its revision, a hash of it: the same in any session; it is looked up by the revision
+said last: an event's, kit.revision's, the manifest's own as it came, or what a round of reconciling ended with (said:
+I5, its kit.local.sync answer's or kit.revision's after its declarations). A revision kept is never asked for again,
+and a manifest in flight is not asked again because an event came meanwhile (12-02 to 12-05: 71 reads of some 56 KB, 11 s
+each at p50, 38 of a revision read before: kit.ready said a revision of its own, and dropped the read in flight). What
+an agent asks itself (the addon_api and call tools) never comes from here."""
 import asyncio
 import contextvars
 import copy
@@ -19,6 +23,11 @@ KIT = "WuxianKit"
 SHARED = contextvars.ContextVar("wuxian_kit_shared", default=False)   # set by the views' asks (mcp/kit.py)
 REVISION_FRESH = 60.0       # seconds a revision answers for after the game or an event said it
 MANIFESTS_KEPT = 4
+# how long the daemon and the views wait for WuxianKit (ms): a call from standby opens a session first (the link's
+# OPEN_WAIT, 12 s), then the game answers. One set of them, not a number at each call (12-05: kit.app.stop at 5 s
+# could not get through from standby)
+KIT_CALL_MS = 20000         # a call of the daemon's own or a view's: a read, a declaration, a stop, the list, a sync
+KIT_LONG_MS = 30000         # a manifest (some 56 KB: 11 s at p50 on 12-04), a proposal, an agent's tool
 
 
 class KitCache:
@@ -61,6 +70,16 @@ class KitCache:
             self.revision = (revision, self.clock()) if isinstance(revision, str) else None
             self.era += 1
 
+    def said(self, revision):
+        """(the loop) the revision a round of reconciling ended with: the game's now (I5)"""
+        if not isinstance(revision, str) or not revision:
+            return
+        with self.lock:
+            self._session()
+            if self.revision is None or self.revision[0] != revision:
+                self.described = {}               # (another revision: what WuxianKit exposed may be another)
+            self.revision = (revision, self.clock())
+
     def _fresh(self):
         """(under the lock) the revision while it answers for itself, or None"""
         r = self.revision
@@ -68,7 +87,7 @@ class KitCache:
 
     async def describe(self, ask, brief=False):
         """the describe answer of WuxianKit (brief: the names only); ask(): the game's"""
-        def keep(answer, current):
+        def keep(answer, current, mark):
             if current and isinstance(answer, dict):
                 self.described[brief] = answer
         return await self._answer(("describe", brief), lambda: self.described.get(brief), ask, keep)
@@ -83,7 +102,7 @@ class KitCache:
                 result = self.manifests.get(revision)
             return None if result is None else dict(addon=KIT, name=name, ok=True, result=result)
 
-        def keep(answer, current):
+        def keep(answer, current, mark):
             result = answer.get("result") if isinstance(answer, dict) else None
             revision = result.get("revision") if isinstance(result, dict) else None
             if not isinstance(revision, str):
@@ -93,19 +112,21 @@ class KitCache:
                 self.manifests[revision] = result
                 while len(self.manifests) > MANIFESTS_KEPT:
                     del self.manifests[next(iter(self.manifests))]
-            if current:
-                self.revision = (revision, self.clock())
-        return await self._answer(name, known, ask, keep)
+            if current or name == "kit.manifest" and self.sid == mark[0] and self.revision is None:
+                self.revision = (revision, self.clock())   # (an event since says the newer one: it stands)
+        return await self._answer(name, known, ask, keep, across=name == "kit.manifest")
 
-    async def _answer(self, what, known, ask, keep):
-        """what is known (a copy), or the game's answer: one ask for all that come while it is in flight"""
+    async def _answer(self, what, known, ask, keep, across=False):
+        """what is known (a copy), or the game's answer: one ask for all that come while it is in flight. across: an
+        ask in flight in this session is shared even when an event came since (a manifest answers for its own
+        revision, whichever it is)"""
         with self.lock:
             sid = self._session()
             hit = known()
             if hit is not None:
                 return copy.deepcopy(hit)
             flight = self.flights.get(what)
-            if flight is None or flight[0] != (sid, self.era):    # none, or one from before what it knew went old
+            if flight is None or (flight[0][0] != sid if across else flight[0] != (sid, self.era)):
                 task = asyncio.ensure_future(self._fly(what, (sid, self.era), ask, keep))
                 task.add_done_callback(lambda t: t.cancelled() or t.exception())   # nobody may wait any more
                 flight = self.flights[what] = ((sid, self.era), task)
@@ -120,5 +141,5 @@ class KitCache:
                 if self.flights.get(what, (None,))[0] == mark:
                     del self.flights[what]
         with self.lock:
-            keep(answer, (self._session(), self.era) == mark)
+            keep(answer, (self._session(), self.era) == mark, mark)
         return answer

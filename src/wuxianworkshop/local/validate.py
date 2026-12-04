@@ -16,20 +16,125 @@ CAP_NAME = re.compile(r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)*\Z")     # say, pool
 CAP_NAME_MAX = 48
 TOOL_NAME_MAX = 48                     # the agent's tool wk_<extension id>_<name, dots as _>
 SOURCE_NAME = re.compile(r"^[a-z][a-z0-9_]{0,23}\Z")
-OPTION_NAME = re.compile(r"^[a-z][a-z0-9_]{0,31}\Z")
+OPTION_NAME = re.compile(r"^[a-z][a-z0-9_]{0,39}\Z")     # (rules().option_name: the kit's option.name)
 ARG_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,47}\Z")
 KINDS = ("see", "keep", "point")       # Read, Store, Guide; say / do (proposals) come later
 OPTION_KINDS = ("boolean", "text", "number", "choice")
 TYPES = ("string", "number", "boolean", "table", "any")
 TIMEOUT_DEFAULT, TIMEOUT_MOST = 30, 600      # seconds the workshop waits for a capability
-TEXT_MOST = 2000                       # characters of a text option's value
+TEXT_MOST = 200                        # bytes of a text option's value (the kit's option.text.bytes: it cuts more)
 TITLE_MAX = 48                         # bytes, as WuxianKit takes a title
 CAP_NAME_HINT = "lowercase letters, digits, _ and dots, a letter first in every part (say, pool.list)"
 SOURCE_NAME_HINT = "lowercase letters, digits and _, a letter first, at most 24 characters (said)"
-OPTION_NAME_HINT = "lowercase letters, digits and _, a letter first, at most 32 characters"
+OPTION_NAME_HINT = "lowercase letters, digits and _, a letter first, at most 40 characters"
 ARG_NAME_HINT = "letters, digits and _, no digit first, at most 48 characters"
 SPEC_HINT = ("string number boolean table any; a|b for either; words that are no type names are the values it may "
              "take; a trailing ? makes it optional")
+
+# WuxianKit's own rules for what the workshop hands it (an app's declaration, a local extension's options, a report, the
+# list of local extensions), as its manifest's `limits` names them (flat dotted keys). The defaults are its one table
+# (Core/Kit.lua ns.LIMITS), for a WuxianKit whose manifest has none; a manifest that gives limits overrides them key by
+# key (use_limits), so the two cannot drift apart
+LIMITS = {
+    "name.bytes": 64,
+    "extension.id": "[a-z][a-z0-9_]*",
+    "extension.reserved": ["app"],
+    "app.id": "[a-z][a-z0-9_]*", "app.id.bytes": 24,
+    "app.reserved": ["help", "lang", "no", "yes"],          # (/wk's own words: the manifest fills them in)
+    "app.title.bytes": 48, "app.hint.bytes": 120, "app.label.bytes": 24, "app.word.bytes": 32,
+    "app.prompt": "[a-z0-9][a-z0-9_-]*", "app.prompt.bytes": 48,
+    "app.hear.max": 16, "app.see.max": 8, "app.list.max": 16, "app.controls.max": 12,
+    "app.option.max": 8, "app.option.choices.max": 8,
+    "app.minutes": 120, "app.minutes.max": 720,
+    "app.lease": 600, "app.lease.min": 60, "app.lease.max": 43200,
+    "app.agent.max": 8, "app.local.max": 16, "app.temp.max": 4,
+    # a local extension's options as kit.local.set takes them (an app declaration's own: app.option.*)
+    "option.max": 16, "option.choices.max": 12, "option.step.positive": True,
+    "option.kinds": ["boolean", "number", "choice", "text"],
+    "option.name": "[a-z][a-z0-9_]*", "option.name.bytes": 40,
+    "option.title.bytes": 60, "option.hint.bytes": 120, "option.unit.bytes": 24, "option.label.bytes": 24,
+    "option.text.bytes": 200,
+    "local.max": 32, "local.id": "[a-z][a-z0-9_]*", "local.id.bytes": 40, "local.list.max": 16,
+    "local.addon.bytes": 64, "local.title.bytes": 60, "local.version.bytes": 24, "local.author.bytes": 40,
+    "local.notes.bytes": 200,
+    "report.key.bytes": 64, "report.step": "[a-z0-9_]+", "report.step.bytes": 24, "report.text.bytes": 200,
+    "report.count.nonneg": True, "report.data.bytes": 4096, "report.kept": 8,
+    "report.states": ["run", "done", "failed", "retry"],
+}
+PATTERNS = tuple(k for k, v in LIMITS.items() if isinstance(v, str))   # matched whole (re.fullmatch; Lua adds ^ $)
+
+
+class Rules:
+    """LIMITS with a manifest's limits over them: a key it does not know, or a value of another type (a pattern that
+    does not compile), keeps the default"""
+
+    def __init__(self, limits=None):
+        merged = dict(LIMITS)
+        for k, v in (limits.items() if isinstance(limits, dict) else ()):
+            d = LIMITS.get(k)
+            if isinstance(d, bool):
+                ok = isinstance(v, bool)
+            elif isinstance(d, int):
+                ok = finite(v) and v == int(v) and v >= 0
+                v = int(v) if ok else v
+            elif isinstance(d, str):
+                ok = isinstance(v, str)
+            else:                                  # a list of words (Lua's empty table may come as {})
+                v = [] if v == {} else v
+                ok = isinstance(v, list) and all(isinstance(x, str) for x in v)
+            if ok:
+                merged[k] = v
+        self.patterns = {}
+        for k in PATTERNS:
+            try:
+                self.patterns[k] = re.compile(merged[k])
+            except (re.error, TypeError):
+                merged[k] = LIMITS[k]
+                self.patterns[k] = re.compile(LIMITS[k])
+        self.limits = merged
+        self.reserved = frozenset(merged["app.reserved"])
+
+    def __getitem__(self, key):
+        return self.limits[key]
+
+    def fits(self, key, value, most=None):
+        """whether value is a text the pattern of limit `key` matches whole, of at most limit `most` bytes"""
+        if not isinstance(value, str) or not self.patterns[key].fullmatch(value):
+            return False
+        return most is None or len(value.encode("utf-8")) <= self.limits[most]
+
+    def app_id(self, value):
+        """whether value is an app's id WuxianKit takes (its pattern and length, none of /wk's own words)"""
+        return self.fits("app.id", value, "app.id.bytes") and value not in self.reserved
+
+    def app_id_problem(self, value):
+        if not self.fits("app.id", value, "app.id.bytes"):
+            return f"{value!r} is not an app id"
+        if value in self.reserved:
+            return f"{value!r} is /wk's own word ({', '.join(sorted(self.reserved))}): no app's id"
+        return None
+
+    def report_step(self, value):
+        return self.fits("report.step", value, "report.step.bytes")
+
+    def option_name(self, value):
+        return self.fits("option.name", value, "option.name.bytes")
+
+
+APP_ID_HINT = "lowercase letters, digits and _, a letter first, at most 24 characters; not help, lang, yes or no"
+RULES = Rules()
+
+
+def rules():
+    """the rules in force: the game's WuxianKit's as its manifest gave them last (use_limits), else LIMITS"""
+    return RULES
+
+
+def use_limits(limits):
+    """the rules from a manifest's limits (None, or a manifest without them: the defaults); returns them"""
+    global RULES
+    RULES = Rules(limits)
+    return RULES
 
 
 def text_of(value, most=None):
@@ -159,7 +264,8 @@ def value_problem(opt, value):
     if kind == "text":
         if not isinstance(value, str):
             return "a text"
-        return None if len(value) <= TEXT_MOST else f"at most {TEXT_MOST} characters"
+        most = rules()["option.text.bytes"]
+        return None if len(value.encode("utf-8", "replace")) <= most else f"at most {most} bytes"
     if kind == "number":
         if not finite(value):
             return "a number"
@@ -173,7 +279,6 @@ def value_problem(opt, value):
 # --- the description: initialize's answer. Every finding is a problem {level: "error" | "warning", where, message, hint}
 
 PROTOCOL = 2                           # the protocol version a description is written in
-APP_NAME = re.compile(r"^[a-z][a-z0-9_]{0,23}\Z")    # an app's id, as a manifest's apps write it
 LATER_KINDS = ("say", "do")            # proposals: a later step
 
 
@@ -223,6 +328,10 @@ def check_description(eid, answer):
     if not isinstance(raw_opts, list):
         out.append(problem("error", f"{where}: options", "options is a list", "[{name, kind, title, default}]"))
         raw_opts = []
+    if len(raw_opts) > rules()["option.max"]:
+        out.append(problem("error", f"{where}: options", f"at most {rules()['option.max']} options (it gave "
+                                                          f"{len(raw_opts)}): WuxianKit's window keeps no more",
+                           "fold some into one choice, or keep them in a file of the extension"))
     for i, o in enumerate(raw_opts):
         opt = check_option(o, i, onames, out)
         if opt is not None:
@@ -235,9 +344,9 @@ def check_description(eid, answer):
                            '["cocreate"]: the apps of the manifest with "driver": "local", which this program drives'))
         raw_apps = []
     for a in raw_apps:
-        if not isinstance(a, str) or not APP_NAME.match(a):
-            out.append(problem("error", f"{where}: apps", f"{a!r} is not an app id",
-                               "lowercase letters, digits and _, a letter first, at most 24 characters"))
+        why = rules().app_id_problem(a)
+        if why:
+            out.append(problem("error", f"{where}: apps", why, APP_ID_HINT))
         elif a in apps:
             out.append(problem("error", f"{where}: apps", f"the app {a} is named twice", "once each"))
         else:
@@ -334,7 +443,7 @@ def check_source(eid, s, i, names, out):
 
 def check_option(o, i, names, out):
     at = f"option {i + 1}"
-    if not isinstance(o, dict) or not isinstance(o.get("name"), str) or not OPTION_NAME.match(o["name"]):
+    if not isinstance(o, dict) or not rules().option_name(o.get("name")):
         out.append(problem("error", at, "an option needs a name", OPTION_NAME_HINT))
         return None
     name = o["name"]
@@ -346,9 +455,10 @@ def check_option(o, i, names, out):
     if kind not in OPTION_KINDS:
         out.append(problem("error", at, f"kind {kind!r}", "boolean, text, number or choice"))
         return None
-    title = text_of(o.get("title") if o.get("title") is not None else name, TITLE_MAX)
+    most = rules()["option.title.bytes"]
+    title = text_of(o.get("title") if o.get("title") is not None else name, most)
     if title is None:
-        out.append(problem("error", at, "its title is some text of at most 48 bytes", "\"音量\""))
+        out.append(problem("error", at, f"its title is some text of at most {most} bytes", "\"音量\""))
         return None
     opt = dict(name=name, kind=kind, title=title)
     if isinstance(o.get("hint"), str) and o["hint"].strip():
@@ -360,6 +470,9 @@ def check_option(o, i, names, out):
                     out.append(problem("error", f"{at}: {k}", f"{k} is a number", "such as 0, 100, 1"))
                     return None
                 opt[k] = o[k]
+        if "step" in opt and opt["step"] <= 0 and rules()["option.step.positive"]:
+            out.append(problem("error", f"{at}: step", "step is a number more than 0", "such as 1, or 0.5"))
+            return None
         if "min" in opt and "max" in opt and opt["min"] > opt["max"]:
             out.append(problem("error", at, "min is more than max", "swap them"))
             return None
@@ -376,7 +489,13 @@ def check_option(o, i, names, out):
             if not isinstance(ch, dict) or not (isinstance(ch.get("value"), str) or finite(ch.get("value"))):
                 out.append(problem("error", f"{at}: choices", "each choice is {value, label}", "value a text or a number"))
                 return None
-            kept.append(dict(value=ch["value"], label=text_of(ch.get("label"), TITLE_MAX) or str(ch["value"])))
+            kept.append(dict(value=ch["value"], label=text_of(ch.get("label"), rules()["option.label.bytes"])
+                             or str(ch["value"])))
+        if len(kept) > rules()["option.choices.max"]:
+            out.append(problem("error", f"{at}: choices", f"at most {rules()['option.choices.max']} choices (it gave "
+                                                          f"{len(kept)}): WuxianKit's window shows no more",
+                               "a number option, or fewer choices"))
+            return None
         opt["choices"] = kept
     default = o.get("default", DEFAULTS[kind](opt))
     why = value_problem(opt, default)
@@ -391,55 +510,60 @@ def check_option(o, i, names, out):
 
 REPORT_STATES = ("run", "done", "failed", "retry")
 REPORT_FIELDS = ("app", "key", "state", "step", "text", "done", "total", "retry", "data")
-REPORT_KEY_MAX, REPORT_TEXT_MAX, REPORT_DATA_MAX = 64, 200, 2048      # bytes of UTF-8; data: as compact JSON
-REPORT_STEP = re.compile(r"^[a-z0-9_]{1,24}\Z")
+REPORT_KEY_MAX, REPORT_TEXT_MAX = LIMITS["report.key.bytes"], LIMITS["report.text.bytes"]   # (defaults: rules())
+REPORT_DATA_MAX = LIMITS["report.data.bytes"]   # bytes of data as compact JSON (default: rules())
 CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
 
 
 def check_report(report):
     """(the report as it is passed on, None), or (None, why it is none): {app, key, state, step?, text?, done?,
-    total?, retry?, data?}. app: an app id; key: the name of the piece of work, a text of at most REPORT_KEY_MAX bytes
-    without control characters; state: one of REPORT_STATES; step: the app's own name of the step (REPORT_STEP); text:
-    one line of plain text of at most REPORT_TEXT_MAX bytes (its spaces run together; an empty one counts as not
-    given); done, total: numbers; retry: a Unix time; data: an object of at most REPORT_DATA_MAX bytes as JSON. What
-    is None counts as not given and is left out"""
+    total?, retry?, data?}. app: an app id; key: the name of the piece of work, a text of at most report.key.bytes
+    without control characters; state: one of REPORT_STATES; step: the app's own name of the step (report.step); text:
+    one line of plain text of at most report.text.bytes (its spaces run together; an empty one counts as not given);
+    done, total: numbers, not negative (report.count.nonneg); retry: a Unix time; data: an object of at most
+    REPORT_DATA_MAX bytes as JSON. What is None counts as not given and is left out. The limits are rules()'s"""
+    r = rules()
     if not isinstance(report, dict):
         return None, "a report is a JSON object {app, key, state, ...}"
     extra = sorted(str(k) for k in report if k not in REPORT_FIELDS)
     if extra:
         return None, f"a report has no {', '.join(extra)}; its fields are {', '.join(REPORT_FIELDS)}"
     app, key, state = report.get("app"), report.get("key"), report.get("state")
-    if not isinstance(app, str) or not APP_NAME.match(app):
+    if not r.app_id(app):
         return None, f"app {app!r} is not an app id"
     try:
         size = len(key.encode("utf-8")) if isinstance(key, str) else 0
     except UnicodeEncodeError:
         size = 0
-    if not size or size > REPORT_KEY_MAX or CONTROL_CHARS.search(key) or key != key.strip():
-        return None, (f"key {key!r}: the name of the piece of work, a text of 1 to {REPORT_KEY_MAX} bytes without "
-                      f"control characters or spaces around it")
-    if not isinstance(state, str) or state not in REPORT_STATES:
-        return None, f"state {state!r}: one of {', '.join(REPORT_STATES)}"
+    if not size or size > r["report.key.bytes"] or CONTROL_CHARS.search(key) or key != key.strip():
+        return None, (f"key {key!r}: the name of the piece of work, a text of 1 to {r['report.key.bytes']} bytes "
+                      f"without control characters or spaces around it")
+    if not isinstance(state, str) or state not in r["report.states"]:
+        return None, f"state {state!r}: one of {', '.join(r['report.states'])}"
     out = dict(app=app, key=key, state=state)
     step = report.get("step")
     if step is not None:
-        if not isinstance(step, str) or not REPORT_STEP.match(step):
-            return None, f"step {step!r}: lowercase letters, digits and _, at most 24 characters"
+        if not r.report_step(step):
+            return None, (f"step {step!r}: lowercase letters, digits and _, at most {r['report.step.bytes']} "
+                          f"characters")
         out["step"] = step
     text = report.get("text")
     if text is not None:
         if not isinstance(text, str):
             return None, "text: one line of plain text"
         if text.strip():
-            line = text_of(text, REPORT_TEXT_MAX)
+            line = text_of(text, r["report.text.bytes"])
             if line is None or CONTROL_CHARS.search(line):
-                return None, f"text: one line of plain text of at most {REPORT_TEXT_MAX} bytes, no control characters"
+                return None, (f"text: one line of plain text of at most {r['report.text.bytes']} bytes, no control "
+                              f"characters")
             out["text"] = line
     for name in ("done", "total", "retry"):
         v = report.get(name)
         if v is not None:
             if not finite(v):
                 return None, f"{name} {v!r}: a number"
+            if name != "retry" and v < 0 and r["report.count.nonneg"]:
+                return None, f"{name} {v!r}: a number, not negative"
             out[name] = v
     data = report.get("data")
     if data is not None:
@@ -448,8 +572,8 @@ def check_report(report):
                 if isinstance(data, dict) else None
         except (TypeError, ValueError, RecursionError):
             size = None
-        if size is None or size > REPORT_DATA_MAX:
-            return None, f"data: a JSON object of at most {REPORT_DATA_MAX} bytes"
+        if size is None or size > r["report.data.bytes"]:
+            return None, f"data: a JSON object of at most {r['report.data.bytes']} bytes"
         out["data"] = data
     return out, None
 # ---- shared: end -----------------------------------------------------------------------------------------------------

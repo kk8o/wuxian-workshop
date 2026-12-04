@@ -5,8 +5,10 @@ rang opens a session, a frame on the screen and a WGC capture, for an event nobo
 waits in the game's queue and goes up with the next session, whatever opens it.
 
 The app tells the game which topics are quiet (transport/link.py: "quiet <list> <ms>", with every "here", in the first
-packet of each session and in the next packet after the set changed); this module says what they are now:
-DEFAULT_QUIET less what someone listens to at the moment. Listening is an ask of the daemon's addon_events (the SDK's
+packet of each session and in the next packet after the set changed); this module says what they are now: the base
+less what someone listens to at the moment. The base is what WuxianKit's manifest says (I2, base_of: its `quiet`
+topics and the events of its extensions marked quiet, those it forwards only while someone wants them); DEFAULT_QUIET
+only while no manifest that says so is known (none yet, or a WuxianKit before it). Listening is an ask of the daemon's addon_events (the SDK's
 Client.events, the MCP `events` tool, `wuxian events --follow`, the views' watches) whose topics may match a quiet
 pattern; it lifts that pattern while it waits and GRACE seconds after it ends: a long poll asks again at once, and the
 set must not narrow and widen between two asks (a narrowing while the link stands by writes a packet at once).
@@ -20,7 +22,8 @@ import threading
 import time
 
 KIT = "WuxianKit"
-DEFAULT_QUIET = ("guide.*", "kit.dropped", "kit.extension")   # WuxianKit's, forwarded whether anyone listens or not
+DEFAULT_QUIET = ("guide.*", "kit.dropped", "kit.extension")   # WuxianKit 0.10.2's, forwarded whether anyone listens
+QUIET_MOST = 64             # patterns a manifest's base may have (the game's list goes in a packet)
 GRACE = 30.0                # seconds a pattern stays lifted after the last ask that lifted it ended
 
 
@@ -88,6 +91,19 @@ def overlaps(pattern, glob):
     return fnmatch.fnmatchcase(pattern, glob)
 
 
+def base_of(manifest):
+    """the quiet topics WuxianKit's manifest says (its quiet list, then each extension's events with quiet true, in
+    order, each once); None when it says none of it (a WuxianKit before I2, or no manifest)"""
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("quiet"), list):
+        return None
+    out = [t for t in manifest["quiet"] if isinstance(t, str) and t]
+    for ext in manifest.get("extensions") or []:
+        for ev in (ext.get("events") if isinstance(ext, dict) else None) or []:
+            if isinstance(ev, dict) and ev.get("quiet") is True and isinstance(ev.get("topic"), str) and ev["topic"]:
+                out.append(ev["topic"])
+    return tuple(dict.fromkeys(out))[:QUIET_MOST]
+
+
 def lifted_by(addon, topics, base=DEFAULT_QUIET):
     """the quiet patterns an ask of addon_events (addon: a name or a glob, None for any; topics: a list of names or
     globs, None for all) wants to hear at once. All of them for an ask of every topic, unless its addon cannot be
@@ -107,6 +123,15 @@ class Quiet:
         self.waiting = {}           # token -> the patterns that ask lifts
         self.until = {}             # pattern -> until when it stays lifted after the last ask that lifted it
         self.n = 0
+
+    def use(self, base):
+        """the base from now on (None: DEFAULT_QUIET); whether it changed. Asks that wait keep what they lifted"""
+        base = tuple(DEFAULT_QUIET if base is None else base)
+        with self.lock:
+            if base == self.base:
+                return False
+            self.base = base
+        return True
 
     def listen(self, addon, topics):
         """an ask of these events starts; returns what to call when it ends. One that lifts nothing costs nothing"""
@@ -128,14 +153,15 @@ class Quiet:
         return end
 
     def current(self):
-        """the patterns quiet now, in DEFAULT_QUIET's order"""
+        """the patterns quiet now, in the base's order"""
         now = self.clock()
         with self.lock:
             self.until = {p: t for p, t in self.until.items() if t > now}
             lifted = set(self.until)
             for ps in self.waiting.values():
                 lifted |= ps
-        return tuple(p for p in self.base if p not in lifted)
+            base = self.base
+        return tuple(p for p in base if p not in lifted)
 
     def listening(self):
         """(status, tests) the patterns lifted now, and how many asks wait"""

@@ -167,6 +167,25 @@ class KitAppsApi(unittest.TestCase):
         self.assertEqual((apps["tour"]["on"], apps["tour"]["blocked"], apps["tour"]["extension"]["on"]), (None, None, False))
         self.assertFalse([n for n, _, _ in self.game.calls if n in ("kit.apps", "kit.app.status")])   # not asked
 
+    def test_while_the_link_stands_by(self):
+        """standing by, without refresh: the game is not asked; the rows the last round read in this UI session answer,
+        as kit.app events changed them since"""
+        svc = self.handle.service
+        self.apps()                                                    # the manifest read and kept
+        svc.apps_seen = (svc.ui_session(), [dict(a) for a in self.game.apps])
+        self.game.calls.clear()
+        with mock.patch.object(svc, "link_word", lambda: "standby"):
+            svc.kit_event("kit.app", {"app": "quiz", "on": True})
+            out = request(self.handle, "GET", "/api/kit/apps")
+            self.assertEqual({a["id"]: a["on"] for a in out["apps"]}["quiz"], True)
+            self.assertEqual([n for n, _, _ in self.game.calls], [])
+            svc.apps_seen = (-1, svc.apps_seen[1])                     # another UI session's: not known
+            out = request(self.handle, "GET", "/api/kit/apps")
+            self.assertIsNone({a["id"]: a["on"] for a in out["apps"]}["quiz"])
+            self.assertEqual([n for n, _, _ in self.game.calls], [])
+            request(self.handle, "GET", "/api/kit/apps?refresh=1")     # the player's 刷新: asked
+            self.assertIn("kit.apps", [n for n, _, _ in self.game.calls])
+
     def test_none_known(self):
         """the game away and no manifest kept: no apps"""
         from wuxianworkshop.mcp import kit

@@ -250,10 +250,13 @@ class LiveDaemon(unittest.TestCase):
     def test_logs_tail_over_http_and_the_cli(self):
         for i in range(5):
             self.handle.service.journal.add("OUT", f"tail {i}")
-        newest = self.get("/api/logs?tail=1&limit=2")
+        # (OUT only: the daemon's own round of calls at link-up may journal meanwhile)
+        newest = self.get("/api/logs?tail=1&limit=2&kinds=OUT")
         self.assertEqual([e["text"] for e in newest["entries"]], ["tail 3", "tail 4"])
         self.assertEqual(newest["next"], newest["entries"][-1]["id"] + 1)
         self.assertEqual(self.get("/api/logs?tail=true&limit=2&kinds=OUT")["entries"], newest["entries"])
+        every = [e["text"] for e in self.get("/api/logs?tail=1&limit=1000")["entries"]]
+        self.assertEqual([t for t in every if t.startswith("tail ")], [f"tail {i}" for i in range(5)])
         oldest = self.get("/api/logs?tail=0&limit=2")
         self.assertEqual([e["id"] for e in oldest["entries"]], [1, 2])
         out = io.StringIO()

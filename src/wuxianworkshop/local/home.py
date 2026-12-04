@@ -3,7 +3,7 @@ keeps itself, one folder each.
 
     <home>\<name>\wuxian-extension.json     an extension: found there without being registered (found; host.py discover)
     <home>\.removed\<id>-<YYYYMMDD-HHMMSS>  the folders taken away (trash: an extension removed, or replaced by another
-                                            version), the newest KEPT of them
+                                            version), the newest KEPT of them, EACH of one extension
     <home>\.incoming\<id>-<YYYYMMDD-HHMMSS> where a package is unpacked before it takes its place (incoming)
 
 A folder whose name starts with a dot is no extension (the two above are the workshop's own). An extension whose folder
@@ -23,6 +23,7 @@ from .manifest import MANIFEST
 REMOVED = ".removed"          # the folders taken away
 INCOMING = ".incoming"        # packages being unpacked
 KEPT = 20                     # folders kept in .removed at most (the newest)
+EACH = 2                      # ... and of one extension at most (12-05: one extension's every version kept 20 copies)
 MOVE_WAITS = (0.05, 0.1, 0.2, 0.4)     # seconds between the tries of a move the system refused (a process that just
 #                                        ended may hold a file of the folder for a moment)
 STAMPED = re.compile(r"-(\d{8}-\d{6})(?:-(\d+))?$")
@@ -80,14 +81,21 @@ def order(path):
     return (m[1], int(m[2] or 1), path.name) if m else ("", 0, path.name)
 
 
-def prune(removed, keep=KEPT):
-    """only the newest `keep` folders of .removed stay (those the workshop named; anything else there is left alone).
-    One that cannot be deleted now stays until the next time"""
+def prune(removed, keep=KEPT, each=None):
+    """only the newest `keep` folders of .removed stay, the newest `each` of one extension (those the workshop named;
+    anything else there is left alone). One that cannot be deleted now stays until the next time"""
     try:
         ours = sorted((p for p in Path(removed).iterdir() if STAMPED.search(p.name)), key=order)
     except OSError:
         return
-    for old in ours[:max(0, len(ours) - keep)]:
+    seen, gone, each = {}, [], EACH if each is None else each
+    for p in reversed(ours):                           # the newest first
+        eid = p.name[:STAMPED.search(p.name).start()]
+        seen[eid] = seen.get(eid, 0) + 1
+        if seen[eid] > each:
+            gone.append(p)
+    ours = [p for p in ours if p not in gone]
+    for old in gone + ours[:max(0, len(ours) - keep)]:
         shutil.rmtree(old, ignore_errors=True)
         if os.path.lexists(old):                       # a link, or a file: not a folder's tree
             try:
