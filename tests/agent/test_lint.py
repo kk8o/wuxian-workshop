@@ -209,7 +209,7 @@ class Addons(unittest.TestCase):
     def test_secret_values_and_left_out_arguments(self):
         """what this client refuses (tried in 1.60.1.70338): a result the manual says is always a secret value
         (SecretReturns) computed with, tested as a boolean, passed to a function that converts it or takes no secret
-        values from addon code; a required argument left out. Results secret only in a restricted state: one note"""
+        values from addon code; a required argument left out. Results secret only in a restricted state: warnings"""
         self.write("Foo.toc", "## Interface: 16001\nCore.lua\n")
         self.write("Core.lua", "local hp = UnitHealth(\"player\")\n"                        # 1
                                "local pct = hp / UnitHealthMax(\"player\") * 100\n"         # 2 arithmetic
@@ -231,7 +231,8 @@ class Addons(unittest.TestCase):
         self.assertEqual(self.codes(r, "errors"), {
             ("secret", "Core.lua", 2), ("secret", "Core.lua", 3), ("secret-arg", "Core.lua", 8),
             ("secret", "Core.lua", 9), ("args-missing", "Core.lua", 12)})
-        self.assertEqual(r["warnings"], [])
+        self.assertEqual(self.codes(r, "warnings"), {("secret-unchecked", "Core.lua", 2),
+                                                     ("secret-unchecked", "Core.lua", 16)})
         found = {f["line"]: f for f in r["errors"]}
         self.assertEqual(found[2]["message"], "UnitHealth() returns a secret value (SecretReturns): arithmetic on it "
                                               "fails in addon code")
@@ -240,11 +241,106 @@ class Addons(unittest.TestCase):
         self.assertIn("strupper (a string conversion)", found[9]["message"])
         self.assertEqual(found[12]["message"], "UnitHealth needs unit (argument 1): the call passes none")
         self.assertTrue(found[12]["hint"].startswith("UnitHealth(unit: "))
-        note = next(n for n in r["notes"] if n["code"] == "secret-maybe")["message"]
-        self.assertTrue(note.startswith("2 places use results the API manual says are secret values in a restricted "
-                                        "state"), note)
-        self.assertIn("UnitClass ×1 (Core.lua:16)", note)
-        self.assertIn("UnitHealthMax ×1 (Core.lua:2)", note)
+        maybe = {f["line"]: f["message"] for f in r["warnings"]}
+        self.assertEqual(maybe[2], "UnitHealthMax() may return a secret value (SecretWhenUnitHealthMaxRestricted): "
+                                   "arithmetic on it fails in addon code")
+        self.assertTrue(maybe[16].startswith("UnitClass() may return a secret value (SecretWhen"), maybe[16])
+        self.assertIn("using it as a table key", maybe[16])
+
+    def test_secrets_of_a_restricted_state_used_untested(self):
+        """an agent-made addon raised 45 errors in the live client (12-05): strsplit on UnitGUID(unit) of mouseover and
+        nameplate units, and msg == TRANSFER_ABORT_TOO_MANY_INSTANCES on CHAT_MSG_SYSTEM / UI_ERROR_MESSAGE. Both are
+        warnings; tested with issecretvalue first, UnitGUID("player"), only handed to SetText, or another event's
+        payload: none"""
+        self.write("Foo.toc", "## Interface: 16001\nCore.lua\n")
+        self.write("Core.lua", "local f = CreateFrame(\"Frame\")\n"                                    # 1
+                               "f:RegisterEvent(\"UPDATE_MOUSEOVER_UNIT\")\n"                          # 2
+                               "f:RegisterEvent(\"NAME_PLATE_UNIT_ADDED\")\n"                          # 3
+                               "local function zoneOf(unit)\n"                                         # 4
+                               "  local kind, _, _, _, zone = strsplit(\"-\", UnitGUID(unit))\n"       # 5 warns
+                               "  return kind, zone\n"                                                 # 6
+                               "end\n"                                                                 # 7
+                               "local function safeZone(unit)\n"                                       # 8
+                               "  local guid = UnitGUID(unit)\n"                                       # 9
+                               "  if issecretvalue and issecretvalue(guid) then return end\n"          # 10
+                               "  return (select(5, strsplit(\"-\", guid)))\n"                         # 11 tested
+                               "end\n"                                                                 # 12
+                               "local me = strsplit(\"-\", UnitGUID(\"player\"))\n"                    # 13 the player
+                               "local g = CreateFrame(\"Frame\")\n"                                    # 14
+                               "g:RegisterEvent(\"CHAT_MSG_SYSTEM\")\n"                                # 15
+                               "g:RegisterEvent(\"UI_ERROR_MESSAGE\")\n"                               # 16
+                               "g:SetScript(\"OnEvent\", function(self, event, a1, a2)\n"              # 17
+                               "  local msg = a1\n"                                                    # 18
+                               "  if event == \"UI_ERROR_MESSAGE\" then msg = a2 end\n"                # 19
+                               "  if msg == TRANSFER_ABORT_TOO_MANY_INSTANCES then print(1) end\n"     # 20 warns
+                               "end)\n"                                                                # 21
+                               "local h = CreateFrame(\"Frame\")\n"                                    # 22
+                               "h:RegisterEvent(\"ADDON_LOADED\")\n"                                   # 23
+                               "h:RegisterEvent(\"CHAT_MSG_SYSTEM\")\n"                                # 24
+                               "h:RegisterEvent(\"UI_ERROR_MESSAGE\")\n"                               # 25
+                               "h:SetScript(\"OnEvent\", function(self, event, ...)\n"                 # 26
+                               "  if event == \"ADDON_LOADED\" then\n"                                 # 27
+                               "    local name = ...\n"                                                # 28
+                               "    if name == \"Foo\" then print(name) end\n"                         # 29 not secret
+                               "  elseif event == \"CHAT_MSG_SYSTEM\" then\n"                          # 30
+                               "    local text = ...\n"                                                # 31
+                               "    h.label:SetText(text)\n"                                           # 32 takes it
+                               "    if text:find(\"x\") then end\n"                                    # 33 warns
+                               "  else\n"                                                              # 34
+                               "    local _, msg = ...\n"                                              # 35
+                               "    if issecretvalue and issecretvalue(msg) then return end\n"         # 36
+                               "    if msg == ERR_NOT_IN_COMBAT then end\n"                            # 37 tested
+                               "  end\n"                                                               # 38
+                               "end)\n"                                                                # 39
+                               "local function OnEvent(self, event, name)\n"                           # 40
+                               "  if name == \"Foo\" then end\n"                                       # 41 ADDON_LOADED too
+                               "end\n"                                                                 # 42
+                               "function g:UI_ERROR_MESSAGE(errorType, message)\n"                     # 43
+                               "  local seen = {}\n"                                                   # 44
+                               "  seen[message] = errorType == 1\n"                                    # 45 warns: a key
+                               "end\n")                                                                # 46
+        r = lint.check(self.folder)
+        self.assertEqual(r["errors"], [])
+        self.assertEqual(self.codes(r, "warnings"), {("secret-unchecked", "Core.lua", n) for n in (5, 20, 33, 45)})
+        found = {f["line"]: f for f in r["warnings"]}
+        self.assertEqual(found[5]["message"], "UnitGUID() may return a secret value (SecretWhenUnitIdentityRestricted): "
+                                              "passing it to strsplit (a string conversion) fails in addon code")
+        self.assertEqual(found[20]["message"], "payload 2 (playerName / message) of CHAT_MSG_SYSTEM / UI_ERROR_MESSAGE "
+                                               "may be a secret value (SecretInChatMessagingLockdown / seen secret in "
+                                               "the live client): comparing it with == or ~= to a value of its type "
+                                               "fails in addon code")
+        self.assertEqual(found[33]["message"], "CHAT_MSG_SYSTEM's payload 1 (text) may be a secret value "
+                                               "(SecretInChatMessagingLockdown): indexing it (s:upper(), s.x) fails in "
+                                               "addon code")
+        self.assertTrue(found[45]["message"].startswith("UI_ERROR_MESSAGE's payload 2 (message) may be a secret "
+                                                        "value (seen secret in the live client): using it as a table "
+                                                        "key"), found[45]["message"])
+        self.assertIn("issecretvalue(v) then return end", found[5]["hint"])
+        self.assertIn("SetText", found[5]["hint"])
+
+    def test_secrets_of_a_restricted_state_the_player_and_a_test_kept_in_a_local(self):
+        """the player's own casts (RegisterUnitEvent(event, "player")) and a local test (local isS = issecretvalue or
+        …) give no warning; past SECRET_WARNINGS the places are one note"""
+        self.write("Foo.toc", "## Interface: 16001\nCore.lua\n")
+        many = "".join(f"local k{i} = strsplit(\"-\", UnitGUID(u))\n" for i in range(lint.SECRET_WARNINGS + 3))
+        self.write("Core.lua", "local isS = issecretvalue or function() return false end\n"           # 1
+                               "local f = CreateFrame(\"Frame\")\n"                                      # 2
+                               "f:RegisterUnitEvent(\"UNIT_SPELLCAST_SUCCEEDED\", \"player\")\n"         # 3
+                               "f:SetScript(\"OnEvent\", function(_, event, unit, castGUID, spellID)\n"  # 4
+                               "  if spellID == 133 then end\n"                                          # 5 the player's
+                               "end)\n"                                                                  # 6
+                               "local function Name(u)\n"                                                # 7
+                               "  local name = UnitName(u)\n"                                            # 8
+                               "  if isS(name) then return end\n"                                        # 9
+                               "  return name == \"x\"\n"                                                # 10 tested
+                               "end\n"                                                                   # 11
+                               "local u = \"target\"\n" + many)                                          # 12 …
+        r = lint.check(self.folder)
+        self.assertEqual(self.codes(r, "warnings"), {("secret-unchecked", "Core.lua", 13 + i)
+                                                     for i in range(lint.SECRET_WARNINGS)})
+        note = next(n for n in r["notes"] if n["code"] == "secret-unchecked")
+        self.assertEqual(note["message"], "3 more places use values that may be secret in a restricted state, not "
+                                          "tested first: UnitGUID() ×3 (Core.lua:33)")
 
     def test_xml_encoding_and_a_file_of_an_addon(self):
         self.write("Foo.toc", "## Interface: 16001\nA.lua\nB.lua\nC.lua\nFoo.xml\n")
