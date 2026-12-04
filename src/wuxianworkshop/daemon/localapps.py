@@ -22,7 +22,8 @@ from .kitcache import KIT, KIT_CALL_MS
 from .kitside import KIT_MOST, NO_KIT
 
 SYNC = "kit.local.sync"      # one round of reconciling in one call (I3; an older WuxianKit has none)
-SYNC_KIT = "0.10.3"          # the first WuxianKit with it (its kit.ready says the version before any manifest is read)
+KIT_0103 = "0.10.3"          # the first WuxianKit with it, and that keeps a driven run alive itself (kit_0103; its
+                             # kit.ready says the version before any manifest is read)
 RECONCILE_STALE = 3600.0     # seconds after which a link that comes up reconciles the local apps again though nothing
                              # was owed (came_up): a kit.app event lost while the game could not tell it
 
@@ -37,14 +38,16 @@ async def extension_running(local, eid, why):
 
 class LocalApps:
     def __init__(self, *, journal, local, reactor, kitside, linkctl, kit_cache, call_exposed, link_is_up, link_word,
-                 ui_session, soon, later):
+                 ui_session, soon, later, bridge=None):
         self.journal, self.local, self.reactor, self.kitside, self.linkctl = journal, local, reactor, kitside, linkctl
         self.kit_cache, self.call_exposed, self.link_is_up, self.ui_session = kit_cache, call_exposed, link_is_up, ui_session
         self.soon, self.later = soon, later
+        self.bridge = bridge or (lambda: None)   # the WoWBridge the game runs (its HELLO's version), or None
         self.drive = local_drive.Drive(self.drive_kit, self.drive_wake, link_word,     # local/drive.py: the apps
                                        note=lambda text: self.journal.add("INFO", text),   # their programs drive
                                        path=state_dir() / local_drive.FILE,
-                                       usable=lambda: self.kitside.kit_outdated() is None)
+                                       usable=lambda: self.kitside.kit_outdated() is None,
+                                       carried=self.carried)
         self.declaring = None                # an asyncio.Lock: one round of reconciling the local apps at a time
         self.app_memory = {}                 # app -> (our declaration, WuxianKit's of it) as JSON when they last agreed
         self.app_checked = {}                # app -> (UI session, WuxianKit's revision) in which they last agreed: no
@@ -399,6 +402,20 @@ class LocalApps:
         text = json.dumps(decl, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=repr)
         return hashlib.sha1(text.encode("utf-8")).hexdigest()[:16]
 
+    def kit_0103(self):
+        """whether the game's WuxianKit said (kit.ready) it is KIT_0103 or later: it takes kit.local.sync (I3), and it
+        keeps the runs of the apps this program drives alive while WoWBridge hears the App (drive.py due)"""
+        seen = self.kitside.kit_seen
+        return version_tuple(seen) is not None and not local_manifest.unmet({"kit": KIT_0103}, kit=seen)
+
+    def carried(self):
+        """(drive.py due) whether the game keeps the runs of the apps this program drives alive itself while WoWBridge
+        hears the App: WuxianKit 0.10.3 or later, with a WoWBridge 0.10.3 or later (its handle's Listening; the game
+        keeps the WoWBridge it started with until it restarts)"""
+        has = self.bridge()
+        return self.kit_0103() and version_tuple(has) is not None \
+            and not local_manifest.unmet({"kit": KIT_0103}, kit=has)
+
     def kit_syncs(self, session):
         """whether the game's WuxianKit takes kit.local.sync (I3): its kit.ready said SYNC_KIT or later, or the manifest
         known lists it; and it has not answered in this UI session that it has none (an older one, a manifest kept from
@@ -406,8 +423,7 @@ class LocalApps:
         reconcile the first round the older way, a dozen calls"""
         if self.sync_missing == session:
             return False
-        seen = self.kitside.kit_seen
-        if version_tuple(seen) is not None and not local_manifest.unmet({"kit": SYNC_KIT}, kit=seen):
+        if self.kit_0103():
             return True
         manifest = self.kitside.kit_manifest_known() or {}
         return any(isinstance(c, dict) and c.get("id") == SYNC

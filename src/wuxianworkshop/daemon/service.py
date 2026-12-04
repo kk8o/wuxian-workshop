@@ -221,7 +221,8 @@ class Service:
         self.apps = LocalApps(journal=self.journal, local=self.local, reactor=self.reactor, kitside=self.kitside,
                               linkctl=self.linkctl, kit_cache=self.kit_cache, call_exposed=late("call_exposed"),
                               link_is_up=late("link_is_up"), link_word=late("link_word"),
-                              ui_session=late("ui_session"), soon=late("soon"), later=late("later"))
+                              ui_session=late("ui_session"), soon=late("soon"), later=late("later"),
+                              bridge=late("bridge_running"))
         self.drive = self.apps.drive         # local/drive.py: the apps the extensions' own programs drive
         self.access = AgentAccess(backend=self, version=version, started=self.started, mcp=lambda: self.local_mcp,
                                   lazy=lambda: self.mcp_lazy, kitside=self.kitside, apps=self.apps,

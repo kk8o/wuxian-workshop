@@ -135,15 +135,17 @@ class Drive:
     refusal, any other code the game that does not answer; Absent: no WuxianKit to ask). wake(eid, app, wake): a
     coroutine, the wake handed to the extension's program: back once it was answered (RpcError: with an error;
     ApiError down / cancelled: its process went, busy: its pipe takes no line). link(): "online", "standby" or
-    "offline". usable(): False while nothing may be asked of the game's WuxianKit (one too old). note(text): a line
+    "offline". usable(): False while nothing may be asked of the game's WuxianKit (one too old). carried(): True
+    while the game's WuxianKit keeps the runs alive itself as long as WoWBridge hears the App (0.10.3). note(text): a line
     for the journal. path: the state file (FILE in the state folder). clock: Unix seconds (reports' at); tick:
     monotonic seconds (the heartbeat)"""
 
-    def __init__(self, kit, wake, link, note=None, path=None, *, usable=None, clock=time.time, tick=time.monotonic,
-                 sleep=asyncio.sleep):
+    def __init__(self, kit, wake, link, note=None, path=None, *, usable=None, carried=None, clock=time.time,
+                 tick=time.monotonic, sleep=asyncio.sleep):
         self.kit, self.wake, self.link = kit, wake, link
         self.note = note or (lambda text: None)
         self.usable = usable or (lambda: True)
+        self.carried = carried or (lambda: False)   # the game's WuxianKit keeps the runs alive while it hears us (due)
         self.path = Path(path) if path is not None else None
         self.clock, self.tick, self.sleep = clock, tick, sleep
         self.apps = {}                # app id -> App: the apps driven now
@@ -467,9 +469,15 @@ class Drive:
         return a.beaten is not None and self.tick() - a.beaten < every
 
     def due(self, a):
-        """whether the heartbeat goes now: not while the link stands by and the lease still has room (beat_rule)"""
+        """whether the heartbeat goes now: not while the link stands by and the lease still has room (beat_rule); not
+        at all while it stands by when the game's WuxianKit keeps the run alive itself (carried: 0.10.3 counts a run
+        this program drives as heard from while WoWBridge hears 无限工坊; 12-05: one every 6.7 minutes, about 27
+        mailbox slots an hour, for a game nobody played). The link that comes up (up) reads it then"""
         _, slack = beat_rule(a.status.get("lease"))
         now = self.tick()
+        if slack is not None and self.link() == "standby" and self.carried():
+            a.beat_at = math.inf
+            return False
         if slack is None or a.beaten is None or now - a.beaten >= slack or self.link() != "standby":
             return True
         a.beat_at = a.beaten + slack

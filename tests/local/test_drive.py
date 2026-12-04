@@ -438,6 +438,23 @@ class Beat(Case):
             self.assertTrue(await self.until(lambda: self.program.reasons() == ["open", "open"]), self.view())
             self.assertEqual(a.opened, 2)
 
+    async def test_a_game_that_keeps_the_run_alive_itself(self):
+        """carried (WuxianKit and WoWBridge 0.10.3): no heartbeat while the link stands by; online as before, and the
+        link that comes up reads it"""
+        self.drive.carried = lambda: True
+        with mock.patch.object(D, "beat_rule", lambda lease: (0.05, 0.15)):
+            a = await self.running()
+            self.assertTrue(await self.until(lambda: len(self.game.asked("kit.app.status")) >= 3))   # online: beats
+            self.game.link = "standby"
+            await asyncio.sleep(0.1)
+            n = len(self.game.asked("kit.app.status"))
+            await asyncio.sleep(0.5)
+            self.assertEqual(len(self.game.asked("kit.app.status")), n)
+            self.game.link = "online"
+            a.beaten -= 1000
+            self.drive.sync({"cocreate": "fx"}, "up")
+            self.assertTrue(await self.until(lambda: len(self.game.asked("kit.app.status")) > n))
+
     async def test_no_lease_no_heartbeat(self):
         self.game.lease = 0
         with mock.patch.object(D, "AWAY", 0.01):

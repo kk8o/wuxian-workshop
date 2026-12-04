@@ -715,9 +715,18 @@ class LocalApi(LocalDaemon, unittest.TestCase):
         self.assertEqual(self.kit.asked("kit.app.declare"), [])
         self.kit.hashes.clear()
         self.kit.calls.clear()
+        # the runs kept alive by the game itself (drive.py due): WuxianKit and WoWBridge 0.10.3 both
+        bridge = self.svc.apps.bridge
+        try:
+            for has, carried in (("0.10.3", True), ("0.10.2", False), (None, False)):
+                self.svc.apps.bridge = lambda has=has: has
+                self.assertIs(self.svc.apps.carried(), carried, has)
+        finally:
+            self.svc.apps.bridge = bridge
         self.svc.kitside.ready({"version": "0.10.2"})      # an older one says so: the older way
         self.svc.apps.sync_missing = None
         self.assertFalse(self.svc.apps.kit_syncs(self.svc.apps.ui_session()))
+        self.assertFalse(self.svc.apps.carried())
 
     def test_an_older_kit_without_sync(self):
         """a manifest that lists kit.local.sync kept from another WuxianKit, the game's has none: the round goes the
