@@ -507,6 +507,29 @@ class Reports(Case):
         self.assertTrue(await self.until(lambda: len(self.told()) == 3))
         self.assertEqual([(r["key"], r["done"]) for r in self.told()], [("a", 1), ("a", 4), ("b", 9)])
 
+    async def test_progress_is_paced_while_standing_by(self):
+        """standing by, run after run of a key waits RUN_EVERY after the app's last such one, the newest of each key;
+        a state that changed (a first run, done) goes at once and wakes the sender"""
+        self.game.link = "standby"
+        with mock.patch.object(D, "RUN_EVERY", 0.4):
+            self.drive.report("fx", dict(REPORT, key="a", done=1))      # a first run: a change, at once
+            self.assertTrue(await self.until(lambda: len(self.told()) == 1))
+            self.drive.report("fx", dict(REPORT, key="a", done=2))      # progress: its first goes (none told yet)
+            self.assertTrue(await self.until(lambda: len(self.told()) == 2))
+            for n in (3, 4, 5):
+                self.drive.report("fx", dict(REPORT, key="a", done=n))  # progress again: waits, the newest kept
+            await asyncio.sleep(0.1)
+            self.assertEqual(len(self.told()), 2)
+            self.drive.report("fx", dict(REPORT, key="b", state="done"))   # a change: at once, past the waiting
+            self.assertTrue(await self.until(lambda: len(self.told()) == 3))
+            self.assertEqual(self.told()[-1]["key"], "b")
+            self.assertTrue(await self.until(lambda: len(self.told()) == 4, 2.0))
+            self.assertEqual([r.get("done") for r in self.told()], [1, 2, None, 5])
+            self.game.link = "online"                                   # online: progress as it comes
+            for n in (6, 7):
+                self.drive.report("fx", dict(REPORT, key="a", done=n))
+                self.assertTrue(await self.until(lambda: self.told()[-1].get("done") == n, 0.3))
+
     async def test_kept_while_the_game_is_away_and_told_late(self):
         self.game.link = "offline"
         for n in range(20):

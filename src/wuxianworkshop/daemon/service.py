@@ -27,6 +27,7 @@ The wakes of an app that local extensions add to (their manifest's adds.<app>.wa
 extensions' notes, in the order they came with the app's kit.app events (daemon/notes.py).
 """
 import asyncio
+import copy
 import fnmatch
 import hashlib
 import inspect
@@ -270,6 +271,7 @@ class Service:
         self.sync_missing = None             # the UI session in which WuxianKit answered it has no kit.local.sync
         self.kit_heard = 0                   # kit.ready events heard: kit_asked keeps its answer only if none came
         self.ready_session = None            # the UI session whose kit.ready had its round: a second one is a new start
+        self.apps_seen = None                # (UI session, kit.apps rows) as the last round read them, kept by kit.app
         self.reacting = None                 # an asyncio.Lock: the apps' own reactions are put and taken one at a time
         self.quiet = Quiet()                 # the event topics the game need not ring for: those nobody listens to
         if self.worker is not None:
@@ -1830,14 +1832,19 @@ class Service:
         0.6), never from kit.app.status: that is the agent's
         heartbeat and would keep the app alive. The skill is the one the app's prompt names in the app's docs folder
         (the manifest says it, kit.apps does not), else the one wk_docs gives by that name; the extension, the app's
-        own as kit.apps and the manifest say it"""
+        own as kit.apps and the manifest say it. While the link stands by the game is not asked (as agent_access): the
+        rows the last round read in this UI session answer, their on as kit.app events said it since, until refresh"""
         from ..mcp import kit as kit_tools
         view = await self.page_kit()
         if refresh:
             view.stale = True
-        manifest = await view.current(wait=True)
+        asked = refresh or self.link_word() != "standby"
+        manifest = await view.current(wait=True, ask=asked)
         live = None
-        if manifest and not view.away:
+        seen = self.apps_seen
+        if manifest and not asked and seen is not None and seen[0] == self.ui_session():
+            live = copy.deepcopy(seen[1])
+        elif manifest and not view.away and asked:
             try:
                 live = await self.kit_read("kit.apps")
             except ApiError:                                 # the game away, or it runs no WuxianKit
@@ -1909,6 +1916,12 @@ class Service:
             coro.close()
             return None
 
+    def app_seen_on(self, app, on):
+        """(the loop) a kit.app event: the rows kit_apps answers with while standing by say it"""
+        for row in self.apps_seen[1] if self.apps_seen is not None else ():
+            if row.get("id") == app:
+                row["on"] = on
+
     def later(self, fn, *args):
         """(any thread) fn(*args) on the server's loop, in the order asked; dropped when there is none"""
         loop = self.loop
@@ -1962,6 +1975,7 @@ class Service:
                     self.soon(self.reactor.item(item))
         elif topic == "kit.app" and isinstance(data, dict) and isinstance(data.get("app"), str) \
                 and isinstance(data.get("on"), bool):
+            self.later(self.app_seen_on, data["app"], data["on"])
             if data["app"] != REACTIONS_APP:
                 self.soon(self.app_runs(data["app"], data["on"], link=data.get("link"), pace=data.get("pace")))
             elif not data["on"]:
@@ -2437,6 +2451,7 @@ class Service:
         what it says, all of them (those that run with link "live"); the activity of the ones that run goes to the
         reactions; the titles are kept for status. want: the local declarations (app -> (extension, declaration)),
         whose titles stand in for a row without one"""
+        self.apps_seen = (self.ui_session(), copy.deepcopy(rows))
         live = set()
         for row in rows:
             app = row["id"]
