@@ -7,6 +7,7 @@ import unittest
 
 from tests.addon import test_standby as TS
 from tests.support.wowmock import lupa
+from wuxianworkshop.transport import link
 
 PROBE_AFTER = 1260
 
@@ -47,6 +48,8 @@ class Relink(unittest.TestCase):
         for _ in range(6):                                      # sessions: the addon reads on, a dozen slots up
             self.h.call(s, comp, "return 1")
             s.run(6)
+        s.run(link.LINGER)                                      # (the last one lingered: it came soon after another)
+        self.assertEqual(self.state(s), "standby")
         k = self.reads(s)
         self.assertGreater(k, 8)
         comp.slot, comp.written, comp.floor = 2, {}, 2          # the app writes where the addon has read already

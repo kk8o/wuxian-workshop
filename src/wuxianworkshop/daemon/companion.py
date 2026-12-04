@@ -75,6 +75,11 @@ DOORBELL_FRESH = 60.0                            # seconds after the window chan
                                                  # process) in which the whole window is looked over every DOORBELL_SCAN s
                                                  # as when the place is not known: the frame may be elsewhere now, and a
                                                  # login HELLO shows 10 s only
+WGC_KEEP = 3.0                                   # seconds the WGC capture of a session is kept after it ends: a session
+                                                 # that comes at once goes on with it rather than start another (12-05:
+                                                 # 160 of 1,202 sessions came within 2 s of the last, and a capture
+                                                 # restarted 2,112 times in 62 h); Windows 10 shows its yellow border
+                                                 # that much longer after each session
 COVER_MIN = 3.0                                  # seconds the frame's place was covered by another window before it
                                                  # counts as seen again once it is not (Companion.window_back)
 ROOM = (520, 136)                                # the room the addon keeps on the screen for its biggest frame (pixels;
@@ -178,6 +183,7 @@ class CompanionLoop:
         self.bell_fresh = 0.0                        # ... until when the window counts as just changed (DOORBELL_FRESH)
         self.covered_since = None                    # since when another window covers the frame's place (standing by)
         self.in_session = False                      # the last round read a session (the place is kept when it ends)
+        self.session_end = None                      # time.monotonic() when the last session ended (WGC_KEEP)
         self.frame_at = None                         # where in the client area a frame was last found (its corner)
         self.comp = None
         if addons is not None:
@@ -300,11 +306,11 @@ class CompanionLoop:
         """standing by: no session, so no capture (WGC stopped: no border). A peek with GDI at the frame's place every
         DOORBELL_EVERY s (a frame there is the addon ringing: on_frame takes it as a session), and a look over the
         whole window every DOORBELL_SCAN s while the place is not known (DOORBELL_SCAN_KNOWN once it is)"""
-        if self.wgc is not None:
+        now = time.monotonic()
+        if self.wgc is not None and (self.session_end is None or now - self.session_end >= WGC_KEEP):
             self.wgc.stop()
             self.wgc = None
             self.log("no session: only the doorbell is read (GDI, at the frame's place)")
-        now = time.monotonic()
         if now - self.bell_scan >= (DOORBELL_SCAN_KNOWN if self.bell and now >= self.bell_fresh else DOORBELL_SCAN):
             self.bell_scan = now
             self.search_fails, self.last_search = 0, 0.0
@@ -530,6 +536,7 @@ class CompanionLoop:
         if comp.standing_by() and not comp.session:
             if self.in_session:                     # a session just ended: the doorbell is where its frames were
                 self.in_session = False
+                self.session_end = time.monotonic()
                 if self.frame_at is not None:
                     self._keep_bell(*self.frame_at, "where the session's frames were")
             self._doorbell(win, comp)
@@ -538,6 +545,8 @@ class CompanionLoop:
             return
         if not self.in_session:                     # a session begins: an opening's first read goes to the doorbell's
             self.in_session, self.frame_at = True, None     # place (a doorbell's found the frame already)
+            if self.wgc is not None:                # the last one's capture, kept (WGC_KEEP): nothing new was read
+                self.wgc_fresh = now                # from it meanwhile, which is no stall
             if comp.standing_by() and comp.opening is not None and self.bell is not None:
                 self.roi_at = self._bell_at(win)
         if self.capture != self.capture_wanted:          # the settings changed, or a new window after a WGC failure

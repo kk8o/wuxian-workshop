@@ -143,6 +143,21 @@ class Loop(Home):
         self.assertIsNone(loop.wgc)
         self.assertIn("no session: only the doorbell is read (GDI, at the frame's place)", self.notes)
 
+    def test_wgc_is_kept_a_moment_after_a_session(self):
+        """a session that comes at once after the last goes on with its capture (WGC_KEEP), else it stops"""
+        loop = self.make()
+        stopped = []
+        loop.wgc = SimpleNamespace(stop=lambda: stopped.append(1), hwnd=1, closed=False, snapshot=lambda timeout: None)
+        loop.in_session = True                                       # a session has just ended
+        self.screen.clear()
+        self.rounds(1)
+        self.assertEqual(stopped, [])
+        self.assertIsNotNone(loop.wgc)
+        self.clock[0] += C.WGC_KEEP
+        self.rounds(1)
+        self.assertEqual(stopped, [1])
+        self.assertIsNone(loop.wgc)
+
     def test_a_snap_while_standing_by_starts_a_capture_for_it(self):
         """standing by no WGC capture runs (GDI would picture whatever covers the game): a snap gets one of its own,
         which the caller stops; in a session the session's is used, and with GDI chosen nothing starts"""

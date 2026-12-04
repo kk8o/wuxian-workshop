@@ -296,7 +296,7 @@ class Companion(unittest.TestCase):
         slots = [t for k, t in got if k == "SLOTS"]
         self.assertEqual(len(slots), 1)
         self.assertTrue(slots[0].startswith("mailbox: 400 slots left in this game process (about 1.7 h at 4.0 packets a "
-                                            "minute, the rate of the last minutes); when they are gone, only a full restart"),
+                                            "minute, the last hour's rate); when they are gone, only a full restart"),
                         slots)
         self.c.slot = 3996
         for text in ("a", "b", "c"):                                      # 3996, 3997 (100 left after it), 3998

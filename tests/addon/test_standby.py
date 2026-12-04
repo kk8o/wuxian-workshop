@@ -379,7 +379,8 @@ class StandBy(unittest.TestCase):
             before = ticks()
             self.call(s, comp, "return 2", seconds=3)
             self.assertGreater(ticks(), before)
-            s.run(6)
+            self.assertEqual(s.ns[b"Link"][b"P"][b"idle"], link.LINGER)   # it came soon after the last one
+            s.run(link.LINGER + 3)
             self.assertEqual(self.state(s), "standby")
         finally:
             s.close()

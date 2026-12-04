@@ -81,6 +81,14 @@ next session; quiet_now() gives them, daemon/quiet.py) in every "here" packet, i
 in the next packet after the set changed. A set that narrowed (someone listens to a topic that was quiet) while no
 session is on goes at once, in a packet with a "here": any packet ends the doorbell's backoff, so what the game kept
 rings now. The addon forgets a set it did not hear again within half an hour (it comes every PRESENCE_EVERY s).
+Slots (12-05, 0.10.3): a session that may end idle is acknowledged lazily too (ack_lazy, PARTS at once as ever), and once
+when it has been quiet till ACK_BEFORE s before the addon's idle end (one ack a quiet spell; what comes after it, prints,
+waits for ack_lazy): the addon ends a session only once all of its own is acknowledged. A BYE with an ack still owed gets
+one packet with it, so that nothing goes up again in the next session. A session that began within REOPEN s of the last
+one's idle end is told idle=LINGER in its WELCOME (any addon that stands by takes it): bursts a few seconds apart share a
+session rather than pay for one each. Openings for a session always back off from UNANSWERED_WARN unanswered ones on
+(ALWAYS_AGAIN doubling, up to ALWAYS_MAX). slot_rate is the last hour's (RATE_SPAN); the agent hears when the slots left
+last SLOT_HOURS at that rate, as well as at SLOT_WARN.
 """
 import os
 import re
@@ -125,9 +133,18 @@ OLD_PROCESS = 15.0              # seconds a game process ran before the app saw 
 OLD_ROOM = 64                   # mailbox slots that must be left to go on after the last process's (with fewer, the
                                 # mailbox starts over: an addon that read the old stamp waits higher up until its HELLO
                                 # says where; with more, it is never emptied under an addon that reads on)
-STANDBY_ACK = 2.0               # seconds within which a session that may end soon acknowledges (lazy: ack_lazy)
+ACK_BEFORE = 1.5                # a session that may end idle is acknowledged this long before its idle end: the addon ends
+                                # it only once all of its own is (Link.lua Quiet); else acks go lazily, as for an always-on
+                                # one (12-05: an ack every 2 s while a session stood open was 41 % of the slots)
 IDLE = 3.0                      # seconds after the last thing passed that the addon ends a session (what passes is done)
-ALWAYS_AGAIN = 60.0             # seconds between openings while the settings want a session always and none comes
+LINGER = 10.0                   # ... a session that began within REOPEN s of the last one's idle end (12-05: 566 of 1,202
+REOPEN = 30.0                   # sessions came within 10 s of the last; each costs 5-6 slots and a capture start)
+ALWAYS_AGAIN = 60.0             # seconds between openings while the settings want a session always and none comes ...
+ALWAYS_MAX = 900.0              # ... doubling from UNANSWERED_WARN unanswered ones in a row on (the character screen), up to
+SLOT_HOURS = (4.0, 1.0)         # hours left at the last hour's rate at which the agent is told, besides SLOT_WARN
+RATE_SPAN = 3600.0              # seconds of packets the rate looks at (slot_rate) ...
+RATE_MIN = 600.0                # ... at least this span, so that a burst does not read as the pace of an hour
+RATE_TRUST = (600.0, 20)        # ... and the seconds and packets of this process before a rate warning trusts it
 BACK_EVERY = 60.0               # seconds between the "here" packets the game window seen again writes (window_back)
 UNANSWERED_WARN = 3             # openings the game did not answer in a row from which the status says so
 BY_MOST = 2                     # titles of the apps that keep a session always that a WELCOME names (by=) ...
@@ -300,6 +317,9 @@ class Session:
         self.beyond = {}          # id -> (parts, since when): messages in whole past a gap in the ack (_sacks) ...
         self.sacked = {}          # ... -> when a PARTS record last said it is in whole
         self.tries = {}           # id -> (asks with no part more coming in between, parts in at the last ask): _give_up
+        self.busy_at = None       # when the addon's own data last came (a part, or a message that is not a print or an
+                                  # error): its idle time counts from there (ACK_BEFORE) ...
+        self.quiet_for = None     # ... and the busy_at the last ack before the idle end went for (one a quiet spell)
 
     def remember(self, msg):
         self.received.add(msg)
@@ -371,7 +391,7 @@ class Companion(AgentCommands):
         self.outbox = []              # records for the next packet
         self.ping_id, self.pings, self.rtts, self.last_ping = 0, {}, [], None
         self.events = deque(maxlen=NOTES_KEPT)
-        self.packet_times = deque(maxlen=600)   # when the latest packets went out: the slot warnings' rate
+        self.packet_times = deque(maxlen=MB.POOL)   # when the packets of this game process went out: slot_rate
         self.stats = dict(packets=0, bytes=0, frames=0, data=0, dups=0, parts=0, long_ok=0, long_bad=0, stream_ok=0,
                           stream_bad=0, stream_late=0, stream_missing=None,
                           first_slot=None, last_slot=None, records={name: 0 for name in MB.NAMES.values()},
@@ -406,6 +426,8 @@ class Companion(AgentCommands):
         self.idle, self.always = IDLE, False   # the addon ends a session after idle s with nothing passing; always: never
         self.by = ()                  # the titles of the apps that keep it always (none: the settings do): the WELCOME's by=
         self.always_tried = None      # when the last opening for always went
+        self.idle_end = None          # when the last session ended idle (the addon's BYE why=idle) ...
+        self.linger = False           # ... and the session going on began within REOPEN s of it: idle=LINGER
         self.back_said = None         # when the window seen again last said "here" (window_back)
         self.unanswered = 0           # openings in a row the game did not answer (frames came: 0)
         self.on_open_failed = None    # (text) -> None: no frames came after an opening
@@ -435,6 +457,7 @@ class Companion(AgentCommands):
         self.outbox = [r for r in self.outbox if r[0] not in (MB.CODE, MB.CALL, MB.COMMAND, MB.WELCOME)]
         self.slot, self.addon_slot, self.sessions, self.current, self.full = None, None, {}, None, False
         self.written, self.written_at, self.written_as, self.slots_warned = {}, {}, {}, set()
+        self.packet_times.clear()                   # the rate is this process's
         self.pings, self.reload_sent, self.reload_later, self.watch_jobs = {}, None, False, {}
         self.legacy, self.session, self.opening, self.stamped, self.link_up = False, False, None, None, False
         self.said_here = False                      # "here" once at the start of each game process (also in a session)
@@ -513,6 +536,7 @@ class Companion(AgentCommands):
                 return                              # the last frames before the addon read the rest
             self.session, self.unanswered = True, 0     # the doorbell: the addon has something to send
             self.quiet_due = True                       # the session's first packet says the quiet topics
+            self._began(now)
             self.note("the doorbell: a frame while standing by, a session")
         self.stats["frames"] += 1
         self.last_frame = now
@@ -703,6 +727,7 @@ class Companion(AgentCommands):
             self._open_failed(now, "the mailbox could not be written")
             return False
         self.session, self.opening, self.open_slot, self.stamped = True, now, slot, (slot, now)
+        self._began(now)
         kinds = ", ".join(self._kind(r) for r in records[1:])
         self.note(f"opening a session ({why}): slot {slot}" + (f", with {kinds}" if kinds else ""))
         return True
@@ -715,9 +740,19 @@ class Companion(AgentCommands):
             return False
         if self.slot is not None and not self.full:
             self._direct([(MB.COMMAND, f"rest {int(now * 1000)}".encode())], now)
-        self.resting = now
+        self.resting, self.idle_end = now, None
         self._session_over(now, why)
         return True
+
+    def _began(self, now):
+        """a session begins (a doorbell, an opening): it lingers when the last one ended idle only a moment ago"""
+        self.linger = self.idle_end is not None and 0 <= now - self.idle_end < REOPEN
+
+    def _idle(self):
+        """the idle= the WELCOME of the session going on says: 0 always, LINGER for one that came soon after the last"""
+        if self.always:
+            return 0
+        return max(self.idle, LINGER) if self.linger else self.idle
 
     def _session_over(self, now, why):
         self.session, self.opening = False, None
@@ -843,8 +878,16 @@ class Companion(AgentCommands):
             self.link_up, self.up_told = False, None
             self.opening, self.open_slot = self.stamped[1], self.stamped[0]
             self.quiet_due = True
+            self.linger = True                      # the next session follows at once
             self.note(f"BYE ({why}) before the addon read slot {self.stamped[0]}: that opens the next session")
             return
+        s = self.sessions.get(self.current)
+        if s is not None and s.features >= LAZY and s.ack != s.ack_sent and self.slot is not None and not self.full:
+            # an ack still owed (lazy, or what came after the last one): it goes now, so that the addon, which reads its
+            # mailbox standing by, drops those messages rather than show them again in the next session
+            if self._direct([(MB.HEARTBEAT, f"t={int(now * 1000)}".encode())], now) is not None:
+                self.note(f"BYE ({why}): the ack {s.ack} it was owed went with it")
+        self.idle_end = now if why == "idle" else None
         self._session_over(now, {"idle": "the addon's idle time", "rest": "ended in the app",
                                  "off": "the player turned the link off"}.get(why, "the player ended the session"))
         if why in ("hide", "off") and self.on_bye is not None:
@@ -878,8 +921,7 @@ class Companion(AgentCommands):
         self.slot += 1
         self.last_packet = now
         self.packet_times.append(now)
-        if self.slot > MB.POOL:
-            self.full = True
+        self._slots_check(now)
         return slot
 
     def _stand_by(self, now):
@@ -910,11 +952,19 @@ class Companion(AgentCommands):
                                              "it back")
             else:
                 self.open()
-        elif self.always and self.can_open() and (self.always_tried is None or now - self.always_tried >= ALWAYS_AGAIN):
+        elif self.always and self.can_open() and (self.always_tried is None
+                                                  or now - self.always_tried >= self._always_wait()):
             self.always_tried = now
             self.open("the settings want a session always")
         elif self.slot is not None and (self.last_packet is None or now - self.last_packet >= PRESENCE_EVERY):
             self.present()
+
+    def _always_wait(self):
+        """seconds between openings for a session always that none answers: ALWAYS_AGAIN, doubling from UNANSWERED_WARN
+        in a row on, at most ALWAYS_MAX (each one a slot: a game on its character screen answers none)"""
+        if self.unanswered < UNANSWERED_WARN:
+            return ALWAYS_AGAIN
+        return min(ALWAYS_MAX, ALWAYS_AGAIN * 2 ** (self.unanswered - UNANSWERED_WARN + 1))
 
     def _open_failed(self, now, why, text=None):
         """no frames after an opening: no session; what rode with it is not sent again (the addon drops it once the
@@ -944,7 +994,7 @@ class Companion(AgentCommands):
                 s.show = self.show_lazy
             params.update(win=self.win_lazy, show=s.show, rto=self.rto_lazy, pack=1, **({"z": 1} if self.squeeze else {}))
         if s.features >= STANDBY:                   # the addon ends the session after so long with nothing passing
-            params["idle"] = 0 if self.always else int(self.idle)
+            params["idle"] = int(self._idle())
             names = [t for t in map(by_title, self.by) if t][:BY_MOST] if self.always else []
             if names:                               # (0.10.0) the apps that keep it: the addon's panel says who
                 params.update(by=",".join(names), byn=len(self.by))
@@ -970,6 +1020,7 @@ class Companion(AgentCommands):
         p["last"] = now
         self.stats["parts"] += 1
         if len(p["got"]) < p["parts"]:
+            s.busy_at = now                                # (a part of a long one: its kind is not known yet)
             return
         del s.partial[msg]
         s.nacked.pop(msg, None)
@@ -985,6 +1036,8 @@ class Companion(AgentCommands):
         mtype, body = self._split(s, data)
         if mtype is not None and mtype not in URGENT_TYPES:
             s.top = newer(s.top, msg)                      # it went up after every lower id
+        if mtype != TYPE_DEBUG and not (mtype == TYPE_BATCH and all(t == TYPE_DEBUG for t, _ in unbatch(body))):
+            s.busy_at = now                                # the addon's own: its idle time starts over (prints do not)
         try:
             if mtype == TYPE_BATCH:
                 self.stats["batches"] += 1
@@ -1310,12 +1363,13 @@ class Companion(AgentCommands):
             self._give_up(s, now)
             asks, sacks = self._asks(s, now), self._sacks(s, now)
             wait = self.ack_every if s.ack_soon else min(POUR_ACK, self.ack_lazy) if s.pour_soon else self.ack_lazy
-            if s.features >= STANDBY and self.standing_by() and not self.always:
-                wait = min(wait, STANDBY_ACK)       # the addon ends the session once all is acknowledged
-            ack_due = s.ack != s.ack_sent and s.unacked_at is not None and now - s.unacked_at >= wait
+            owed = s.ack != s.ack_sent and s.unacked_at is not None
+            ack_due = owed and now - s.unacked_at >= wait
+            ending = self._quiet_ack(s, now)
+            ack_due = ack_due or (owed and ending)
             due = (free and (bool(self.outbox) or bool(asks) or bool(sacks) or ack_due)) or since is None or since >= s.hb
         else:
-            asks, sacks = self._parts_records(s, now, only_stale=False), []
+            asks, sacks, ending = self._parts_records(s, now, only_stale=False), [], False
             stale = self._parts_records(s, now, only_stale=True)
             due = (self.outbox and free) \
                 or ((s.ack != s.ack_sent or stale) and (since is None or since >= self.ack_every)) \
@@ -1391,6 +1445,8 @@ class Companion(AgentCommands):
         if any(kind == MB.WELCOME for kind, _ in records):
             s.welcome_slot = self.slot
         s.ack_sent, s.unacked_at, s.ack_soon, s.pour_soon = s.ack, None, False, False
+        if ending:
+            s.quiet_for = s.busy_at                 # this quiet spell is acknowledged: prints after it wait
         self.stats["packets"] += 1
         self.stats["bytes"] += n
         self.stats["first_slot"] = self.stats["first_slot"] or self.slot
@@ -1401,28 +1457,58 @@ class Companion(AgentCommands):
         self.last_packet = now
         self.packet_times.append(now)
         self._prune_written()
+        self._slots_check(now, s)
+
+    def _slots_check(self, now, s=None):
+        """after a packet: none left (the mailbox is full), or the agent told when SLOT_WARN slots are left, and when
+        those left last SLOT_HOURS at the last hour's rate (once this process has packets enough to say: RATE_TRUST)"""
         left = MB.POOL - self.slot + 1
-        crossed = {n for n in SLOT_WARN if left <= n} - self.slots_warned
         if left <= 0:
-            self.full = True
-            self._tell("SLOTS", f"mailbox full: all {MB.POOL} slots of this game process are used, nothing reaches the "
-                                f"addon any more; only a full restart of the game (not a /reload) makes them usable again")
-        elif crossed:
-            self.slots_warned |= crossed
-            rate = self.slot_rate(now, s)
-            self._tell("SLOTS", f"mailbox: {left} slots left in this game process (about {left / rate / 3600:.1f} h at "
-                                f"{rate * 60:.1f} packets a minute, the rate of the last minutes); when they are gone, "
-                                f"only a full restart of the game brings them back (the addon says so in the chat too)")
+            if not self.full:
+                self.full = True
+                self._tell("SLOTS", f"mailbox full: all {MB.POOL} slots of this game process are used, nothing reaches "
+                                    f"the addon any more; only a full restart of the game (not a /reload) makes them "
+                                    f"usable again")
+            return
+        rate = self.slot_rate(now, s)
+        hours = left / rate / 3600
+        times = tuple(self.packet_times)
+        trusted = len(times) >= RATE_TRUST[1] and now - times[0] >= RATE_TRUST[0]
+        due = {("left", n) for n in SLOT_WARN if left <= n}
+        if trusted:
+            due |= {("hours", h) for h in SLOT_HOURS if hours <= h}
+        due -= self.slots_warned
+        if due:
+            self.slots_warned |= due
+            self._tell("SLOTS", f"mailbox: {left} slots left in this game process (about {hours:.1f} h at "
+                                f"{rate * 60:.1f} packets a minute, the last hour's rate); when they are gone, only a "
+                                f"full restart of the game brings them back (the addon says so in the chat too)")
+
+    def _quiet_ack(self, s, now):
+        """whether the session may end idle soon and the addon's own data have been quiet till ACK_BEFORE s before
+        that, with no ack sent for this quiet spell yet: the ack goes now, so that the addon can end it on time"""
+        if s.features < STANDBY or not self.standing_by() or s.busy_at is None or s.busy_at == s.quiet_for:
+            return False
+        idle = self._idle()
+        return idle > 0 and now - s.busy_at >= max(0.5, idle - ACK_BEFORE)
 
     def slot_rate(self, now, s=None):
-        """mailbox packets a second: the last ten minutes' rate, at least the heartbeat's (the daemon's status asks from
-        another thread: the times are copied first)"""
+        """mailbox packets a second at the last hour's pace (RATE_SPAN of this game process, over RATE_MIN at least:
+        a burst is not an hour's pace), at least the heartbeat's, or standing by the "here" packets' (the daemon's
+        status asks from another thread: the times are copied first)"""
         s = s or self.sessions.get(self.current)
-        floor = 1 / s.hb if s is not None else 1 / self.hb_every
-        recent = [t for t in tuple(self.packet_times) if now - t <= 600]
+        floor = 1 / PRESENCE_EVERY if self.standing_by() else 1 / s.hb if s is not None else 1 / self.hb_every
+        times = tuple(self.packet_times)
+        recent = [t for t in times if 0 <= now - t <= RATE_SPAN]
         if len(recent) < 2:
             return floor
-        return max(len(recent) / max(now - recent[0], 60.0), floor)
+        return max(len(recent) / max(min(now - times[0], RATE_SPAN), RATE_MIN), floor)
+
+    def slots_hours(self, now, s=None):
+        """the hours the slots left last at slot_rate, or None while no slot is known (for the status)"""
+        if self.slot is None:
+            return None
+        return max(0, MB.POOL - self.slot + 1) / self.slot_rate(now, s) / 3600
 
     def _prune_written(self):
         """slots the addon read long since: their records will not be needed again"""
