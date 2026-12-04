@@ -157,6 +157,9 @@ UI_GLOBALS = {   # common globals of the Blizzard UI code (not in the API manual
 UI_PATTERNS = re.compile(r"^(ChatFrame\d+\w*|GameFont\w+|SystemFont\w+|NumberFont\w+|ChatFont\w+|Tooltip_\w+|\w+_FONT_COLOR"
                          r"|\w+Mixin|\w+Util|SLASH_\w+|BINDING_\w+|ERR_\w+|LE_\w+|ITEM_\w+|SPELL_\w+|[A-Z][A-Z0-9_]{3,})$")
 ALLOWED_WRITES = re.compile(r"^(SLASH_\w+|BINDING_(HEADER|NAME|CATEGORY)_\w+|WoWBridgeNS)$")
+# globals the platform's own addons share (WoWBridge's and WuxianKit's Palette.lua: _G.WuxianPalette): theirs to
+# write, another addon's write of one is still a mistake
+PLATFORM_WRITES = {"WoWBridge": {"WuxianPalette"}, "WuxianKit": {"WuxianPalette"}}
 LIBRARY_DIRS = {"libs", "lib", "libraries", "library"}
 GAME_TYPE = "camelot"           # this client's game type in the .toc's load conditions (the API manual's toc topic)
 CONDITIONS = re.compile(r"\s*((?:\[\s*(?:Allow|Exclude)Load\w*[^\[\]]*\]\s*)+)$", re.I)   # at the end of a .toc line
@@ -1724,7 +1727,9 @@ def check(path, addons=None, ix=None, ui=None):
                 guarded(full, line)
         mine = re.sub(r"^\W+", "", folder.name) if folder else None     # !MyAddon writes MyAddonDB
         for name, line in s["writes"]:
-            if name in tocinfo["saved"] or ALLOWED_WRITES.match(name) or (mine and len(mine) >= 3 and name.startswith(mine)):
+            if (name in tocinfo["saved"] or ALLOWED_WRITES.match(name)
+                    or name in PLATFORM_WRITES.get(folder.name if folder else None, ())
+                    or (mine and len(mine) >= 3 and name.startswith(mine))):
                 continue                    # the addon's own name in front: the usual way to keep a global apart
             if name in {n for n, _ in s["frames"]}:
                 continue

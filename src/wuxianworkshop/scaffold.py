@@ -55,8 +55,10 @@ WoWBridgeNS = WoWBridgeNS or {{}}                -- 让无限工坊热加载时�
 WoWBridgeNS[addonName] = ns
 -- 和 Agent 对话（无限工坊）：WB:Emit(主题, 数据) 发事件给 Agent，WB:Expose(名字, 函数, 说明) 公开函数给 Agent 调用；
 -- 玩家没装无限工坊时 WB 是个空壳：发事件、公开函数什么也不做，提问（WB:Request）马上回调 (nil, "unavailable")
+-- 空壳的 WB:Emit 回 false, "unavailable"（没人读，不必重发），WB:Listening 回 false（没人在听）
 local WB = WoWBridge and WoWBridge.Bind and WoWBridge.Bind(addonName) or {{
-\tEmit = function() end,
+\tEmit = function() return false, "unavailable" end,
+\tListening = function() return false end,
 \tExpose = function() end,
 \tRequest = function(_, _, _, callback) C_Timer.After(0, function() callback(nil, "unavailable") end) end,
 }}
@@ -176,6 +178,9 @@ EN_LUA = {
     '-- 玩家没装无限工坊时 WB 是个空壳：发事件、公开函数什么也不做，提问（WB:Request）马上回调 (nil, "unavailable")':
         "-- for players without Wuxian Workshop WB is an empty shell: events and exposed functions do nothing, and a "
         'question (WB:Request) calls back (nil, "unavailable") at once',
+    '-- 空壳的 WB:Emit 回 false, "unavailable"（没人读，不必重发），WB:Listening 回 false（没人在听）':
+        '-- the shell\'s WB:Emit returns false, "unavailable" (nobody reads it: nothing to send again), WB:Listening '
+        'false (nobody listens)',
     "-- Agent 用 events 看得到": "-- the agent sees it with `events`",
     '-- 给 Agent 调用的入口（无限工坊的 call：addon {name}，name hello，args 例如 {{"who": "Agent"}}）':
         '-- an entry point for the agent (Wuxian Workshop\'s call: addon {name}, name hello, args e.g. {{"who": "Agent"}})',
@@ -273,6 +278,17 @@ AGENTS = """# {title}（{name}）· 给 Agent 的说明
 
 - `WB:Emit(主题, 数据)`：发一个事件给你，代替 `print` 调试。`events` 读或等这些事件（`addon`、`topic` 可以用通配，
   例如 `scan.*`；带 `wait` 就等到有为止），`try` 也会列出它窗口里发出的事件（`emitted`）。
+  WoWBridge 0.10.3 起 `ok, why = WB:Emit(主题, 数据[, opts])` 说明去向：`sent` 已进链路队列，`queued` 在等（链路没连上，
+  或 `opts.keep`），`muted` App 说这个话题没人听（只留最新一条，等下次会话再发，不算丢），`cut` 数据超过 8000 字节、只发了
+  `{{"cut": true, "bytes": n}}`，这四种 `ok` 为真；`rate`（超过每秒 10 条）、`full`（链路队列满）时 `ok` 为假，事件丢掉并计数。
+  `opts = {{keep = true}}`：本该丢掉的改由 WoWBridge 留着（每个插件最多 50 条，满了丢最旧的），有空按顺序发，回
+  `true, "queued"`。留着的与 `muted` 的事件发出时才编码数据，Emit 之后别再改那张表。旧版 WoWBridge 只回一个布尔值，
+  空壳回 `false, "unavailable"`。
+- `WB:Listening(主题)`（WoWBridge 0.10.3）：现在有没有 App 在读事件（会话开着，或待机且 App 刚说过话），给了主题时还要这个
+  话题没被 App 静音。为假时可以省掉只为发事件才做的功夫。旧版没有，先判断 `WB.Listening` 在不在；空壳回 false。
+- `WoWBridge.Language()`（0.10.3）：WoWBridge 用的语言，`"zhCN"` 或 `"enUS"`；`WoWBridge.Size(数据)`（0.10.3）：这份数据
+  按事件的写法编成 JSON 的字节数（截断前，超过 8000 字节的事件会被截）。两个都在模块上、不在句柄上：没装无限工坊或
+  WoWBridge 较旧时没有，先判断 `WoWBridge and WoWBridge.Size`。
 - `WB:Expose(名字, 函数, 说明)`：公开一个函数，你用 `call` 调用（addon `{name}`、name、args 是 JSON），拿到它的第一个返回值。
   要驱动插件的功能时用它代替 `run`：每次走同一个入口，不碰游戏里别的东西。模板里的 `hello` 就是一个。
 - `WB:Request(主题, 数据, 回调, 超时秒数)`：插件向你提问（例如要查资料再回答的事），它是一条带 `request` 编号的事件；
@@ -288,8 +304,8 @@ AGENTS = """# {title}（{name}）· 给 Agent 的说明
   tone = "ok" | "warn" | "bad", click = function() end}}`，只有 `text` 必填；文字按纯文本显示（颜色代码、链接不生效），
   形状不对会在调用处报错。先判断 `WB.Overview` 在不在（空壳和旧版 WoWBridge 没有）。
 - `addon_api`：插件公开了哪些函数（带说明）、发过哪些事件、有几个提问在等回答。
-- 只传数据，不传代码；玩家没装无限工坊时 `WB` 是空壳：发事件、公开函数什么也不做，提问马上回调 `(nil, "unavailable")`，
-  插件照常运行。
+- 只传数据，不传代码；玩家没装无限工坊时 `WB` 是空壳：发事件、公开函数什么也不做（`WB:Emit` 回 `false, "unavailable"`，
+  `WB:Listening` 回 false），提问马上回调 `(nil, "unavailable")`，插件照常运行。
 - `{name}.toc` 里的 `## OptionalDeps: WoWBridge` 不能删：插件按名字顺序加载，排在 WoWBridge 前面的插件加载时还没有
   WoWBridge，`WB` 就成了空壳（`check` 会提醒）。事件尽力送达：小事件会几条合成一帧，但发太多仍会被丢掉并计数
   （`dropped`）；`events` 用 `since=-1` 只看之后的新事件。
@@ -420,7 +436,21 @@ The template has a handle `WB` already (also in `ns.WB`): the addon and you exch
 
 - `WB:Emit(topic, data)`: sends you an event, instead of `print` debugging. `events` reads or waits for them (`addon`
   and `topic` take globs such as `scan.*`; with `wait` it waits until there is one), and `try` lists the events emitted
-  in its window too (`emitted`).
+  in its window too (`emitted`). From WoWBridge 0.10.3 `ok, why = WB:Emit(topic, data[, opts])` says where it went:
+  `sent` (in the link's queue), `queued` (waiting: the link is not up, or `opts.keep`), `muted` (the app said nobody
+  listens to the topic: the newest one waits for the next session, not counted as dropped), `cut` (data over 8000
+  bytes: `{{"cut": true, "bytes": n}}` went instead), all with `ok` true; `rate` (more than 10 a second) and `full` (the
+  link's queue full) with `ok` false: dropped and counted. `opts = {{keep = true}}`: one that would be dropped waits in
+  WoWBridge instead (at most 50 an addon, the oldest then dropped) and goes, in order, when there is room: `true,
+  "queued"`. A kept or muted event's data is written when it goes: change no table of it after the Emit. An older
+  WoWBridge returns a boolean alone; the empty shell `false, "unavailable"`.
+- `WB:Listening(topic)` (WoWBridge 0.10.3): whether an app reads events now (a session on, or standing by and heard
+  from lately) and, given a topic, the app has not muted it. When false, skip work done only to emit. An older
+  WoWBridge has none: check `WB.Listening` first; the empty shell says false.
+- `WoWBridge.Language()` (0.10.3): the language WoWBridge speaks, `"zhCN"` or `"enUS"`; `WoWBridge.Size(data)` (0.10.3):
+  the bytes the data takes as an event writes it (before any cut: an event over 8000 bytes goes cut). Both are on the
+  module, not the handle: without Wuxian Workshop or with an older WoWBridge there are none, so check `WoWBridge and
+  WoWBridge.Size` first.
 - `WB:Expose(name, fn, doc)`: a function you call with `call` (addon `{name}`, the name, args as JSON), getting its first
   return value. Use it instead of `run` to drive the addon's features: the same entry point every time, nothing else of
   the game touched. The template's `hello` is one.
@@ -442,7 +472,8 @@ The template has a handle `WB` already (also in `ns.WB`): the addon and you exch
   empty shell and an older WoWBridge have none).
 - `addon_api`: the functions the addon exposed (with what they do), the events it sent and how many questions wait.
 - Only data crosses, never code; for players without Wuxian Workshop `WB` is an empty shell: events and exposed
-  functions do nothing, a question calls back `(nil, "unavailable")` at once, and the addon runs as it is.
+  functions do nothing (`WB:Emit` returns `false, "unavailable"`, `WB:Listening` false), a question calls back
+  `(nil, "unavailable")` at once, and the addon runs as it is.
 - Keep `## OptionalDeps: WoWBridge` in `{name}.toc`: addons load in name order, and one that loads before WoWBridge
   finds none, so `WB` stays the empty shell (`check` warns). Events are best effort: small ones go up several to a
   frame, but too many are still dropped and counted (`dropped`); `events` with `since=-1` reads only the ones to come.

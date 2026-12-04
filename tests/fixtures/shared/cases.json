@@ -1,0 +1,1831 @@
+{
+ "about": [
+  "Shared test cases of 无限工坊 (wow-forever) and WuxianKit (wow-wuxiankit): one file, byte for byte the same in",
+  "both repositories (tests/fixtures/shared/cases.json), each running it through its own implementations.",
+  "To change it: edit it in one repository, copy it to the other, and put its new sha256 (of the text with LF line",
+  "endings) in both tests (无限工坊 tests/test_shared_cases.py, WuxianKit tests/test_shared_cases.py: SHA).",
+  "A text written {\"$text\": [[piece, times], ...]} is the pieces repeated and joined.",
+  "ids: every text of `ok` is one the rule takes, none of `no` (the pattern of manifest.limits matched whole,",
+  "at most <rule>.bytes bytes, not one of app.reserved / extension.reserved).",
+  "requires: ## X-Wuxian-Requires parsed: {name in lowercase: version as kept}; a name given twice (in any case)",
+  "keeps the higher version.",
+  "skills: a skills folder's files -> the skills read from it, in order: {name, title, description}.",
+  "options: a local extension's options; ok: every one is taken whole (none left out, no choice dropped).",
+  "reports: kit.app.report's arguments (app cc, driven by its local extension); ok: taken."
+ ],
+ "ids": [
+  {
+   "rule": "app.id",
+   "ok": [
+    "a",
+    "guild",
+    "my_app2",
+    "a1_",
+    {
+     "$text": [
+      [
+       "a",
+       24
+      ]
+     ]
+    }
+   ],
+   "no": [
+    "",
+    "1a",
+    "_a",
+    "A",
+    "a-b",
+    "a b",
+    "a\n",
+    "a.b",
+    "中文",
+    {
+     "$text": [
+      [
+       "a",
+       25
+      ]
+     ]
+    },
+    "help",
+    "yes",
+    "no",
+    "lang",
+    null,
+    3
+   ]
+  },
+  {
+   "rule": "extension.id",
+   "ok": [
+    "chat",
+    "my_ext",
+    "x1"
+   ],
+   "no": [
+    "app",
+    "1x",
+    "Chat",
+    "my-ext",
+    ""
+   ]
+  },
+  {
+   "rule": "option.name",
+   "ok": [
+    "a",
+    "volume",
+    "max_2",
+    {
+     "$text": [
+      [
+       "a",
+       40
+      ]
+     ]
+    }
+   ],
+   "no": [
+    {
+     "$text": [
+      [
+       "a",
+       41
+      ]
+     ]
+    },
+    "1a",
+    "Vol",
+    "a-b",
+    ""
+   ]
+  },
+  {
+   "rule": "local.id",
+   "ok": [
+    "voice",
+    "cocreate",
+    {
+     "$text": [
+      [
+       "v",
+       40
+      ]
+     ]
+    }
+   ],
+   "no": [
+    {
+     "$text": [
+      [
+       "v",
+       41
+      ]
+     ]
+    },
+    "Voice",
+    "_v",
+    "v-1"
+   ]
+  },
+  {
+   "rule": "report.step",
+   "ok": [
+    "fetch",
+    "step_2",
+    "0",
+    "_",
+    {
+     "$text": [
+      [
+       "s",
+       24
+      ]
+     ]
+    }
+   ],
+   "no": [
+    "",
+    "Step",
+    "a-b",
+    "a b",
+    {
+     "$text": [
+      [
+       "s",
+       25
+      ]
+     ]
+    }
+   ]
+  },
+  {
+   "rule": "app.prompt",
+   "ok": [
+    "cc-skill",
+    "0abc",
+    "a-",
+    "a_b",
+    {
+     "$text": [
+      [
+       "p",
+       48
+      ]
+     ]
+    }
+   ],
+   "no": [
+    "-a",
+    "_a",
+    "A",
+    "a b",
+    {
+     "$text": [
+      [
+       "p",
+       49
+      ]
+     ]
+    }
+   ]
+  }
+ ],
+ "requires": [
+  {
+   "text": "workshop 0.10.0, WuxianKit 0.7.0",
+   "needs": {
+    "workshop": "0.10.0",
+    "wuxiankit": "0.7.0"
+   }
+  },
+  {
+   "text": "  WuxianKit   0.7 ",
+   "needs": {
+    "wuxiankit": "0.7.0"
+   }
+  },
+  {
+   "text": "WuxianKit 0.7.1,EllesmereUI 1.2.3",
+   "needs": {
+    "wuxiankit": "0.7.1",
+    "ellesmereui": "1.2.3"
+   }
+  },
+  {
+   "text": "WuxianKit",
+   "needs": {}
+  },
+  {
+   "text": "WuxianKit x.y, workshop 0.10",
+   "needs": {
+    "workshop": "0.10.0"
+   }
+  },
+  {
+   "text": "",
+   "needs": {}
+  },
+  {
+   "text": "wuxiankit 0.7.0",
+   "needs": {
+    "wuxiankit": "0.7.0"
+   }
+  },
+  {
+   "text": "WuxianKit 1..2, A 0.7.0.1, B 0.7.0-beta, C D 1.0, E 07.1",
+   "needs": {
+    "e": "7.1.0"
+   }
+  },
+  {
+   "text": ",, F 2 ,",
+   "needs": {
+    "f": "2.0.0"
+   }
+  },
+  {
+   "text": "WuxianKit 0.7.0, wuxiankit 0.7.2, WuxianKit 0.7.1",
+   "needs": {
+    "wuxiankit": "0.7.2"
+   }
+  },
+  {
+   "text": "WuxianKit 0.9, WuxianKit 0.7",
+   "needs": {
+    "wuxiankit": "0.9.0"
+   }
+  },
+  {
+   "text": "WuxianKit 0.7.0 , workshop",
+   "needs": {
+    "wuxiankit": "0.7.0"
+   }
+  },
+  {
+   "text": "WuxianKit 1.2.3.4",
+   "needs": {}
+  },
+  {
+   "text": "WuxianKit -1",
+   "needs": {}
+  },
+  {
+   "text": "WuxianKit 0.7 extra",
+   "needs": {}
+  },
+  {
+   "text": "WuxianKit v0.7",
+   "needs": {}
+  },
+  {
+   "text": "WuxianKit 1234567",
+   "needs": {}
+  },
+  {
+   "text": "WuxianKit 123456.000001.0",
+   "needs": {
+    "wuxiankit": "123456.1.0"
+   }
+  },
+  {
+   "text": "WuxianKit\t0.7\r",
+   "needs": {
+    "wuxiankit": "0.7.0"
+   }
+  },
+  {
+   "text": "WuxianKit　0.7",
+   "needs": {}
+  },
+  {
+   "text": "WuxianKit 0.7 ",
+   "needs": {}
+  },
+  {
+   "text": "WuxianKit ٠.٧",
+   "needs": {}
+  },
+  {
+   "text": "!WuxianWorkshop 0.10",
+   "needs": {
+    "!wuxianworkshop": "0.10.0"
+   }
+  },
+  {
+   "text": "My.Addon-2_x 1",
+   "needs": {
+    "my.addon-2_x": "1.0.0"
+   }
+  },
+  {
+   "text": ".hidden 1.0, -dash 1.0, a/b 1.0, 中文插件 1.0, a+b 1.0",
+   "needs": {}
+  },
+  {
+   "text": {
+    "$text": [
+     [
+      "N",
+      64
+     ],
+     [
+      " 1",
+      1
+     ]
+    ]
+   },
+   "needs": {
+    "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn": "1.0.0"
+   }
+  },
+  {
+   "text": {
+    "$text": [
+     [
+      "N",
+      65
+     ],
+     [
+      " 1",
+      1
+     ]
+    ]
+   },
+   "needs": {}
+  }
+ ],
+ "skills": [
+  {
+   "why": "LF, the whole front matter",
+   "files": {
+    "tune.md": "---\nname: tune-setup\ntitle: Tune a setup\ntitle-zh: 调一套设置\ndescription: Change a set of settings in one proposal\narguments: goal, role?\n---\nSteps. {{goal}}\n"
+   },
+   "skills": [
+    {
+     "name": "tune-setup",
+     "title": "Tune a setup",
+     "description": "Change a set of settings in one proposal"
+    }
+   ]
+  },
+  {
+   "why": "CRLF, the same",
+   "files": {
+    "tune.md": "---\r\nname: tune-setup\r\ntitle: Tune a setup\r\ntitle-zh: 调一套设置\r\ndescription: Change a set of settings in one proposal\r\narguments: goal, role?\r\n---\r\nSteps. {{goal}}\r\n"
+   },
+   "skills": [
+    {
+     "name": "tune-setup",
+     "title": "Tune a setup",
+     "description": "Change a set of settings in one proposal"
+    }
+   ]
+  },
+  {
+   "why": "a name in capitals is lowered; keys in any case, spaces round them",
+   "files": {
+    "a.md": "---\n  NAME :  Tune-Setup  \nTitle: T\n---\nbody\n"
+   },
+   "skills": [
+    {
+     "name": "tune-setup",
+     "title": "T",
+     "description": ""
+    }
+   ]
+  },
+  {
+   "why": "a name with _ is no name: the skill is left out",
+   "files": {
+    "a.md": "---\nname: tune_setup\n---\nbody\n"
+   },
+   "skills": []
+  },
+  {
+   "why": "no front matter: the file's name, lowered; title the name",
+   "files": {
+    "quick-start.md": "Just the steps.\n"
+   },
+   "skills": [
+    {
+     "name": "quick-start",
+     "title": "quick-start",
+     "description": ""
+    }
+   ]
+  },
+  {
+   "why": "a name of 48 bytes, one of 49 left out, one starting with - left out, a digit first is a name",
+   "files": {
+    "a.md": {
+     "$text": [
+      [
+       "---\nname: ",
+       1
+      ],
+      [
+       "n",
+       48
+      ],
+      [
+       "\n---\n",
+       1
+      ]
+     ]
+    },
+    "b.md": {
+     "$text": [
+      [
+       "---\nname: ",
+       1
+      ],
+      [
+       "n",
+       49
+      ],
+      [
+       "\n---\n",
+       1
+      ]
+     ]
+    },
+    "c.md": "---\nname: -x\n---\n",
+    "d.md": "---\nname: 9lives\n---\n"
+   },
+   "skills": [
+    {
+     "name": "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+     "title": "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+     "description": ""
+    },
+    {
+     "name": "9lives",
+     "title": "9lives",
+     "description": ""
+    }
+   ]
+  },
+  {
+   "why": "an empty name: the file's",
+   "files": {
+    "e.md": "---\nname:\ntitle: E\n---\n"
+   },
+   "skills": [
+    {
+     "name": "e",
+     "title": "E",
+     "description": ""
+    }
+   ]
+  },
+  {
+   "why": "a front matter never closed, or with lone CRs, is none",
+   "files": {
+    "y.md": "---\nname: x\ntitle: X\n",
+    "z.md": "---\rname: x\rtitle: X\r---\r"
+   },
+   "skills": [
+    {
+     "name": "y",
+     "title": "y",
+     "description": ""
+    },
+    {
+     "name": "z",
+     "title": "z",
+     "description": ""
+    }
+   ]
+  },
+  {
+   "why": "a value with a colon in it keeps it",
+   "files": {
+    "c.md": "---\nname: c\ndescription: Steps: first, then\n---\n"
+   },
+   "skills": [
+    {
+     "name": "c",
+     "title": "c",
+     "description": "Steps: first, then"
+    }
+   ]
+  },
+  {
+   "why": "at most 20 a folder, by file name",
+   "files": {
+    "s01.md": "steps\n",
+    "s02.md": "steps\n",
+    "s03.md": "steps\n",
+    "s04.md": "steps\n",
+    "s05.md": "steps\n",
+    "s06.md": "steps\n",
+    "s07.md": "steps\n",
+    "s08.md": "steps\n",
+    "s09.md": "steps\n",
+    "s10.md": "steps\n",
+    "s11.md": "steps\n",
+    "s12.md": "steps\n",
+    "s13.md": "steps\n",
+    "s14.md": "steps\n",
+    "s15.md": "steps\n",
+    "s16.md": "steps\n",
+    "s17.md": "steps\n",
+    "s18.md": "steps\n",
+    "s19.md": "steps\n",
+    "s20.md": "steps\n",
+    "s21.md": "steps\n"
+   },
+   "skills": [
+    {
+     "name": "s01",
+     "title": "s01",
+     "description": ""
+    },
+    {
+     "name": "s02",
+     "title": "s02",
+     "description": ""
+    },
+    {
+     "name": "s03",
+     "title": "s03",
+     "description": ""
+    },
+    {
+     "name": "s04",
+     "title": "s04",
+     "description": ""
+    },
+    {
+     "name": "s05",
+     "title": "s05",
+     "description": ""
+    },
+    {
+     "name": "s06",
+     "title": "s06",
+     "description": ""
+    },
+    {
+     "name": "s07",
+     "title": "s07",
+     "description": ""
+    },
+    {
+     "name": "s08",
+     "title": "s08",
+     "description": ""
+    },
+    {
+     "name": "s09",
+     "title": "s09",
+     "description": ""
+    },
+    {
+     "name": "s10",
+     "title": "s10",
+     "description": ""
+    },
+    {
+     "name": "s11",
+     "title": "s11",
+     "description": ""
+    },
+    {
+     "name": "s12",
+     "title": "s12",
+     "description": ""
+    },
+    {
+     "name": "s13",
+     "title": "s13",
+     "description": ""
+    },
+    {
+     "name": "s14",
+     "title": "s14",
+     "description": ""
+    },
+    {
+     "name": "s15",
+     "title": "s15",
+     "description": ""
+    },
+    {
+     "name": "s16",
+     "title": "s16",
+     "description": ""
+    },
+    {
+     "name": "s17",
+     "title": "s17",
+     "description": ""
+    },
+    {
+     "name": "s18",
+     "title": "s18",
+     "description": ""
+    },
+    {
+     "name": "s19",
+     "title": "s19",
+     "description": ""
+    },
+    {
+     "name": "s20",
+     "title": "s20",
+     "description": ""
+    }
+   ]
+  }
+ ],
+ "options": [
+  {
+   "why": "a number, step 1",
+   "options": [
+    {
+     "name": "volume",
+     "kind": "number",
+     "title": "Volume",
+     "value": 5,
+     "default": 5,
+     "min": 0,
+     "max": 10,
+     "step": 1
+    }
+   ],
+   "ok": true
+  },
+  {
+   "why": "step 0.5",
+   "options": [
+    {
+     "name": "volume",
+     "kind": "number",
+     "value": 5,
+     "default": 5,
+     "step": 0.5
+    }
+   ],
+   "ok": true
+  },
+  {
+   "why": "step 0",
+   "options": [
+    {
+     "name": "volume",
+     "kind": "number",
+     "value": 5,
+     "default": 5,
+     "step": 0
+    }
+   ],
+   "ok": false
+  },
+  {
+   "why": "step below 0",
+   "options": [
+    {
+     "name": "volume",
+     "kind": "number",
+     "value": 5,
+     "default": 5,
+     "step": -1
+    }
+   ],
+   "ok": false
+  },
+  {
+   "why": "step no number",
+   "options": [
+    {
+     "name": "volume",
+     "kind": "number",
+     "value": 5,
+     "default": 5,
+     "step": "1"
+    }
+   ],
+   "ok": false
+  },
+  {
+   "why": "min more than max",
+   "options": [
+    {
+     "name": "volume",
+     "kind": "number",
+     "value": 5,
+     "default": 5,
+     "min": 10,
+     "max": 1
+    }
+   ],
+   "ok": false
+  },
+  {
+   "why": "12 choices",
+   "options": [
+    {
+     "name": "pick",
+     "kind": "choice",
+     "value": "c1",
+     "default": "c1",
+     "choices": [
+      {
+       "value": "c1",
+       "label": "C1"
+      },
+      {
+       "value": "c2",
+       "label": "C2"
+      },
+      {
+       "value": "c3",
+       "label": "C3"
+      },
+      {
+       "value": "c4",
+       "label": "C4"
+      },
+      {
+       "value": "c5",
+       "label": "C5"
+      },
+      {
+       "value": "c6",
+       "label": "C6"
+      },
+      {
+       "value": "c7",
+       "label": "C7"
+      },
+      {
+       "value": "c8",
+       "label": "C8"
+      },
+      {
+       "value": "c9",
+       "label": "C9"
+      },
+      {
+       "value": "c10",
+       "label": "C10"
+      },
+      {
+       "value": "c11",
+       "label": "C11"
+      },
+      {
+       "value": "c12",
+       "label": "C12"
+      }
+     ]
+    }
+   ],
+   "ok": true
+  },
+  {
+   "why": "13 choices",
+   "options": [
+    {
+     "name": "pick",
+     "kind": "choice",
+     "value": "c1",
+     "default": "c1",
+     "choices": [
+      {
+       "value": "c1",
+       "label": "C1"
+      },
+      {
+       "value": "c2",
+       "label": "C2"
+      },
+      {
+       "value": "c3",
+       "label": "C3"
+      },
+      {
+       "value": "c4",
+       "label": "C4"
+      },
+      {
+       "value": "c5",
+       "label": "C5"
+      },
+      {
+       "value": "c6",
+       "label": "C6"
+      },
+      {
+       "value": "c7",
+       "label": "C7"
+      },
+      {
+       "value": "c8",
+       "label": "C8"
+      },
+      {
+       "value": "c9",
+       "label": "C9"
+      },
+      {
+       "value": "c10",
+       "label": "C10"
+      },
+      {
+       "value": "c11",
+       "label": "C11"
+      },
+      {
+       "value": "c12",
+       "label": "C12"
+      },
+      {
+       "value": "c13",
+       "label": "C13"
+      }
+     ]
+    }
+   ],
+   "ok": false
+  },
+  {
+   "why": "a value not among the choices",
+   "options": [
+    {
+     "name": "pick",
+     "kind": "choice",
+     "value": "z",
+     "default": "z",
+     "choices": [
+      {
+       "value": "a"
+      },
+      {
+       "value": "b"
+      }
+     ]
+    }
+   ],
+   "ok": false
+  },
+  {
+   "why": "a name of 40 bytes",
+   "options": [
+    {
+     "name": {
+      "$text": [
+       [
+        "o",
+        40
+       ]
+      ]
+     },
+     "kind": "boolean",
+     "value": true,
+     "default": true
+    }
+   ],
+   "ok": true
+  },
+  {
+   "why": "a name of 41 bytes",
+   "options": [
+    {
+     "name": {
+      "$text": [
+       [
+        "o",
+        41
+       ]
+      ]
+     },
+     "kind": "boolean",
+     "value": true,
+     "default": true
+    }
+   ],
+   "ok": false
+  },
+  {
+   "why": "a name with a capital",
+   "options": [
+    {
+     "name": "Loud",
+     "kind": "boolean",
+     "value": true,
+     "default": true
+    }
+   ],
+   "ok": false
+  },
+  {
+   "why": "no such kind",
+   "options": [
+    {
+     "name": "s",
+     "kind": "slider",
+     "value": 1,
+     "default": 1
+    }
+   ],
+   "ok": false
+  },
+  {
+   "why": "16 options",
+   "options": [
+    {
+     "name": "o0",
+     "kind": "boolean",
+     "value": true,
+     "default": true
+    },
+    {
+     "name": "o1",
+     "kind": "boolean",
+     "value": true,
+     "default": true
+    },
+    {
+     "name": "o2",
+     "kind": "boolean",
+     "value": true,
+     "default": true
+    },
+    {
+     "name": "o3",
+     "kind": "boolean",
+     "value": true,
+     "default": true
+    },
+    {
+     "name": "o4",
+     "kind": "boolean",
+     "value": true,
+     "default": true
+    },
+    {
+     "name": "o5",
+     "kind": "boolean",
+     "value": true,
+     "default": true
+    },
+    {
+     "name": "o6",
+     "kind": "boolean",
+     "value": true,
+     "default": true
+    },
+    {
+     "name": "o7",
+     "kind": "boolean",
+     "value": true,
+     "default": true
+    },
+    {
+     "name": "o8",
+     "kind": "boolean",
+     "value": true,
+     "default": true
+    },
+    {
+     "name": "o9",
+     "kind": "boolean",
+     "value": true,
+     "default": true
+    },
+    {
+     "name": "o10",
+     "kind": "boolean",
+     "value": true,
+     "default": true
+    },
+    {
+     "name": "o11",
+     "kind": "boolean",
+     "value": true,
+     "default": true
+    },
+    {
+     "name": "o12",
+     "kind": "boolean",
+     "value": true,
+     "default": true
+    },
+    {
+     "name": "o13",
+     "kind": "boolean",
+     "value": true,
+     "default": true
+    },
+    {
+     "name": "o14",
+     "kind": "boolean",
+     "value": true,
+     "default": true
+    },
+    {
+     "name": "o15",
+     "kind": "boolean",
+     "value": true,
+     "default": true
+    }
+   ],
+   "ok": true
+  },
+  {
+   "why": "17 options",
+   "options": [
+    {
+     "name": "o0",
+     "kind": "boolean",
+     "value": true,
+     "default": true
+    },
+    {
+     "name": "o1",
+     "kind": "boolean",
+     "value": true,
+     "default": true
+    },
+    {
+     "name": "o2",
+     "kind": "boolean",
+     "value": true,
+     "default": true
+    },
+    {
+     "name": "o3",
+     "kind": "boolean",
+     "value": true,
+     "default": true
+    },
+    {
+     "name": "o4",
+     "kind": "boolean",
+     "value": true,
+     "default": true
+    },
+    {
+     "name": "o5",
+     "kind": "boolean",
+     "value": true,
+     "default": true
+    },
+    {
+     "name": "o6",
+     "kind": "boolean",
+     "value": true,
+     "default": true
+    },
+    {
+     "name": "o7",
+     "kind": "boolean",
+     "value": true,
+     "default": true
+    },
+    {
+     "name": "o8",
+     "kind": "boolean",
+     "value": true,
+     "default": true
+    },
+    {
+     "name": "o9",
+     "kind": "boolean",
+     "value": true,
+     "default": true
+    },
+    {
+     "name": "o10",
+     "kind": "boolean",
+     "value": true,
+     "default": true
+    },
+    {
+     "name": "o11",
+     "kind": "boolean",
+     "value": true,
+     "default": true
+    },
+    {
+     "name": "o12",
+     "kind": "boolean",
+     "value": true,
+     "default": true
+    },
+    {
+     "name": "o13",
+     "kind": "boolean",
+     "value": true,
+     "default": true
+    },
+    {
+     "name": "o14",
+     "kind": "boolean",
+     "value": true,
+     "default": true
+    },
+    {
+     "name": "o15",
+     "kind": "boolean",
+     "value": true,
+     "default": true
+    },
+    {
+     "name": "o16",
+     "kind": "boolean",
+     "value": true,
+     "default": true
+    }
+   ],
+   "ok": false
+  },
+  {
+   "why": "one name twice",
+   "options": [
+    {
+     "name": "o",
+     "kind": "boolean",
+     "value": true,
+     "default": true
+    },
+    {
+     "name": "o",
+     "kind": "boolean",
+     "value": false,
+     "default": false
+    }
+   ],
+   "ok": false
+  }
+ ],
+ "reports": [
+  {
+   "why": "the least",
+   "report": {
+    "app": "cc",
+    "key": "k",
+    "state": "run"
+   },
+   "ok": true
+  },
+  {
+   "why": "progress from 0",
+   "report": {
+    "app": "cc",
+    "key": "k",
+    "state": "run",
+    "done": 0,
+    "total": 0
+   },
+   "ok": true
+  },
+  {
+   "why": "a part done",
+   "report": {
+    "app": "cc",
+    "key": "k",
+    "state": "run",
+    "done": 1.5,
+    "total": 3
+   },
+   "ok": true
+  },
+  {
+   "why": "done below 0",
+   "report": {
+    "app": "cc",
+    "key": "k",
+    "state": "run",
+    "done": -1
+   },
+   "ok": false
+  },
+  {
+   "why": "total below 0",
+   "report": {
+    "app": "cc",
+    "key": "k",
+    "state": "run",
+    "total": -0.5
+   },
+   "ok": false
+  },
+  {
+   "why": "a retry time is no count",
+   "report": {
+    "app": "cc",
+    "key": "k",
+    "state": "retry",
+    "retry": -5
+   },
+   "ok": true
+  },
+  {
+   "why": "no such state",
+   "report": {
+    "app": "cc",
+    "key": "k",
+    "state": "paused"
+   },
+   "ok": false
+  },
+  {
+   "why": "an app id of /wk's",
+   "report": {
+    "app": "help",
+    "key": "k",
+    "state": "run"
+   },
+   "ok": false
+  },
+  {
+   "why": "a key of 64 bytes",
+   "report": {
+    "app": "cc",
+    "key": {
+     "$text": [
+      [
+       "k",
+       64
+      ]
+     ]
+    },
+    "state": "run"
+   },
+   "ok": true
+  },
+  {
+   "why": "a key of 65 bytes",
+   "report": {
+    "app": "cc",
+    "key": {
+     "$text": [
+      [
+       "k",
+       65
+      ]
+     ]
+    },
+    "state": "run"
+   },
+   "ok": false
+  },
+  {
+   "why": "a key of 64 bytes, in characters of 3",
+   "report": {
+    "app": "cc",
+    "key": {
+     "$text": [
+      [
+       "键",
+       21
+      ],
+      [
+       "k",
+       1
+      ]
+     ]
+    },
+    "state": "run"
+   },
+   "ok": true
+  },
+  {
+   "why": "a key of 66 bytes, in characters of 3",
+   "report": {
+    "app": "cc",
+    "key": {
+     "$text": [
+      [
+       "键",
+       22
+      ]
+     ]
+    },
+    "state": "run"
+   },
+   "ok": false
+  },
+  {
+   "why": "an empty key",
+   "report": {
+    "app": "cc",
+    "key": "",
+    "state": "run"
+   },
+   "ok": false
+  },
+  {
+   "why": "a key of two lines",
+   "report": {
+    "app": "cc",
+    "key": "a\nb",
+    "state": "run"
+   },
+   "ok": false
+  },
+  {
+   "why": "a step of 24 bytes",
+   "report": {
+    "app": "cc",
+    "key": "k",
+    "state": "run",
+    "step": {
+     "$text": [
+      [
+       "s",
+       24
+      ]
+     ]
+    }
+   },
+   "ok": true
+  },
+  {
+   "why": "a step of 25 bytes",
+   "report": {
+    "app": "cc",
+    "key": "k",
+    "state": "run",
+    "step": {
+     "$text": [
+      [
+       "s",
+       25
+      ]
+     ]
+    }
+   },
+   "ok": false
+  },
+  {
+   "why": "a step in capitals",
+   "report": {
+    "app": "cc",
+    "key": "k",
+    "state": "run",
+    "step": "Fetch"
+   },
+   "ok": false
+  },
+  {
+   "why": "an empty step",
+   "report": {
+    "app": "cc",
+    "key": "k",
+    "state": "run",
+    "step": ""
+   },
+   "ok": false
+  },
+  {
+   "why": "a text of 200 bytes",
+   "report": {
+    "app": "cc",
+    "key": "k",
+    "state": "run",
+    "text": {
+     "$text": [
+      [
+       "t",
+       200
+      ]
+     ]
+    }
+   },
+   "ok": true
+  },
+  {
+   "why": "a text of 201 bytes",
+   "report": {
+    "app": "cc",
+    "key": "k",
+    "state": "run",
+    "text": {
+     "$text": [
+      [
+       "t",
+       201
+      ]
+     ]
+    }
+   },
+   "ok": false
+  },
+  {
+   "why": "a text of 200 bytes, in characters of 3",
+   "report": {
+    "app": "cc",
+    "key": "k",
+    "state": "run",
+    "text": {
+     "$text": [
+      [
+       "字",
+       66
+      ],
+      [
+       "ab",
+       1
+      ]
+     ]
+    }
+   },
+   "ok": true
+  },
+  {
+   "why": "a text of 201 bytes, in characters of 3",
+   "report": {
+    "app": "cc",
+    "key": "k",
+    "state": "run",
+    "text": {
+     "$text": [
+      [
+       "字",
+       67
+      ]
+     ]
+    }
+   },
+   "ok": false
+  },
+  {
+   "why": "data of 4096 bytes as WoWBridge writes it",
+   "report": {
+    "app": "cc",
+    "key": "k",
+    "state": "run",
+    "data": {
+     "a": {
+      "$text": [
+       [
+        "x",
+        400
+       ]
+      ]
+     },
+     "b": {
+      "$text": [
+       [
+        "x",
+        400
+       ]
+      ]
+     },
+     "c": {
+      "$text": [
+       [
+        "x",
+        400
+       ]
+      ]
+     },
+     "d": {
+      "$text": [
+       [
+        "x",
+        400
+       ]
+      ]
+     },
+     "e": {
+      "$text": [
+       [
+        "x",
+        400
+       ]
+      ]
+     },
+     "f": {
+      "$text": [
+       [
+        "x",
+        400
+       ]
+      ]
+     },
+     "g": {
+      "$text": [
+       [
+        "x",
+        400
+       ]
+      ]
+     },
+     "h": {
+      "$text": [
+       [
+        "x",
+        400
+       ]
+      ]
+     },
+     "i": {
+      "$text": [
+       [
+        "x",
+        400
+       ]
+      ]
+     },
+     "j": {
+      "$text": [
+       [
+        "x",
+        425
+       ]
+      ]
+     }
+    }
+   },
+   "ok": true
+  },
+  {
+   "why": "data of 4097 bytes as WoWBridge writes it",
+   "report": {
+    "app": "cc",
+    "key": "k",
+    "state": "run",
+    "data": {
+     "a": {
+      "$text": [
+       [
+        "x",
+        400
+       ]
+      ]
+     },
+     "b": {
+      "$text": [
+       [
+        "x",
+        400
+       ]
+      ]
+     },
+     "c": {
+      "$text": [
+       [
+        "x",
+        400
+       ]
+      ]
+     },
+     "d": {
+      "$text": [
+       [
+        "x",
+        400
+       ]
+      ]
+     },
+     "e": {
+      "$text": [
+       [
+        "x",
+        400
+       ]
+      ]
+     },
+     "f": {
+      "$text": [
+       [
+        "x",
+        400
+       ]
+      ]
+     },
+     "g": {
+      "$text": [
+       [
+        "x",
+        400
+       ]
+      ]
+     },
+     "h": {
+      "$text": [
+       [
+        "x",
+        400
+       ]
+      ]
+     },
+     "i": {
+      "$text": [
+       [
+        "x",
+        400
+       ]
+      ]
+     },
+     "j": {
+      "$text": [
+       [
+        "x",
+        426
+       ]
+      ]
+     }
+    }
+   },
+   "ok": false
+  },
+  {
+   "why": "data of 4096 bytes with a quote (six bytes as WoWBridge writes it)",
+   "report": {
+    "app": "cc",
+    "key": "k",
+    "state": "run",
+    "data": {
+     "a": {
+      "$text": [
+       [
+        "x",
+        400
+       ]
+      ]
+     },
+     "b": {
+      "$text": [
+       [
+        "x",
+        400
+       ]
+      ]
+     },
+     "c": {
+      "$text": [
+       [
+        "x",
+        400
+       ]
+      ]
+     },
+     "d": {
+      "$text": [
+       [
+        "x",
+        400
+       ]
+      ]
+     },
+     "e": {
+      "$text": [
+       [
+        "x",
+        400
+       ]
+      ]
+     },
+     "f": {
+      "$text": [
+       [
+        "x",
+        400
+       ]
+      ]
+     },
+     "g": {
+      "$text": [
+       [
+        "x",
+        400
+       ]
+      ]
+     },
+     "h": {
+      "$text": [
+       [
+        "x",
+        400
+       ]
+      ]
+     },
+     "i": {
+      "$text": [
+       [
+        "x",
+        400
+       ]
+      ]
+     },
+     "j": {
+      "$text": [
+       [
+        "\"",
+        1
+       ],
+       [
+        "x",
+        419
+       ]
+      ]
+     }
+    }
+   },
+   "ok": true
+  },
+  {
+   "why": "data of 4097 bytes with a quote (4093 as compact JSON)",
+   "report": {
+    "app": "cc",
+    "key": "k",
+    "state": "run",
+    "data": {
+     "a": {
+      "$text": [
+       [
+        "x",
+        400
+       ]
+      ]
+     },
+     "b": {
+      "$text": [
+       [
+        "x",
+        400
+       ]
+      ]
+     },
+     "c": {
+      "$text": [
+       [
+        "x",
+        400
+       ]
+      ]
+     },
+     "d": {
+      "$text": [
+       [
+        "x",
+        400
+       ]
+      ]
+     },
+     "e": {
+      "$text": [
+       [
+        "x",
+        400
+       ]
+      ]
+     },
+     "f": {
+      "$text": [
+       [
+        "x",
+        400
+       ]
+      ]
+     },
+     "g": {
+      "$text": [
+       [
+        "x",
+        400
+       ]
+      ]
+     },
+     "h": {
+      "$text": [
+       [
+        "x",
+        400
+       ]
+      ]
+     },
+     "i": {
+      "$text": [
+       [
+        "x",
+        400
+       ]
+      ]
+     },
+     "j": {
+      "$text": [
+       [
+        "\"",
+        1
+       ],
+       [
+        "x",
+        420
+       ]
+      ]
+     }
+    }
+   },
+   "ok": false
+  }
+ ]
+}

@@ -15,10 +15,18 @@ S.WEBSITE = "https://wuxianwow.com/workshop"     -- 无限工坊's site: the dow
 S.LOGO, S.LOGO_SMALL, S.MARK, S.MARK_WIDE = MEDIA .. "logo", MEDIA .. "logo-small", MEDIA .. "mark", MEDIA .. "mark-wide"
 S.STUD, S.CROSS = MEDIA .. "stud", MEDIA .. "cross"
 
--- the site's colours (app.css :root; ink: text on gold); C: r, g, b, a in 0..1, HEX: for |cff colour codes
-S.HEX = { panel = "23242a", panel2 = "2b2f37", field = "1b1c21", line = "35363d", fg = "e8e4d8", muted = "9c9ea6",
+-- the site's colours (app.css :root; ink: text on gold) by name from the shared palette (Palette.lua: _G.WuxianPalette,
+-- the newest of WoWBridge's and WuxianKit's), each with its value here for a palette without it; rest is WoWBridge's
+-- own. C: r, g, b, a in 0..1, HEX: for |cff colour codes
+local OWN = { panel = "23242a", panel2 = "2b2f37", field = "1b1c21", line = "35363d", fg = "e8e4d8", muted = "9c9ea6",
 	gold = "d8a85a", goldL = "f1c97a", goldD = "8a6424", goldSoft = "3a3120", sky = "7fb3e0", ok = "6fcf97", bad = "f28b82",
-	ink = "1b1c21", rest = "4f9a74" }             -- rest: standing by (linked, nothing passing): ok's green, dimmed
+	ink = "1b1c21" }
+local shared = type(_G.WuxianPalette) == "table" and type(_G.WuxianPalette.hex) == "table" and _G.WuxianPalette.hex or {}
+S.HEX = { rest = "4f9a74" }                    -- rest: standing by (linked, nothing passing): ok's green, dimmed
+for k, own in pairs(OWN) do
+	local hex = shared[k]
+	S.HEX[k] = type(hex) == "string" and hex:match("^%x%x%x%x%x%x$") and hex or own
+end
 local C = {}
 for k, hex in pairs(S.HEX) do
 	C[k] = { tonumber(hex:sub(1, 2), 16) / 255, tonumber(hex:sub(3, 4), 16) / 255, tonumber(hex:sub(5, 6), 16) / 255, 1 }
