@@ -64,6 +64,7 @@ split is still here (the imports below): others import Host and call_error from 
 SHUTDOWN_WAIT and LOG_MAX on it, so the code that reads those three reads this module's (Host below; logs.log_max()).
 Standard library only.
 """
+import copy
 import hashlib
 import json
 import os
@@ -135,6 +136,8 @@ def blank_run(state, since):
 
 
 ADDONS_KEPT = 5.0                     # seconds a row's addons (where they stand in the game's AddOns) are kept
+CHECK_KEPT = 10.0                     # seconds a row's check of its manifest is kept while the file is the same (what
+                                      # it names, its docs and skills, may change without it)
 PACKAGES = "packages"                 # <WUXIAN_HOME>\packages: where pack() writes a package it is not told where
 
 
@@ -605,6 +608,25 @@ class Host:
         text = "\n".join((fp, hashlib.sha256(raw).hexdigest(), came if isinstance(came, str) else "", replaced))
         return hashlib.sha256(text.encode("utf-8")).hexdigest(), fp
 
+    def row_manifest(self, path):
+        """M.check_manifest for a row: kept while the manifest file is the same (time, size), the kit's rules the same,
+        at most CHECK_KEPT s (a listing checked every extension each time, on every change of any)"""
+        try:
+            st = M.locate(path)[1].stat()
+            mark = (str(path), st.st_mtime_ns, st.st_size, id(M.rules()), tuple(M.kit_extensions()))
+        except (OSError, ValueError):
+            mark = None
+        kept = getattr(self, "checked", None)
+        if kept is None:
+            kept = self.checked = {}
+        hit = kept.get(str(path))
+        if mark is not None and hit is not None and hit[0] == mark and time.monotonic() - hit[1] < CHECK_KEPT:
+            return copy.deepcopy(hit[2])
+        result = M.check_manifest(path)
+        if mark is not None:
+            kept[str(path)] = (mark, time.monotonic(), copy.deepcopy(result))
+        return result
+
     def row(self, e, side=None):
         """an extension as the API shows it. state, since (epoch seconds) and why: where it is (the module's text);
         command: what the workshop runs for it, None while its manifest cannot be used; adds: what its manifest adds to
@@ -619,7 +641,7 @@ class Host:
         (game_of), None without addons; player: what only the player can do now (player_of), or None. fingerprint:
         what a yes would allow as it is now (seen; None: its manifest cannot be read). side: side(), when the
         caller asked it already"""
-        m, problems = M.check_manifest(e["path"])
+        m, problems = self.row_manifest(e["path"])
         error = None
         if m is None:
             first = M.errors_in(problems)[0]

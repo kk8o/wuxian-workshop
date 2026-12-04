@@ -583,7 +583,26 @@ class LocalApi(LocalDaemon, unittest.TestCase):
         self.assertEqual([r["id"] for r in seen[0]["extensions"]], ["sse"])
         self.assertGreaterEqual(seen[0]["revision"], 1)
 
-    # --- calls of the game's WuxianKit, an extension's own calls, its items
+    def test_sse_a_burst_of_changes_is_one_listing(self):
+        """twenty changes at once: a listing for the first, the rest in one more (LOCAL_GAP)"""
+        self.add("burst")
+        req = urllib.request.Request(f"{self.handle.url.rstrip('/')}/api/events?token={self.handle.token}"
+                                     f"&since={self.svc.journal.next_id}&kinds=NONE")
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            while resp.readline().decode("utf-8").strip() != "event: status":     # the stream is up
+                pass
+            for _ in range(20):
+                self.svc.local.changed()
+            seen, event, deadline = 0, None, time.time() + 1.5
+            resp.fp.raw._sock.settimeout(0.3)
+            while time.time() < deadline:
+                try:
+                    line = resp.readline().decode("utf-8").rstrip("\r\n")
+                except (TimeoutError, OSError):
+                    continue
+                if line == "event: local":
+                    seen += 1
+        self.assertIn(seen, (1, 2))
 
     def test_kit_capabilities_and_own_calls(self):
         res = self.ok("POST", "/api/local/call", {"cap": "sense.bags", "args": {"bag": 1}})

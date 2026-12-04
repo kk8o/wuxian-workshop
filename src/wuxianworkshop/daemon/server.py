@@ -49,6 +49,8 @@ STATUS_EVERY = 2.0                 # seconds between the status events of /api/e
 STARTUP_WAIT = 15.0
 MCP_AFTER = 4.0                    # seconds the App's daemon waits to build its MCP server: the window and its page first
 LOCAL_CHANGED = {"kind": "local"}         # what /api/events queues when the local extensions changed: `event: local`
+LOCAL_GAP = 0.5               # seconds between two `event: local` of a stream at least: a burst of changes is one listing
+                              # (each listing reads every extension's row)
 UI_TYPES = {".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml",
             ".png": "image/png", ".ico": "image/x-icon", ".woff2": "font/woff2", ".txt": "text/plain"}
 
@@ -391,21 +393,21 @@ def make_app(service, access, handle, mcp=None):
                     yield sse("log", e)
                 yield sse("status", await service.status())
                 status_due = loop.time() + STATUS_EVERY
+                local_owed, local_at = False, -LOCAL_GAP
                 while True:
                     # the status goes every STATUS_EVERY seconds also while entries keep coming: a chatty addon must not
                     # leave the page's status bar behind
+                    due = min(status_due, local_at + LOCAL_GAP) if local_owed else status_due
                     try:
-                        entry = await asyncio.wait_for(queue.get(), max(0.0, status_due - loop.time()))
+                        entry = await asyncio.wait_for(queue.get(), max(0.0, due - loop.time()))
                     except asyncio.TimeoutError:
                         entry = None
                     if loop.time() >= status_due:
                         status_due = loop.time() + STATUS_EVERY
                         yield sse("status", await service.status())
-                    if entry is None:
-                        continue
-                    while True:
+                    while entry is not None:
                         if entry is LOCAL_CHANGED:
-                            yield sse("local", await service.local_extensions())
+                            local_owed = True          # one listing for all of them, below
                         elif entry["id"] > last:       # not one the backlog above already carried
                             last = entry["id"]
                             yield sse("log", entry)
@@ -413,6 +415,9 @@ def make_app(service, access, handle, mcp=None):
                             entry = queue.get_nowait()
                         except asyncio.QueueEmpty:
                             break
+                    if local_owed and loop.time() >= local_at + LOCAL_GAP:
+                        local_owed, local_at = False, loop.time()
+                        yield sse("local", await service.local_extensions())
             finally:
                 unsubscribe()
                 unsubscribe_local()
