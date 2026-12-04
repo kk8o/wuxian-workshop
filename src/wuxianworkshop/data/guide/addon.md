@@ -44,6 +44,17 @@ An addon hands the agent data and takes its calls through a WoWBridge handle, bo
 stand-in for players without 无限工坊, so the addon works for everyone):
 
 - `WB:Emit(topic, data)`: an event the agent reads with `events`. Use it in place of `print` when you debug.
+  From 0.10.3 `ok, why = WB:Emit(topic, data[, opts])`: `sent`, `queued` (waiting for the link, or kept),
+  `muted` (the app said nobody listens to the topic: the newest waits for the next session, not dropped) or `cut`
+  (data over 8000 bytes, `{"cut": true, "bytes": n}` went) with `ok` true; `rate` (over 10 a second) or `full` (the
+  link's queue) with `ok` false: dropped and counted. `{keep = true}` as opts: what would be dropped waits in WoWBridge
+  instead (50 an addon, the oldest then dropped) and goes in order: `true, "queued"`; do not change a kept table after
+  the Emit. An older WoWBridge returns a boolean alone, the stand-in `false, "unavailable"`.
+- `WB:Listening(topic)` (0.10.3): whether an app reads events now and has not muted the topic; when false, skip work
+  done only to emit. Check `WB.Listening` first (an older WoWBridge has none); the stand-in says false.
+- `WoWBridge.Language()` (`"zhCN"` or `"enUS"`, the language WoWBridge speaks) and `WoWBridge.Size(data)` (the bytes
+  of the data as an event writes it, before the cut at 8000) (0.10.3): on the module, not the handle; check
+  `WoWBridge and WoWBridge.Size` first.
 - `WB:Expose(name, fn, doc)`: a function the agent calls with `call {"addon": "MyAddon", "name": "...", "args": {}}`.
 - `WB:Request`: a question to the agent: an event with a `request` id, answered with `respond`.
 - `WB:OnProgress(name, fn)` (0.10.0): when the answer of an exposed `name` does not fit in one piece (some 4 KB),
