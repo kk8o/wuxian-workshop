@@ -82,6 +82,26 @@ class WithoutWebView2(unittest.TestCase):
         run.assert_called_once()
 
 
+class OldCrashes(unittest.TestCase):
+    """WebView2's crash dumps under a stand-in user data folder (never the real one): older than CRASH_DAYS go"""
+
+    def test_old_dumps_go(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pad = os.path.join(tmp, "EBWebView", "Crashpad")
+            os.makedirs(os.path.join(pad, "reports"))
+            old, new, other = (os.path.join(pad, "reports", "a.dmp"), os.path.join(pad, "reports", "b.dmp"),
+                               os.path.join(tmp, "EBWebView", "Local State"))
+            for f in (old, new, other):
+                with open(f, "w") as fh:
+                    fh.write("x")
+            past = time.time() - 86400 * (shell.CRASH_DAYS + 1)
+            os.utime(old, (past, past))
+            os.utime(other, (past, past))                      # not in Crashpad: left alone
+            self.assertEqual(shell.old_crashes_gone(tmp), 1)
+            self.assertEqual((os.path.exists(old), os.path.exists(new), os.path.exists(other)), (False, True, True))
+            self.assertEqual(shell.old_crashes_gone(os.path.join(tmp, "none")), 0)
+
+
 class Arguments(unittest.TestCase):
     def test_defaults(self):
         ns = shell.parse_args([])

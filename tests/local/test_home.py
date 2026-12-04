@@ -84,7 +84,7 @@ class HomeTests(unittest.TestCase):
         self.assertFalse(folder.exists())
         self.assertEqual((to / "main.py").read_text(encoding="utf-8"), "# fx\n")
         self.assertTrue((to / MANIFEST).is_file())
-        with mock.patch.object(H.time, "strftime", return_value="20261110-120000"):       # the same second: -2, -3
+        with mock.patch.object(H.time, "strftime", return_value="20261110-120000"),                 mock.patch.object(H, "EACH", 9):                                  # the same second: -2, -3
             got = [H.trash(self.ext("fx"), self.root, "fx").name for _ in range(3)]
             self.assertEqual(got, ["fx-20261110-120000", "fx-20261110-120000-2", "fx-20261110-120000-3"])
             self.assertEqual(H.trash(self.ext("named"), self.root, "../up").name, "___up-20261110-120000")
@@ -95,14 +95,14 @@ class HomeTests(unittest.TestCase):
     def test_only_the_newest_are_kept(self):
         removed = self.root / H.REMOVED
         for day in range(1, 26):
-            self.ext(f"old-202601{day:02d}-000000", parent=removed)
+            self.ext(f"old{day}-202601{day:02d}-000000", parent=removed)
         self.ext("notes", parent=removed)                  # not one the workshop named: left alone
         (removed / "readme.txt").write_text("x", encoding="utf-8")
         to = H.trash(self.ext("fx"), self.root, "fx")
         ours = [n for n in self.removed() if H.STAMPED.search(n)]
         self.assertEqual(len(ours), H.KEPT)
         self.assertEqual(H.KEPT, 20)
-        self.assertEqual(ours, sorted([f"old-202601{day:02d}-000000" for day in range(7, 26)] + [to.name]))
+        self.assertEqual(ours, sorted([f"old{day}-202601{day:02d}-000000" for day in range(7, 26)] + [to.name]))
         self.assertTrue((removed / "notes" / "main.py").is_file())
         self.assertTrue((removed / "readme.txt").is_file())
         H.trash(self.ext("gx"), self.root, "gx", tidy=False)                # left to tidy_removed: one more for now
@@ -112,6 +112,16 @@ class HomeTests(unittest.TestCase):
         H.prune(removed, keep=2)
         self.assertEqual([n for n in self.removed() if H.STAMPED.search(n)][0], to.name)
         H.prune(self.root / "none")                        # no such folder: nothing
+
+    def test_two_of_each_extension_are_kept(self):
+        removed = self.root / H.REMOVED
+        for day in range(1, 6):
+            self.ext(f"fx-202601{day:02d}-000000", parent=removed)
+        self.ext("fx-20260105-000000-2", parent=removed)
+        self.ext("gx-20260101-000000", parent=removed)
+        H.prune(removed)
+        self.assertEqual(sorted(n for n in self.removed() if H.STAMPED.search(n)),
+                         ["fx-20260105-000000", "fx-20260105-000000-2", "gx-20260101-000000"])
 
     def test_a_folder_that_cannot_be_moved(self):
         folder = self.ext("fx")

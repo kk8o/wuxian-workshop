@@ -53,6 +53,7 @@ WATCH_MISSES = 3                                 # looks in a row it does not an
 ENDING = ("WindowsShutDown", "TaskManagerClosing")  # closes of the window that are not the user's ✕ (CloseReason)
 WINNER_WAIT = 10.0                               # seconds a start that lost the mutex waits for the winner to answer
 WINNER_EVERY = 0.25                              # seconds between looks at it
+CRASH_DAYS = 30                                  # days WebView2's crash dumps (Crashpad) are kept in its user data
 WINDOW_NAME = r"Local\WuxianWorkshopWindow"      # + the port: this program's window on a daemon that has none
 ERROR_ALREADY_EXISTS = 183
 log = logging.getLogger(__name__)
@@ -484,6 +485,26 @@ def folder_key(path):
     return os.path.normcase(os.path.abspath(path.strip()))
 
 
+def old_crashes_gone(storage, days=None, now=None):
+    """the files of WebView2's crash dumps (any Crashpad folder under its user data folder) older than CRASH_DAYS
+    deleted (12-05: they piled up, never sent anywhere); what cannot be deleted stays. The number deleted"""
+    cutoff = (time.time() if now is None else now) - 86400 * (CRASH_DAYS if days is None else days)
+    gone = 0
+    try:
+        pads = [p for p in Path(storage).rglob("Crashpad") if p.is_dir()]
+    except OSError:
+        return 0
+    for pad in pads:
+        for f in pad.rglob("*"):
+            try:
+                if f.is_file() and not f.is_symlink() and f.stat().st_mtime < cutoff:
+                    f.unlink()
+                    gone += 1
+            except OSError:
+                pass
+    return gone
+
+
 class Shell:
     """the window, the tray icon and the quit sequence"""
 
@@ -501,6 +522,7 @@ class Shell:
         from . import tray as traymod
         storage = paths.home() / "webview"            # WebView2's user data folder; private_mode would put it in %TEMP%
         storage.mkdir(parents=True, exist_ok=True)
+        threading.Thread(target=old_crashes_gone, args=(storage,), name="crashpad-tidy", daemon=True).start()
         hidden = bool(getattr(self.args, "background", False))
         if isinstance(self.backend, Starting):
             self.window = webview.create_window(title(), html=splash_html(), width=SIZE[0], height=SIZE[1],

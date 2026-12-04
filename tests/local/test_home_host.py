@@ -380,12 +380,12 @@ class Removal(HomeCase):
     def test_only_the_newest_twenty_stay(self):
         removed = self.home / HOME.REMOVED
         for day in range(1, 23):
-            (removed / f"old-202601{day:02d}-000000").mkdir(parents=True)
+            (removed / f"old{day}-202601{day:02d}-000000").mkdir(parents=True)     # (EACH: of other extensions)
         self.put()
         self.assertTrue(self.look())
         kept = self.host.remove("fx")["kept"]
         names = sorted(p.name for p in removed.iterdir())
-        self.assertEqual(names, sorted([f"old-202601{day:02d}-000000" for day in range(4, 23)]
+        self.assertEqual(names, sorted([f"old{day}-202601{day:02d}-000000" for day in range(4, 23)]
                                        + [os.path.basename(kept)]))
         self.assertEqual(len(names), 20)
 
