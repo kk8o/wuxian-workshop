@@ -16,7 +16,7 @@ from unittest import mock
 from mcp.server.mcpserver.exceptions import ToolError
 
 from wuxianworkshop.daemon.api import ApiError
-from wuxianworkshop.mcp import kit
+from wuxianworkshop.mcp import kit, kit_skills, kit_table
 
 
 def kit_manifest(apps=None):
@@ -151,7 +151,7 @@ class LocalExtensions(unittest.TestCase):
                                             "properties": {"text": {"type": "string"}, "mood": {"type": "string"},
                                                            "interrupt": {"type": "boolean"}}})
         self.assertTrue(listed["wk_voice_prepare"].description.startswith("Store: saves or deletes data on this computer"))
-        self.assertEqual(tools.tools[-3:], kit.META)                    # the game's part as before (the pages count it)
+        self.assertEqual(tools.tools[-3:], kit_table.META)                    # the game's part as before (the pages count it)
         self.assertNotIn("wk_voice_say", [t.name for t in tools.tools])
 
     def test_calls_go_to_local_call(self):
@@ -280,7 +280,7 @@ class LocalExtensions(unittest.TestCase):
                 {"id": "companion", "title": "无限陪玩", "by": "agent", "prompt": "companion", "hear": ["game:combat"]}]
         tools = self.tools(Backend(kit_manifest(apps), self.voice(), addons=addons))
         skills = asyncio.run(tools.skills())
-        self.assertEqual([(s["prompt"], kit.owner(s)) for s in skills],
+        self.assertEqual([(s["prompt"], kit_skills.owner(s)) for s in skills],
                          [("companion", "app talk"), ("sense-companion", "sense"), ("voice-companion", "local voice")])
         prompts = {p.name: p for p in asyncio.run(tools.prompts())}
         self.assertEqual(prompts["voice-companion"].description, "Talk while playing (无限工坊 · local voice)")
@@ -327,7 +327,7 @@ class LocalExtensions(unittest.TestCase):
             f"(This supplement could not be read: {why}.)\n\n"
             "## 本机扩展「声音」的补充（On this machine: the local extension voice）\n\n"
             "Read notes.voice first.\nThen answer."), doc)
-        self.assertEqual(doc.count(kit.NOTE), 1)
+        self.assertEqual(doc.count(kit_skills.NOTE), 1)
         prompt = asyncio.run(tools.prompt("guild-chat", {})).messages[0].content.text
         self.assertTrue(prompt.endswith("Then answer."))
         companion = asyncio.run(tools.call("wk_docs", {"skill": "companion"})).content[0].text

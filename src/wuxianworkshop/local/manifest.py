@@ -56,7 +56,7 @@ The description (initialize's answer): {protocol: 2, capabilities: [cap], source
 ids of the apps its program drives: the manifest's apps with driver "local", no more and no less (driven_problem)]};
 cap = {name, kind: see | keep | point, title, doc, args: {name: spec}, timeout?: seconds (default 30, at most 600)}; a
 name is dotted parts (pool.list), its tool wk_<id>_<name with _ for the dots> at most 48 characters and no other
-capability's; an argument's spec as WuxianKit's capabilities write it (mcp/kit.py schema()): string number boolean table
+capability's; an argument's spec as WuxianKit's capabilities write it (mcp/kit_table.py schema()): string number boolean table
 any, a | b for either, words that are no type names an enumeration, a trailing ? optional. src = {name, title, doc};
 opt = {name, kind: boolean | text | number | choice, title, default, hint?, choices?: [{value, label}], min?, max?,
 step?, unit?}. say and do (proposals the player confirms) come in a later step: refused now (bad_capability).

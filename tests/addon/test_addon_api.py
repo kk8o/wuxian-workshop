@@ -20,6 +20,7 @@ from wuxianworkshop.core import mailbox as MB
 from wuxianworkshop.daemon.api import ApiError, parse_run
 from wuxianworkshop.daemon.journal import Journal
 from wuxianworkshop.daemon.service import Service
+from wuxianworkshop.mcp import kit_docs, kit_skills, kit_table
 from wuxianworkshop.transport import link
 
 ADDON_FOO = b"""
@@ -927,13 +928,13 @@ class KitTools(unittest.TestCase):
             "a https://a.example/mcp extra, wuxianwow https://dup.example/mcp, b https://b.example:8443/m?x=1\n---\nBody.\n",
             encoding="utf-8")
         (folder / "plain.md").write_text("---\nname: plain\n---\nNo needs.\n", encoding="utf-8")
-        skills = {s["name"]: s for s in kit.skills_in(addons, "WuxianKit/Apps/Guild")}
+        skills = {s["name"]: s for s in kit_skills.skills_in(addons, "WuxianKit/Apps/Guild")}
         self.assertEqual(skills["guild-chat"]["needs"], ["shell", "Shell2"])
         self.assertEqual(skills["guild-chat"]["mcp"], [{"name": "wuxianwow", "url": "https://wuxianwow.com/mcp"},
                                                        {"name": "b", "url": "https://b.example:8443/m?x=1"}])
         self.assertEqual((skills["plain"]["needs"], skills["plain"]["mcp"]), ([], []))
-        self.assertEqual(kit.needs_of(None), [])
-        self.assertEqual(kit.servers_of("x javascript:alert(1)"), [])
+        self.assertEqual(kit_skills.needs_of(None), [])
+        self.assertEqual(kit_skills.servers_of("x javascript:alert(1)"), [])
         overview = asyncio.run(kit.KitTools(self.backend(self.with_guild(), addons=addons), store=False).overview())
         self.assertIn("- `guild-chat` (app guild): Chat (arguments hours?, mood; needs shell, Shell2; uses the MCP "
                       "servers wuxianwow (https://wuxianwow.com/mcp), b (https://b.example:8443/m?x=1))", overview)
@@ -1015,17 +1016,17 @@ class KitTools(unittest.TestCase):
         m = self.manifest()
         m["extensions"][2]["sources"] = [
             {"name": "chat", "title": "Chat", "doc": "chat:<channel>", "values": ["guild", "party|raid", True, 3, {}]},
-            {"name": "game", "title": "Game", "values": [f"t{i}" for i in range(kit.MAX_VALUES + 5)]},
+            {"name": "game", "title": "Game", "values": [f"t{i}" for i in range(kit_docs.MAX_VALUES + 5)]},
             {"name": "Bad Name", "title": "bad"}, {"title": "no name"}, "x"]
         doc = asyncio.run(kit.KitTools(self.backend(m), store=False).extension_doc("chat"))
         self.assertIn("## Sources", doc)
         self.assertIn("| `chat` | Chat: chat:<channel> | guild, party\\|raid, 3 |", doc)
         self.assertIn("| `game` | Game | t0, t1, t2, ", doc)
-        self.assertIn(f"t{kit.MAX_VALUES - 1} … (5 more) |", doc)
-        self.assertNotIn(f"t{kit.MAX_VALUES},", doc)
+        self.assertIn(f"t{kit_docs.MAX_VALUES - 1} … (5 more) |", doc)
+        self.assertNotIn(f"t{kit_docs.MAX_VALUES},", doc)
         self.assertNotIn("bad", doc)
-        self.assertEqual([s["name"] for s in kit.sources_of(m["extensions"][2])], ["chat", "game"])
-        self.assertEqual(kit.sources_of({"sources": "chat"}), [])
+        self.assertEqual([s["name"] for s in kit_docs.sources_of(m["extensions"][2])], ["chat", "game"])
+        self.assertEqual(kit_docs.sources_of({"sources": "chat"}), [])
 
     def test_an_extensions_facets_and_an_apps_see(self):
         """an extension's docs show its facets (what an app sees of it now): name, title and doc, its fields; a facet
@@ -1041,8 +1042,8 @@ class KitTools(unittest.TestCase):
         self.assertIn("## Facets", doc)
         self.assertIn("| `today` | Today: the day so far | kills: number, levels: number |", doc)
         self.assertNotIn("Bad Name", doc)
-        self.assertEqual([f["name"] for f in kit.facets_of(m["extensions"][2])], ["today"])
-        self.assertEqual(kit.facets_of({"facets": "today"}), [])
+        self.assertEqual([f["name"] for f in kit_docs.facets_of(m["extensions"][2])], ["today"])
+        self.assertEqual(kit_docs.facets_of({"facets": "today"}), [])
         m["extensions"][0]["capabilities"].append({"id": "kit.app.open", "kind": "keep", "title": "Open app",
                                                    "doc": "open an app", "args": {"app": "string"}})
         m["apps"] = [{"id": "companion", "title": "无限陪玩", "by": "agent", "hear": ["game:combat"],
@@ -1050,7 +1051,7 @@ class KitTools(unittest.TestCase):
         got = asyncio.run(kit.KitTools(self.backend(m), store=False).overview())
         self.assertIn("The facets now: today (extension chat).", got)
         self.assertIn("hears game:combat, sees me, today)", got)
-        self.assertEqual(kit.apps_of(m)[0]["see"], ["me", "today"])
+        self.assertEqual(kit_table.apps_of(m)[0]["see"], ["me", "today"])
 
     def test_a_later_protocol_gets_the_docs_only(self):
         """a WuxianKit newer than this 无限工坊 knows: wk_docs alone (saying to update), no prompts, the other tools
@@ -1253,7 +1254,7 @@ class KitTools(unittest.TestCase):
         self.assertIn("| `wk_guild_chat` | Read | Listen: start listening; then read the event guild.chat, or stop "
                       "with wk_guild_stop |", doc)
         self.assertIn("stop; see chat.message", doc)
-        self.assertEqual(kit.tools_named("guild.chat and guild.stop", {"guild.chat", "guild.stop"}),
+        self.assertEqual(kit_table.tools_named("guild.chat and guild.stop", {"guild.chat", "guild.stop"}),
                          "wk_guild_chat and wk_guild_stop")              # without the topics, as before
 
     def test_the_overview_lists_the_apps(self):

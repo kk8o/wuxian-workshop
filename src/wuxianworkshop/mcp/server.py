@@ -34,7 +34,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp_types import ToolAnnotations
 
 from .. import __version__, apidocs, compat, guide as guides, seen, uidocs
-from . import kit as kit_tools
+from . import kit as kit_tools, kit_docs
 from .changes import ListChanges, advertise
 from .presence import Presence
 from ..daemon.api import ApiError
@@ -455,7 +455,7 @@ def build_server(backend, name="wuxian"):
             return await coro
         except ApiError as e:
             if e.code == "needs_approval":             # only the player allows a local extension to run: say how
-                raise ToolError(kit_tools.not_approved(e)) from None
+                raise ToolError(kit_docs.not_approved(e)) from None
             if e.code == "needs_replace":              # a tool's error is its text: what differs goes into it
                 raise ToolError(f"{e.code}: {e.message}{replace_note(e.extra)}") from None
             raise ToolError(f"{e.code}: {e.message}") from None
@@ -464,22 +464,22 @@ def build_server(backend, name="wuxian"):
         """a local extension's row, {row, ...} or {extensions: [row]} as the agent gets it: where the player has to
         allow an extension before it runs (approval needed / changed), `approval_note` says so and how. While the
         player's setting is "auto" 无限工坊 allows them as they start: then only one it does not allow so (it came
-        from a package, or was found in the extensions folder: kit_tools.approval_of) has the note, with that reason"""
+        from a package, or was found in the extensions folder: kit_docs.approval_of) has the note, with that reason"""
         if not isinstance(answer, dict):
             return answer
         rows = answer.get("extensions") if isinstance(answer.get("extensions"), list) else None
         row = answer.get("row") if isinstance(answer.get("row"), dict) else None
-        waiting = [r for r in (rows if rows is not None else [row or answer]) if kit_tools.approval_of(r)]
+        waiting = [r for r in (rows if rows is not None else [row or answer]) if kit_docs.approval_of(r)]
         auto = await kit_tools.auto_of(backend) if waiting else None
-        waiting = [r for r in waiting if kit_tools.approval_of(r, auto)]
+        waiting = [r for r in waiting if kit_docs.approval_of(r, auto)]
         if not waiting:
             return answer
-        how = f"{kit_tools.ASKED} {kit_tools.APPROVE}" if auto is True else kit_tools.APPROVE
+        how = f"{kit_docs.ASKED} {kit_docs.APPROVE}" if auto is True else kit_docs.APPROVE
         if rows is not None:
-            names = ", ".join(f"{r.get('id')} ({kit_tools.APPROVALS[r['approval']]})" for r in waiting)
+            names = ", ".join(f"{r.get('id')} ({kit_docs.APPROVALS[r['approval']]})" for r in waiting)
             return dict(answer, approval_note=f"Not approved yet: {names}. Their calls answer needs_approval. "
                                               f"{how}")
-        note = (f"It may not run yet: {kit_tools.APPROVALS[waiting[0]['approval']]}, so its calls answer needs_approval. "
+        note = (f"It may not run yet: {kit_docs.APPROVALS[waiting[0]['approval']]}, so its calls answer needs_approval. "
                 f"{how}")
         return dict(answer, row=dict(row, approval_note=note)) if row is not None else dict(answer, approval_note=note)
 

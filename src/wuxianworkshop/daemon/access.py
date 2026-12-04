@@ -111,7 +111,7 @@ class AgentAccess:
         kit is the one to use, and the mcp package is not imported on this loop. While the link stands by the game is
         not asked (the page asks every 20 s, and each ask from standby opens a session): what the view knows answers,
         until refresh (the player's 刷新) or a session that is open anyway"""
-        from ..mcp import kit as kit_tools
+        from ..mcp import kit_table
         view = await self.page_kit()
         if refresh:
             view.stale = True
@@ -123,20 +123,20 @@ class AgentAccess:
             addons = None
         kit_addon = None
         if addons is not None:                               # installed but not running: disabled, or a restart away
-            there, version = await asyncio.to_thread(extensions.installed, addons, kit_tools.ADDON)
+            there, version = await asyncio.to_thread(extensions.installed, addons, kit_table.ADDON)
             kit_addon = dict(there=there, version=version)
         manifest, kit = view.manifest, None
         if manifest:
             exts, names = [], set(view.ids.values())
             for eid, ext in view.exts.items():               # the view's: what it could read of the manifest
                 caps = [c for c in ext.get("capabilities") or [] if isinstance(c, dict) and c.get("id") in names]
-                exts.append(dict(id=eid, title=kit_tools.text(ext.get("title")) or None, version=self.word(ext.get("version")),
+                exts.append(dict(id=eid, title=kit_table.text(ext.get("title")) or None, version=self.word(ext.get("version")),
                                  addon=self.word(ext.get("addon")), builtin=bool(ext.get("builtin")),
                                  state=self.word(ext.get("state")),
-                                 tools=[dict(name=kit_tools.tool_name(c["id"]), cap=c["id"], kind=c.get("kind"),
-                                             label=kit_tools.kind_label(c)[0], title=kit_tools.text(c.get("title")) or None)
+                                 tools=[dict(name=kit_table.tool_name(c["id"]), cap=c["id"], kind=c.get("kind"),
+                                             label=kit_table.kind_label(c)[0], title=kit_table.text(c.get("title")) or None)
                                         for c in caps]))
-            general = [dict(name=t.name, cap=None, kind=None, label="Proposal" if t.name == kit_tools.PROPOSE.name else "Read",
+            general = [dict(name=t.name, cap=None, kind=None, label="Proposal" if t.name == kit_table.PROPOSE.name else "Read",
                             title=t.title) for t in view.tools if t.name not in view.ids]
             own = next((e for e in exts if e["id"] == "kit"), None)
             if own is None:
@@ -147,7 +147,7 @@ class AgentAccess:
             kit = dict(version=self.word(manifest.get("kit")), protocol=manifest.get("protocol"),
                        revision=self.word(manifest.get("revision")), language=self.word(manifest.get("language")),
                        tools=len(view.tools), extensions=exts, source="cache" if view.away or view.checked is None else "game",
-                       newer=bool(kit_tools.newer(manifest)))
+                       newer=bool(kit_table.newer(manifest)))
         if kit is not None:
             kit_state = "cached" if kit["source"] == "cache" else "running"
         elif view.away or (not asked and view.checked is None and (kit_addon or {}).get("there")):
@@ -193,7 +193,7 @@ class AgentAccess:
         (the manifest says it, kit.apps does not), else the one wk_docs gives by that name; the extension, the app's
         own as kit.apps and the manifest say it. While the link stands by the game is not asked (as agent_access): the
         rows the last round read in this UI session answer, their on as kit.app events said it since, until refresh"""
-        from ..mcp import kit as kit_tools
+        from ..mcp import kit_table
         view = await self.page_kit()
         if refresh:
             view.stale = True
@@ -210,8 +210,8 @@ class AgentAccess:
                 live = None
             if not isinstance(live, list):
                 live = None
-        known = {a["id"]: a for a in kit_tools.apps_of(manifest)}
-        rows = kit_tools.apps_of({"apps": live}) if live is not None else list(known.values())
+        known = {a["id"]: a for a in kit_table.apps_of(manifest)}
+        rows = kit_table.apps_of({"apps": live}) if live is not None else list(known.values())
         states = {a.get("id"): a for a in live or [] if isinstance(a, dict)}
         skills = await view.skills() if manifest else []
         out = []
@@ -229,7 +229,7 @@ class AgentAccess:
             start = a["start"] or kept.get("start")
             out.append(dict(id=a["id"], title=a["title"], by=self.word(a["by"]), addon=a["addon"], temp=a["temp"], prompt=a["prompt"], start=start, on=on, blocked=blocked,
                             extension=None if ext is None else dict(
-                                id=ext.get("id"), title=kit_tools.text(ext.get("title")) or ext.get("id"),
+                                id=ext.get("id"), title=kit_table.text(ext.get("title")) or ext.get("id"),
                                 on=ext.get("state") == "on"),
                             skill=None if skill is None else dict(
                                 name=skill["prompt"], title=skill["title"], description=skill["description"],
