@@ -13,13 +13,16 @@ import json
 import time
 
 from ..local import drive as local_drive
+from ..local import manifest as local_manifest
 from ..local.host import WAKE_PING
+from ..local.manifest import version_tuple
 from ..paths import state_dir
 from .api import ApiError, retrieved
 from .kitcache import KIT, KIT_CALL_MS
 from .kitside import KIT_MOST, NO_KIT
 
 SYNC = "kit.local.sync"      # one round of reconciling in one call (I3; an older WuxianKit has none)
+SYNC_KIT = "0.10.3"          # the first WuxianKit with it (its kit.ready says the version before any manifest is read)
 RECONCILE_STALE = 3600.0     # seconds after which a link that comes up reconciles the local apps again though nothing
                              # was owed (came_up): a kit.app event lost while the game could not tell it
 
@@ -397,10 +400,15 @@ class LocalApps:
         return hashlib.sha1(text.encode("utf-8")).hexdigest()[:16]
 
     def kit_syncs(self, session):
-        """whether the game's WuxianKit takes kit.local.sync (I3): the manifest known lists it, and it has not answered
-        in this UI session that it has none (an older one, a manifest kept from another)"""
+        """whether the game's WuxianKit takes kit.local.sync (I3): its kit.ready said SYNC_KIT or later, or the manifest
+        known lists it; and it has not answered in this UI session that it has none (an older one, a manifest kept from
+        another). The version first: a daemon that never read the manifest (its first start, 12-05) would otherwise
+        reconcile the first round the older way, a dozen calls"""
         if self.sync_missing == session:
             return False
+        seen = self.kitside.kit_seen
+        if version_tuple(seen) is not None and not local_manifest.unmet({"kit": SYNC_KIT}, kit=seen):
+            return True
         manifest = self.kitside.kit_manifest_known() or {}
         return any(isinstance(c, dict) and c.get("id") == SYNC
                    for x in manifest.get("extensions") or [] if isinstance(x, dict)

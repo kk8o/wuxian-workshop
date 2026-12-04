@@ -700,6 +700,25 @@ class LocalApi(LocalDaemon, unittest.TestCase):
         self.assertEqual(self.kit.asked("kit.app.forget"), [])
         self.assertTrue(until(lambda: [n for n in self.notes() if "companion is no longer declared" in n]))
 
+    def test_synced_before_any_manifest(self):
+        """no manifest known yet (the daemon's first start, 12-05): a kit.ready that says 0.10.3 or later is enough for
+        kit.local.sync; no describe or declare of each app"""
+        self.svc.kitside.kit_manifest_known = lambda: None
+        self.kit.syncs = True
+        app = {"app": "companion", "title": "语音搭子", "prompt": "companion", "hear": ["game:combat"]}
+        self.add(apps=[app])
+        self.kit.calls.clear()
+        self.kit.emit("kit.ready", {"version": "0.10.3", "revision": "r1"})
+        self.assertTrue(until(lambda: self.kit.asked("kit.local.sync")), self.kit.calls)
+        time.sleep(0.3)
+        self.assertEqual(self.kit.asked("kit.app.describe"), [])
+        self.assertEqual(self.kit.asked("kit.app.declare"), [])
+        self.kit.hashes.clear()
+        self.kit.calls.clear()
+        self.svc.kitside.ready({"version": "0.10.2"})      # an older one says so: the older way
+        self.svc.apps.sync_missing = None
+        self.assertFalse(self.svc.apps.kit_syncs(self.svc.apps.ui_session()))
+
     def test_an_older_kit_without_sync(self):
         """a manifest that lists kit.local.sync kept from another WuxianKit, the game's has none: the round goes the
         older way, and does not try kit.local.sync again in this UI session"""
