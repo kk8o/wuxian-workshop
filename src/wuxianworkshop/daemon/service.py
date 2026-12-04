@@ -28,6 +28,7 @@ extensions' notes, in the order they came with the app's kit.app events (daemon/
 """
 import asyncio
 import fnmatch
+import hashlib
 import inspect
 import json
 import os
@@ -56,7 +57,7 @@ from ..transport.link import IDLE
 from ..updater import Scheduler, Updater
 from .api import ApiError, chunk_file, parse_run
 from .journal import REQUEST_ID
-from .kitcache import KIT, SHARED, KitCache
+from .kitcache import KIT, KIT_CALL_MS, KIT_LONG_MS, SHARED, KitCache
 from .notes import REASONS, Notes
 from .quiet import Quiet, base_of as quiet_base
 
@@ -78,6 +79,7 @@ HOLD_KEPT = 900.0            # seconds after the game exited (or another process
 KIT_NEEDS = local_manifest.DRIVER_KIT   # the WuxianKit the local side works with: an older one in the game is told
                              # nothing of the local extensions (no list, no apps, no reports), and status says it is outdated
 NO_KIT = "has no WoWBridge handle"   # in a call_failed of a call of WuxianKit: the game runs none
+SYNC = "kit.local.sync"      # one round of reconciling in one call (I3; an older WuxianKit has none)
 KIT_MOST = 256 * 1024        # bytes an answer of WuxianKit may be when the daemon itself asks, or an agent's tool
                              # (call_exposed's most: without it an answer may be 16 MB, and is waited for as long)
 MAX_TOPICS = 16              # topics one ask of addon_events may name (any one matches)
@@ -265,6 +267,9 @@ class Service:
         self.roster_told = None              # (UI session, the roster as JSON) WuxianKit was last told (tell_roster)
         self.roster_sent = 0                 # how many times it was told (local_option: once for a change)
         self.roster_lock = None              # an asyncio.Lock: one telling at a time
+        self.sync_missing = None             # the UI session in which WuxianKit answered it has no kit.local.sync
+        self.kit_heard = 0                   # kit.ready events heard: kit_asked keeps its answer only if none came
+        self.ready_session = None            # the UI session whose kit.ready had its round: a second one is a new start
         self.reacting = None                 # an asyncio.Lock: the apps' own reactions are put and taken one at a time
         self.quiet = Quiet()                 # the event topics the game need not ring for: those nobody listens to
         if self.worker is not None:
@@ -1812,7 +1817,8 @@ class Service:
     async def kit_read(self, name, args=None):
         """a read of WuxianKit for the pages (neither counted nor listed in the game): its result"""
         cached = name in ("kit.revision", "kit.manifest")       # (what the kit cache answers: asked without most)
-        answer = await self.call_exposed(KIT, name, args, 10000, shared=True, **({} if cached else {"most": KIT_MOST}))
+        ms = KIT_LONG_MS if name == "kit.manifest" else KIT_CALL_MS   # (a manifest is some 56 KB: 11 s at p50)
+        answer = await self.call_exposed(KIT, name, args, ms, shared=True, **({} if cached else {"most": KIT_MOST}))
         return (answer or {}).get("result")
 
     async def kit_apps(self, refresh=False):
@@ -1946,6 +1952,7 @@ class Service:
             version = data.get("version") if isinstance(data, dict) else None
             self.kit_seen = version if isinstance(version, str) and version else None
             self.kit_missing = False
+            self.kit_heard += 1
             self.reactions_open = False
             self.soon(self.reconcile_local_apps(ready=True))
             self.soon(self.reactions_hear_again())
@@ -1994,6 +2001,7 @@ class Service:
         game said it runs none: not installed, disabled, or loaded before WoWBridge)"""
         if self.kit_seen is not None:
             return self.kit_seen
+        heard = self.kit_heard
         try:
             said = await self.kit_read("kit.revision")
             self.kit_missing = False
@@ -2002,9 +2010,11 @@ class Service:
             if not (isinstance(manifest, dict) and revision is not None and manifest.get("revision") == revision):
                 manifest = await self.kit_read("kit.manifest")
         except ApiError as e:
-            if e.code == "call_failed" and NO_KIT in str(e.message or ""):
+            if e.code == "call_failed" and NO_KIT in str(e.message or "") and self.kit_heard == heard:
                 self.kit_missing = True
-            return None
+            return self.kit_seen
+        if self.kit_heard != heard:           # a kit.ready came meanwhile: its word is the later one
+            return self.kit_seen
         version = manifest.get("kit") if isinstance(manifest, dict) else None
         self.kit_seen = version if isinstance(version, str) and version else None
         return self.kit_seen
@@ -2015,7 +2025,7 @@ class Service:
         """(the drive) a call of the game's WuxianKit: its result. ApiError as call_exposed raises it; drive.Absent
         when the game runs no WuxianKit"""
         try:
-            return ((await self.call_exposed(KIT, name, args, 10000, most=KIT_MOST)) or {}).get("result")
+            return ((await self.call_exposed(KIT, name, args, KIT_CALL_MS, most=KIT_MOST)) or {}).get("result")
         except ApiError as e:
             if e.code == "call_failed" and NO_KIT in str(e.message or ""):
                 raise local_drive.Absent() from None
@@ -2057,7 +2067,7 @@ class Service:
         if not self.link_is_up():
             return None
         try:
-            await self.call_exposed(KIT, "kit.app.declare", decl, 10000, most=KIT_MOST)
+            await self.call_exposed(KIT, "kit.app.declare", decl, KIT_CALL_MS, most=KIT_MOST)
         except ApiError as e:
             text = str(e.message)
             if e.code != "call_failed" or NO_KIT in text:
@@ -2071,7 +2081,7 @@ class Service:
         """WuxianKit's declaration of an app now as JSON (kit.app.describe: normalized); None when it has none, or
         cannot say (the game away)"""
         try:
-            answer = await self.call_exposed(KIT, "kit.app.describe", {"app": app}, 10000, most=KIT_MOST)
+            answer = await self.call_exposed(KIT, "kit.app.describe", {"app": app}, KIT_CALL_MS, most=KIT_MOST)
         except ApiError:
             return None
         result = (answer or {}).get("result")
@@ -2102,7 +2112,7 @@ class Service:
             if self.roster_told == told:
                 return
             try:
-                await self.call_exposed(KIT, "kit.local.set", {"extensions": roster}, 10000, most=KIT_MOST)
+                await self.call_exposed(KIT, "kit.local.set", {"extensions": roster}, KIT_CALL_MS, most=KIT_MOST)
             except ApiError as e:
                 text = str(e.message or "")
                 if e.code != "call_failed" or NO_KIT in text:
@@ -2153,7 +2163,11 @@ class Service:
         (drive_sync). A WuxianKit older than KIT_NEEDS is told none of it (kit_outdated), and a game that runs none
         (kit_missing) is asked nothing more. An app that agreed in this UI session while WuxianKit's revision (its
         manifest's hash, the apps' declarations in it) is the same is not described again (app_checked). A round
-        that did not get through (the game away, kit.apps not read) leaves one owed (reconcile_owed: link_came_up)"""
+        that did not get through (the game away, kit.apps not read) leaves one owed (reconcile_owed: link_came_up).
+        A WuxianKit that takes kit.local.sync (I3) does all of it in one call, and one more with the declarations it
+        lacks (sync_round); an older one gets the calls above. Either way kit.ready forgets what was agreed only while
+        this UI session has had no round yet: after a reload link_came_up's round comes first, and kit.ready's then
+        finds everything agreed (12-05: a reload reconciled twice, roster and every describe again)"""
         if self.declaring is None:
             self.declaring = asyncio.Lock()
         try:
@@ -2179,11 +2193,22 @@ class Service:
                     await self.drive_sync()
                     self.reconciled_in(session)
                     return
-                await self.tell_roster(ready)
+                fresh = ready and (self.reconciled is None or self.reconciled[0] != session
+                                   or self.ready_session == session)    # (a second kit.ready: WuxianKit loaded anew)
+                if ready:
+                    self.ready_session = session
                 want = {}
                 for eid, decl in await asyncio.to_thread(self.local.declarations):
                     if isinstance(decl, dict) and isinstance(decl.get("app"), str):
                         want.setdefault(decl["app"], (eid, decl))
+                held = self.held_apps(want, await asyncio.to_thread(self.local.held_games))
+                if self.kit_syncs(session):
+                    done = await self.sync_round(session, ready, fresh, want, held)
+                    if done is not None:
+                        if done:
+                            self.reconciled_in(session)
+                        return
+                await self.tell_roster(fresh)
                 read = True
                 try:
                     rows = await self.kit_read("kit.apps")
@@ -2194,50 +2219,29 @@ class Service:
                     await self.holders_from(rows, want)
                 else:
                     rows = []
-                driven = await asyncio.to_thread(self.local.driven)
-                for row in rows:              # an app whose program went while the game could not be told
-                    if row.get("driver") == "local" and row.get("on") is True and row["id"] in want \
-                            and row["id"] not in driven:
-                        try:
-                            await self.call_exposed(KIT, "kit.app.stop", {"app": row["id"], "why": "extension"},
-                                                    10000, most=KIT_MOST)
-                        except ApiError:      # its lease ends it
-                            pass
+                await self.stop_undriven(rows, want)
                 for row in rows:
                     if not isinstance(row.get("local"), dict) or row["id"] in want:
                         continue
                     try:
-                        await self.call_exposed(KIT, "kit.app.forget", {"app": row["id"]}, 10000, most=KIT_MOST)
+                        await self.call_exposed(KIT, "kit.app.forget", {"app": row["id"]}, KIT_CALL_MS, most=KIT_MOST)
                     except ApiError as e:
                         first = str(e.message or "").partition("\n")[0][:300]
                         self.journal.add("INFO", f"local extensions: WuxianKit did not forget the app {row['id']} "
                                                  f"({e.code}): {first}")
                     else:
-                        self.journal.add("INFO", f"local extension {row['local'].get('id')}: its app {row['id']} is "
-                                                 f"no longer declared: WuxianKit forgot it")
-                    self.app_memory.pop(row["id"], None)
-                    self.app_checked.pop(row["id"], None)
-                    await self.app_runs(row["id"], False)
+                        await self.forgotten(row["id"], row["local"].get("id"))
                 for app in [a for a in self.app_memory if a not in want]:
                     del self.app_memory[app]
                 for app in [a for a in self.app_checked if a not in want]:
                     del self.app_checked[app]
-                if ready:                     # WuxianKit began anew: what it has is looked at once more
+                if fresh:                     # WuxianKit began anew: what it has is looked at once more
                     self.app_checked.clear()
                 revision = await self.kit_revision() if want else None
                 agreed, declared = [], False
-                held = await asyncio.to_thread(self.local.held_games)
                 for app, (eid, decl) in want.items():
-                    state, names = held.get(eid) or (None, ())
-                    if any(isinstance(h, str) and h.partition(":")[0] in names for h in decl.get("hear") or []):
-                        if self.app_held.get(app) != state:      # said once: its row tells the player what to do
-                            self.journal.add("INFO", f"local extension {eid}: its app {app} hears its own game "
-                                                     f"addon, which is not loaded ({state}): declared once it is")
-                        self.app_held[app] = state
-                        self.app_memory.pop(app, None)
-                        self.app_checked.pop(app, None)
+                    if app in held:
                         continue
-                    self.app_held.pop(app, None)
                     ours = json.dumps(decl, sort_keys=True, ensure_ascii=False, default=repr)
                     if revision is not None and self.app_checked.get(app) == (session, revision) \
                             and (self.app_memory.get(app) or (None,))[0] == ours:
@@ -2260,17 +2264,154 @@ class Service:
                             agreed.append(app)
                 if declared:                  # the declarations made it another revision: the one they agree in
                     revision = await self.kit_revision(fresh=True)
+                if revision is not None:      # the cache's manifest is looked up by the revision the round ends with
+                    self.kit_cache.said(revision)
                 if revision is not None and self.ui_session() == session:
                     for app in agreed:
                         self.app_checked[app] = (session, revision)
-                for row in rows:              # the apps' own reactions: there while the app runs
-                    if row["id"] in want and (row.get("on") is True or ready and row.get("on") is False):
-                        await self.app_runs(row["id"], row["on"], link=row.get("link"), pace=row.get("pace"))
+                await self.apps_running(rows, want, ready)
                 await self.drive_sync("ready" if ready else "up")
                 if read:
                     self.reconciled_in(session)
         except Exception as e:                # a bug: said, and the daemon goes on
             self.journal.add("INFO", f"local extensions: reconciling their apps failed: {e!r}")
+
+    def held_apps(self, want, held):
+        """the wanted apps that are not declared now: they hear their own extension's game addon, which is not loaded
+        (held: Host.held_games); said once each, and what was agreed of them forgotten"""
+        out = set()
+        for app, (eid, decl) in want.items():
+            state, names = held.get(eid) or (None, ())
+            if any(isinstance(h, str) and h.partition(":")[0] in names for h in decl.get("hear") or []):
+                if self.app_held.get(app) != state:      # said once: its row tells the player what to do
+                    self.journal.add("INFO", f"local extension {eid}: its app {app} hears its own game "
+                                             f"addon, which is not loaded ({state}): declared once it is")
+                self.app_held[app] = state
+                self.app_memory.pop(app, None)
+                self.app_checked.pop(app, None)
+                out.add(app)
+            else:
+                self.app_held.pop(app, None)
+        for app in [a for a in self.app_held if a not in want]:     # (an app no extension declares any more)
+            del self.app_held[app]
+        return out
+
+    async def stop_undriven(self, rows, want):
+        """kit.app.stop of each app a program drives that runs in the game while that program does not (it went
+        while the game could not be told)"""
+        driven = await asyncio.to_thread(self.local.driven)
+        for row in rows:
+            if row.get("driver") == "local" and row.get("on") is True and row["id"] in want \
+                    and row["id"] not in driven:
+                try:
+                    await self.call_exposed(KIT, "kit.app.stop", {"app": row["id"], "why": "extension"},
+                                            KIT_CALL_MS, most=KIT_MOST)
+                except ApiError:              # its lease ends it
+                    pass
+
+    async def forgotten(self, app, eid=None):
+        """WuxianKit forgot a local app no extension declares any more: said, what was known of it goes, it stopped"""
+        whose = f"local extension {eid}: its app" if eid else "local extensions: the app"
+        self.journal.add("INFO", f"{whose} {app} is no longer declared: WuxianKit forgot it")
+        self.app_memory.pop(app, None)
+        self.app_checked.pop(app, None)
+        self.app_titles.pop(app, None)
+        await self.app_runs(app, False)
+
+    async def apps_running(self, rows, want, ready):
+        """the apps' own reactions: there while the app runs; ready (a new UI session): gone of those that do not"""
+        for row in rows:
+            if row["id"] in want and (row.get("on") is True or ready and row.get("on") is False):
+                await self.app_runs(row["id"], row["on"], link=row.get("link"), pace=row.get("pace"))
+
+    @staticmethod
+    def sync_hash(decl):
+        """an app's declaration as kit.local.sync remembers it (I3): the sha1 of its canonical JSON, 16 hex digits"""
+        text = json.dumps(decl, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=repr)
+        return hashlib.sha1(text.encode("utf-8")).hexdigest()[:16]
+
+    def kit_syncs(self, session):
+        """whether the game's WuxianKit takes kit.local.sync (I3): the manifest known lists it, and it has not answered
+        in this UI session that it has none (an older one, a manifest kept from another)"""
+        if self.sync_missing == session:
+            return False
+        manifest = self.kit_manifest_known() or {}
+        return any(isinstance(c, dict) and c.get("id") == SYNC
+                   for x in manifest.get("extensions") or [] if isinstance(x, dict)
+                   for c in x.get("capabilities") or [])
+
+    async def kit_sync(self, body):
+        """kit.local.sync: its answer as a dict (rows of apps that are dicts with an id)"""
+        answer = ((await self.call_exposed(KIT, SYNC, body, KIT_CALL_MS, most=KIT_MOST)) or {}).get("result")
+        if not isinstance(answer, dict):
+            raise ApiError(400, "call_failed", f"{SYNC} answered {answer!r:.80}")
+        answer["apps"] = [r for r in answer.get("apps") or [] if isinstance(r, dict) and isinstance(r.get("id"), str)]
+        return answer
+
+    async def sync_round(self, session, ready, fresh, want, held):
+        """a round with kit.local.sync (I3): one call with the list of extensions (when WuxianKit was not told this
+        one in this UI session) and each app's hash, then, when WuxianKit lacks some of them (need), one more with
+        their declarations. WuxianKit forgets the local apps that are in neither apps nor keep (held ones are kept),
+        and answers its revision and the kit.apps rows: the holders, the reactions and the drive as an older one's
+        round has them. True: it got through; False: the game went away (owed); None: this WuxianKit has no
+        kit.local.sync after all (the round goes the older way)"""
+        if fresh:
+            self.roster_told = None
+        roster = await asyncio.to_thread(self.local.roster)
+        told = (session, json.dumps(roster, sort_keys=True, ensure_ascii=False))
+        ours = {app: (eid, decl, self.sync_hash(decl)) for app, (eid, decl) in want.items() if app not in held}
+        keep = sorted(app for app in want if app in held)
+        body = {"apps": [dict(app=app, extension=eid, hash=h) for app, (eid, _, h) in ours.items()], "keep": keep}
+        if self.roster_told != told:
+            body["extensions"] = roster
+        try:
+            first = await self.kit_sync(body)
+        except ApiError as e:
+            text = str(e.message or "")
+            if e.code != "call_failed" or NO_KIT in text:
+                return False                  # the game went away, or runs no WuxianKit: owed
+            if SYNC in text.partition("\n")[0] and ("has no" in text or "not exposed" in text):
+                self.sync_missing = session   # an older WuxianKit: its calls from now on in this UI session
+            else:
+                self.journal.add("INFO", f"local extensions: WuxianKit did not take {SYNC}: "
+                                         + text.partition("\n")[0][:300])
+            return None
+        if "extensions" in body:
+            self.roster_told = told
+            self.roster_sent += 1
+        answers = [first]
+        need = [app for app in first.get("need") or [] if app in ours]
+        if need:
+            body = {"apps": [dict(app=app, extension=ours[app][0], hash=ours[app][2], decl=ours[app][1])
+                             for app in need],
+                    "keep": sorted(set(keep) | (set(ours) - set(need)))}
+            try:
+                answers.append(await self.kit_sync(body))
+            except ApiError as e:
+                text = str(e.message or "")
+                if e.code == "call_failed" and NO_KIT not in text:
+                    self.journal.add("INFO", f"local extensions: WuxianKit did not take their apps: "
+                                             + text.partition("\n")[0][:300])
+                return False
+        last = answers[-1]
+        for a in answers:
+            for r in a.get("refused") or []:
+                if isinstance(r, dict) and r.get("app") in ours:
+                    first_line = str(r.get("why") or "refused").partition("\n")[0][:300]
+                    self.journal.add("INFO", f"local extension {ours[r['app']][0]}: WuxianKit did not take its app "
+                                             f"{r['app']}: {first_line}")
+            for app in a.get("forgot") or []:
+                if isinstance(app, str) and app not in want:
+                    await self.forgotten(app)
+        revision = last.get("revision")
+        if isinstance(revision, str) and revision:
+            self.kit_cache.said(revision)     # I5: what the manifest is looked up by from now on
+        rows = last["apps"]
+        await self.holders_from(rows, want)
+        await self.stop_undriven(rows, want)
+        await self.apps_running(rows, want, ready)
+        await self.drive_sync("ready" if ready else "up")
+        return True
 
     def reconciled_in(self, session):
         """a round of reconcile_local_apps got through in this UI session: none is owed until something says so"""
@@ -2282,7 +2423,7 @@ class Service:
         after a declaration of ours the cache may still have the one before). None when it cannot be read"""
         try:
             if fresh:
-                said = ((await self.call_exposed(KIT, "kit.revision", None, 10000, shared=True, most=KIT_MOST))
+                said = ((await self.call_exposed(KIT, "kit.revision", None, KIT_CALL_MS, shared=True, most=KIT_MOST))
                         or {}).get("result")
             else:
                 said = await self.kit_read("kit.revision")
@@ -2873,7 +3014,7 @@ class Service:
         if not self.reaction_hears:
             if self.reactions_open:
                 try:
-                    await self.call_exposed(KIT, "kit.app.stop", {"app": REACTIONS_APP}, 5000, most=KIT_MOST)
+                    await self.call_exposed(KIT, "kit.app.stop", {"app": REACTIONS_APP}, KIT_CALL_MS, most=KIT_MOST)
                 except ApiError:
                     pass
             self.reactions_open = False
@@ -2881,7 +3022,7 @@ class Service:
         decl = dict(app=REACTIONS_APP, lease=0, minutes=REACTIONS_MINUTES,     # plumbing: a temporary app, not shown
                     temp=dict(title="反射", hear=list(self.reaction_hears), hidden=True, digest=False))
         try:
-            await self.call_exposed(KIT, "kit.app.open", decl, 10000, most=KIT_MOST)
+            await self.call_exposed(KIT, "kit.app.open", decl, KIT_CALL_MS, most=KIT_MOST)
         except ApiError as e:
             if e.code == "call_failed":
                 raise ApiError(400, "not_heard", str(e.message or "").partition("\n")[0]) from None

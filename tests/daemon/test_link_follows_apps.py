@@ -282,6 +282,20 @@ class Holders(unittest.IsolatedAsyncioTestCase):
             self.svc.worker.on_game_gone()                                   # another game: not known again
             self.assertEqual((await self.svc.status())["kit"], {"version": None})
 
+    async def test_a_kit_ready_while_the_version_is_asked_wins(self):
+        """kit_asked reads an older answer than a kit.ready that came meanwhile: the event's version stays"""
+        async def kit_read(name, args=None):
+            if name == "kit.revision":
+                self.svc.kit_event("kit.ready", {"version": "0.9.0", "revision": "r2"})
+                return {"revision": "r1"}
+            return {"revision": "r1", "kit": "0.6.1"}
+        with mock.patch.object(self.svc, "kit_read", kit_read), \
+                mock.patch.object(self.svc, "kit_manifest_known", lambda: None), \
+                mock.patch.object(self.svc, "reconcile_local_apps", mock.AsyncMock()), \
+                mock.patch.object(self.svc, "reactions_hear_again", mock.AsyncMock()):
+            self.assertEqual(await self.svc.kit_asked(), "0.9.0")
+        self.assertIsNone(self.svc.kit_outdated())
+
     async def test_the_version_is_asked_when_no_kit_ready_said_it(self):
         """this program started while the game ran on: the manifest known when its revision is the game's, else the
         game's own"""

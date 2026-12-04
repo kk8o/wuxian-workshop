@@ -104,6 +104,35 @@ class Cache(unittest.IsolatedAsyncioTestCase):
             await self.cache.call("kit.manifest", self.game.call("kit.manifest"))
         self.assertEqual(list(self.cache.manifests), ["r3", "r4", "r5", "r6"])
 
+    async def test_a_reload_whose_ready_says_another_revision(self):
+        """12-05: kit.ready said a revision of its own (before its apps were declared) and dropped the manifest in
+        flight: the same manifest was read again and again. A manifest in flight is shared across the event; the one
+        a round of reconciling ended with (said, I5) is looked up, and a revision kept is never read again"""
+        self.game.revision = "r9"
+        first = asyncio.ensure_future(self.cache.call("kit.manifest", self.game.call("kit.manifest")))
+        await asyncio.sleep(0)
+        self.cache.heard("kit.ready", {"revision": "r0", "version": "0.10.3"})
+        second = asyncio.ensure_future(self.cache.call("kit.manifest", self.game.call("kit.manifest")))
+        a, b = await asyncio.gather(first, second)
+        self.assertEqual((a["result"]["revision"], b["result"]["revision"], self.game.asked), ("r9", "r9", ["kit.manifest"]))
+        self.cache.said("r9")                                              # the reconciling's answer
+        for _ in range(3):
+            res = await self.cache.call("kit.revision", self.game.call("kit.revision"))
+            m = await self.cache.call("kit.manifest", self.game.call("kit.manifest"))
+        self.assertEqual((res["result"]["revision"], m["result"]["revision"]), ("r9", "r9"))
+        self.assertEqual(self.game.asked, ["kit.manifest"])
+        self.sid = 6                                                      # another reload, the same WuxianKit
+        self.cache.heard("kit.ready", {"revision": "r0", "version": "0.10.3"})
+        self.cache.said("r9")
+        await self.cache.call("kit.manifest", self.game.call("kit.manifest"))
+        self.assertEqual(self.game.asked, ["kit.manifest"])
+
+    async def test_a_manifest_without_an_event_says_its_revision(self):
+        self.game.revision = "r4"
+        await self.cache.call("kit.manifest", self.game.call("kit.manifest"))
+        res = await self.cache.call("kit.revision", self.game.call("kit.revision"))
+        self.assertEqual((res["result"], self.game.asked), ({"revision": "r4"}, ["kit.manifest"]))
+
     async def test_a_failure_is_not_kept(self):
         self.game.fail = "no answer"
         got = await asyncio.gather(*(self.cache.describe(self.game.describe) for _ in range(3)), return_exceptions=True)

@@ -35,6 +35,8 @@ KIT_MANIFEST = {"protocol": 1, "revision": "r1", "extensions": [
     {"id": "sense", "state": "on", "capabilities": [{"id": "sense.bags", "kind": "see", "title": "背包", "args": {}}]},
     {"id": "tune", "state": "on", "capabilities": [{"id": "tune.cvar.set", "kind": "do", "title": "设置", "args": {}}]},
     {"id": "guide", "state": "off", "capabilities": [{"id": "guide.note", "kind": "point", "title": "提示"}]}]}
+SYNC_MANIFEST = dict(KIT_MANIFEST, extensions=KIT_MANIFEST["extensions"] + [
+    {"id": "kit", "state": "on", "builtin": True, "capabilities": [{"id": "kit.local.sync", "kind": "do", "title": "本机"}]}])
 ZED_MANIFEST = {"protocol": 1, "revision": "r2", "extensions": [{"id": "zed", "state": "on", "capabilities": []}]}
 
 
@@ -51,11 +53,42 @@ def with_game(folder, eid, name, addon_version="1.2.0", **fields):
 class Kit:
     """WuxianKit in the game as the daemon's Service calls it: what it was asked (calls), the answers of a kit 0.7:
     the apps it was told of (apps: id -> declaration), on: the ids that run, why: how an app's last run ended,
-    items: an app's items (kit.app.recent), reports: what kit.app.report was given"""
+    items: an app's items (kit.app.recent), reports: what kit.app.report was given. syncs: it takes kit.local.sync (I3),
+    hashes: the hash it keeps of each app declared by it, refuse: apps it refuses"""
 
     def __init__(self, svc):
         self.svc, self.calls, self.apps, self.on, self.roster = svc, [], {}, set(), None
         self.why, self.items, self.reports = {}, {}, []
+        self.syncs, self.hashes, self.refuse = False, {}, set()
+
+    def rows(self):
+        return [dict(id=app, on=app in self.on, local=decl.get("local"),
+                     **{k: decl[k] for k in ("driver", "link") if k in decl}) for app, decl in self.apps.items()]
+
+    def sync(self, args):
+        """kit.local.sync as I3 has it"""
+        if "extensions" in args:
+            self.roster = json.loads(json.dumps(args["extensions"]))
+        out = dict(same=[], declared=[], need=[], refused=[], forgot=[])
+        for a in args["apps"]:
+            if a["app"] in self.refuse:
+                out["refused"].append({"app": a["app"], "why": "no such source\nstack ..."})
+            elif "decl" in a:
+                self.apps[a["app"]] = json.loads(json.dumps(a["decl"]))
+                self.hashes[a["app"]] = a["hash"]
+                out["declared"].append(a["app"])
+            elif self.hashes.get(a["app"]) == a["hash"] and a["app"] in self.apps:
+                out["same"].append(a["app"])
+            else:
+                out["need"].append(a["app"])
+        named = {a["app"] for a in args["apps"]} | set(args.get("keep") or ())
+        for app in [a for a, decl in self.apps.items() if decl.get("local") and a not in named]:
+            self.apps.pop(app)
+            self.hashes.pop(app, None)
+            self.on.discard(app)
+            out["forgot"].append(app)
+        return dict(out, revision=self.revision(), apps=self.rows(), **({"count": len(self.roster)} if "extensions"
+                                                                         in args else {}))
 
     def status(self, app):
         if app not in self.apps:
@@ -83,8 +116,9 @@ class Kit:
         elif name == "kit.manifest":
             result = dict(KIT_MANIFEST, revision=self.revision())
         elif name == "kit.apps":
-            result = [dict(id=app, on=app in self.on, local=decl.get("local"),
-                           **{k: decl[k] for k in ("driver", "link") if k in decl}) for app, decl in self.apps.items()]
+            result = self.rows()
+        elif name == "kit.local.sync" and self.syncs:
+            result = self.sync(args)
         elif name == "kit.app.describe":
             if args["app"] not in self.apps:
                 raise ApiError(400, "call_failed", f"no app {args['app']}\nstack ...")
@@ -121,6 +155,8 @@ class Kit:
             result = {"count": len(self.roster)}
         elif name == "sense.bags":
             result = {"free": 12, "args": args}
+        elif name == "kit.local.sync":           # (WoWBridge's words for a WuxianKit without it)
+            raise ApiError(400, "call_failed", f"WuxianKit has no {name} (an older WuxianKit?)")
         else:
             raise ApiError(400, "call_failed", f"WuxianKit.{name} is not exposed")
         return {"addon": addon, "name": name, "ok": True, "result": result}
@@ -170,6 +206,12 @@ class LocalDaemon:
         self.kit.why.clear()
         self.kit.items.clear()
         self.kit.reports.clear()
+        self.kit.syncs = False
+        self.kit.hashes.clear()
+        self.kit.refuse.clear()
+        self.svc.kit_manifest_known = lambda: KIT_MANIFEST
+        self.svc.sync_missing = None
+        self.svc.ready_session = None                      # (one UI session for all the tests: each a new one)
 
     def tearDown(self):
         self.ok("POST", "/api/reactions/clear", {})
@@ -560,7 +602,12 @@ class LocalApi(LocalDaemon, unittest.TestCase):
         self.assertEqual(self.kit.asked("kit.app.declare"), [app])
         self.assertNotIn("launch", self.kit.asked("kit.app.declare")[0])
         self.kit.calls.clear()
-        self.kit.emit("kit.ready", {})                     # a login or a reload: compared, the same, not declared
+        self.kit.emit("kit.ready", {})          # this session's first, after a round that agreed: nothing asked again
+        self.assertTrue(until(lambda: self.kit.asked("kit.apps")), self.kit.calls)
+        time.sleep(0.3)
+        self.assertEqual([n for n, _ in self.kit.calls if n.startswith("kit.app.")], [])
+        self.kit.calls.clear()
+        self.kit.emit("kit.ready", {})          # another in the same session: WuxianKit loaded anew: compared, the same
         self.assertTrue(until(lambda: self.kit.asked("kit.app.describe")), self.kit.calls)
         time.sleep(0.3)
         self.assertEqual(self.kit.asked("kit.app.declare"), [])
@@ -579,6 +626,66 @@ class LocalApi(LocalDaemon, unittest.TestCase):
         self.kit.calls.clear()
         self.ok("POST", "/api/local/remove", {"id": "fx"})
         self.assertEqual(self.kit.asked("kit.app.forget"), [{"app": "companion"}])
+
+    def test_apps_synced(self):
+        """I3: a WuxianKit that takes kit.local.sync gets a round in one call, and one more with the declarations it
+        lacks; nothing else is asked (no kit.apps, describe, declare, forget, kit.local.set)"""
+        self.svc.kit_manifest_known = lambda: SYNC_MANIFEST
+        self.kit.syncs = True
+        app = {"app": "companion", "title": "语音搭子", "prompt": "companion", "hear": ["game:combat"]}
+        _, folder = self.add(apps=[app])
+        title = json.loads((folder / "wuxian-extension.json").read_text(encoding="utf-8"))["title"]
+        app = dict(app, local={"id": "fx", "title": title})
+        self.assertTrue(until(lambda: self.kit.apps.get("companion") == app), self.kit.calls)
+        time.sleep(0.3)
+        syncs = self.kit.asked("kit.local.sync")
+        self.assertEqual([[a.get("decl") for a in s["apps"]] for s in syncs[-2:]], [[None], [app]])
+        self.assertEqual(syncs[-1]["apps"][0]["hash"], self.svc.sync_hash(app))
+        self.assertEqual([r["id"] for r in self.kit.roster], ["fx"])
+        # (the list itself goes when it changes, as before: kit.local.set; the round's sync then has the same one)
+        lone = {n for n, _ in self.kit.calls} - {"kit.local.sync", "kit.local.set", "kit.revision", "kit.manifest"}
+        self.assertEqual(lone, set(), self.kit.calls)
+        self.kit.calls.clear()
+        ready = {"version": "0.11.0", "revision": "r1"}  # (I5: what kit.ready says)
+        self.kit.emit("kit.ready", ready)                  # agreed already: one sync, without declarations
+        self.assertTrue(until(lambda: self.kit.asked("kit.local.sync")))
+        time.sleep(0.3)
+        self.assertEqual([n for n, _ in self.kit.calls if n != "kit.revision"], ["kit.local.sync"])
+        self.assertNotIn("extensions", self.kit.asked("kit.local.sync")[0])     # the list is the same: not again
+        self.kit.hashes.clear()                            # WuxianKit began anew: it asks for them
+        self.kit.calls.clear()
+        self.kit.emit("kit.ready", ready)
+        self.assertTrue(until(lambda: len(self.kit.asked("kit.local.sync")) == 2), self.kit.calls)
+        self.assertIn("extensions", self.kit.asked("kit.local.sync")[0])        # a second kit.ready: told anew
+        self.assertEqual(self.kit.asked("kit.local.sync")[1]["apps"][0]["decl"], app)
+        self.kit.refuse.add("companion")
+        self.kit.hashes.clear()
+        self.kit.calls.clear()
+        self.kit.emit("kit.ready", ready)
+        self.assertTrue(until(lambda: [n for n in self.notes() if "did not take its app companion" in n]))
+        self.kit.refuse.clear()
+        self.kit.calls.clear()
+        self.ok("POST", "/api/local/set", {"id": "fx", "enabled": False})     # off: not named, so forgotten
+        self.assertTrue(until(lambda: self.kit.apps == {}), self.kit.calls)
+        self.assertEqual(self.kit.asked("kit.app.forget"), [])
+        self.assertTrue(until(lambda: [n for n in self.notes() if "companion is no longer declared" in n]))
+
+    def test_an_older_kit_without_sync(self):
+        """a manifest that lists kit.local.sync kept from another WuxianKit, the game's has none: the round goes the
+        older way, and does not try kit.local.sync again in this UI session"""
+        self.svc.kit_manifest_known = lambda: SYNC_MANIFEST
+        app = {"app": "companion", "title": "语音搭子", "prompt": "companion", "hear": ["game:combat"]}
+        self.add(apps=[app])
+        self.assertTrue(until(lambda: self.kit.asked("kit.app.declare")), self.kit.calls)
+        self.assertEqual(len(self.kit.asked("kit.local.sync")), 1)
+        self.kit.calls.clear()
+        self.kit.emit("kit.ready", {})
+        self.kit.emit("kit.ready", {})
+        self.assertTrue(until(lambda: self.kit.asked("kit.app.describe")), self.kit.calls)
+        self.assertEqual(self.kit.asked("kit.local.sync"), [])
+
+    def notes(self):
+        return [e["text"] for e in self.svc.journal.since(0, 500, ["INFO"], tail=True)[0]]
 
     def test_the_roster_told(self):
         """WuxianKit is told the extensions that have a local part, for its window: the whole list when it is another
@@ -604,7 +711,11 @@ class LocalApi(LocalDaemon, unittest.TestCase):
         self.ok("POST", "/api/local/call", {"cap": "fx.echo", "args": {"text": "hi"}})   # and that it runs again
         self.assertTrue(until(lambda: self.kit.roster == [fx]), self.kit.roster)
         told = len(self.kit.asked("kit.local.set"))
-        self.kit.emit("kit.ready", {})                                  # a login or a reload: it has none, told again
+        self.kit.emit("kit.ready", {})                  # this session's first, after its round: it has this list
+        self.assertTrue(until(lambda: self.kit.asked("kit.apps")))
+        time.sleep(0.3)
+        self.assertEqual(len(self.kit.asked("kit.local.set")), told)
+        self.kit.emit("kit.ready", {})                  # another: WuxianKit loaded anew, it has none: told again
         self.assertTrue(until(lambda: len(self.kit.asked("kit.local.set")) == told + 1), self.kit.calls)
         with_game(self.root / "ext" / "pair", "pair", "PairSide", run=["python", "main.py"])
         toc = self.root / "ext" / "pair" / "addons" / "PairSide" / "PairSide.toc"
