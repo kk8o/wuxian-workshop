@@ -753,7 +753,9 @@ def build_server(backend, name="wuxian"):
     async def addons() -> dict[str, Any]:
         """The addons installed in the game's Interface/AddOns: each one's .toc title, version, Interface numbers and
         whether they are the client's (current), dependencies, load on demand, whether AddOns.txt disables it, and how
-        many errors the player-side collector (!WuxianWorkshop) recorded for it as of the last logout or /reload."""
+        many errors the player-side collector (!WuxianWorkshop) recorded for it as of the last logout or /reload.
+        made: true marks one made with the workshop (new_addon, by you or another agent): it stays in the game until
+        the player removes it in the App (made_note says how); tell them when one is no longer needed."""
         return await call(backend.addons())
 
     @mcp.tool(annotations=READ_ONLY)

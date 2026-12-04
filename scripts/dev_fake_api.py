@@ -215,6 +215,8 @@ class Fake:
         self.agents = {"claude": "other", "codex": "absent", "cursor": "missing", "trae-cn": "absent", "trae": "missing",
                        "workbuddy": "absent", "workbuddy-ai": "missing"}
         self.kept = self.kept_seed()             # agent/history.py's shapes: addon -> versions oldest first, and "now"
+        self.made_addons = ["LootTally", "QuickNote"]   # the addons an agent made that are in AddOns (agent/made.py)
+        self.made_removed = []                   # made.removed()'s rows, newest first
         self.ext_installed = {"wuxiankit": "0.2.0", "wuxiankit-guides": "0.1.0"}   # extensions.py's shapes: the catalog's addons in the game folder
         self.local = self.local_seed()             # local/host.py's shapes: id -> a local extension, in its order
         self.local_revision = 7
@@ -498,11 +500,15 @@ class Fake:
         def addon(name, title, version, interface, current, ours=None, enabled=True, disabled_in=0, lod=False, notes=None,
                   group=None):
             errs = [e for e in self.ERRORS if e["addon"] == name]
+            made = name in self.made_addons
             return dict(name=name, title=title, version=version, interface=interface, current=current, notes=notes,
                         author=None, deps=[], optional_deps=[], load_on_demand=lod, saved_variables=[], wuxian_id=None,
                         toc=f"{name}.toc", ours=ours, enabled=enabled, disabled_in=disabled_in, group=group,
-                        errors=dict(signatures=len(errs), count=sum(e["count"] for e in errs)), history=self.kept_row(name))
+                        errors=dict(signatures=len(errs), count=sum(e["count"] for e in errs)), history=self.kept_row(name),
+                        made=made)
         now = time.time()
+        made = [addon(n, t, "0.1.0", [16001], True, notes=x) for n, t, x in (
+            ("LootTally", "拾取统计", "记录每次拾取的物品与数量"), ("QuickNote", "快速笔记", None)) if n in self.made_addons]
         return {"addons_dir": GAME_DIR + r"\Interface\AddOns", "client": {"version": "1.60.1.70235", "interface": 16001},
                 "characters": 2,
                 "addons": [addon("!WuxianWorkshop", "无限工坊", __version__, [16001], True, "platform",
@@ -513,9 +519,44 @@ class Fake:
                            addon("OldThing", "Old Thing", None, [], None, enabled=False, disabled_in=2, lod=True),
                            addon("WoWBridge", "无限工坊 · 开发组件 (WoWBridge)", __version__, [16001], True, "developer",
                                  notes="无限工坊的开发组件：画帧码与 App 通信，执行 Agent 发来的 Lua（热加载）、回传报错与截图。/wb 打开设置。",
-                                 group="!WuxianWorkshop")],
+                                 group="!WuxianWorkshop")] + made,
+                **({"made_note": "made: true marks an addon made with the workshop (new_addon)"} if made else {}),
                 "errors": {"available": True, "written": now - 3600, "report": True, "dropped": 0,
                            "signatures": len(self.ERRORS), "unattributed": {"signatures": 1, "count": 1}}}
+
+    # ---- the addons an agent made (agent/made.py's shapes)
+    def made(self):
+        now = time.time()
+        rows = {"LootTally": dict(name="LootTally", title="拾取统计", version="0.1.0", notes="记录每次拾取的物品与数量",
+                                  how="toc", changed=round(now - 5400, 3), bytes=18_342, files=4,
+                                  saved_variables=["LootTallyDB"], saved_files=3, loaded=True,
+                                  errors=dict(kept=45, session=2), removing=None),
+                "QuickNote": dict(name="QuickNote", title="快速笔记", version="0.1.0", notes=None, how="history",
+                                  changed=round(now - 86400 * 2, 3), bytes=6_120, files=4, saved_variables=["QuickNoteDB"],
+                                  saved_files=1, loaded=False, errors=dict(kept=0, session=0), removing=None)}
+        return dict(addons=[rows[n] for n in self.made_addons if n in rows], removed=list(self.made_removed),
+                    game_runs=True, removed_dir=r"C:\Users\you\AppData\Local\WuxianWorkshop\removed")
+
+    def made_action(self, action, addon=None, eid=None):
+        if action == "remove":
+            if addon not in self.made_addons:
+                raise KeyError(f"no addon folder {addon!r} an agent made")
+            self.made_addons.remove(addon)
+            now = time.time()
+            row = dict(id=time.strftime("%Y%m%d-%H%M%S-", time.localtime(now)) + addon, addon=addon, title=addon,
+                       version="0.1.0", time=round(now, 3), folder="moved", saved="waiting", files=0, waiting=True,
+                       kept=[], path=None)
+            self.made_removed.insert(0, row)
+            self.entry("INFO", f"removed addon {addon}: folder moved, SavedVariables waiting (0 files)")
+            return dict(row, game_runs=True, hint="the game runs: the addon stays loaded until the game starts again")
+        row = next((r for r in self.made_removed if r["id"] == eid), None)
+        if row is None:
+            raise KeyError(f"{eid}: no such removed addon")
+        self.made_removed.remove(row)
+        self.made_addons.append(row["addon"])
+        self.entry("INFO", f"removed addon {row['addon']} put back (0 SavedVariables files)")
+        return dict(id=eid, addon=row["addon"], folder=True, files=[], kept=[], restart=True, path=None,
+                    hint="the game finds it when it starts again")
 
     # ---- kept versions (agent/history.py's shapes)
     def kept_seed(self):
@@ -2009,6 +2050,17 @@ def create_app(fake=None, ticker=True):
                 return error("bad_option" if action == "set" else "bad_request", str(e), 400)
         return handle
 
+    async def made_(request):
+        try:
+            if request.method == "GET":
+                return JSONResponse(fake.made())
+            body = await json_body(request)
+            if body.get("action") not in ("remove", "restore"):
+                return error("bad_request", 'action: "remove" or "restore"', 400)
+            return JSONResponse(fake.made_action(body["action"], body.get("addon"), body.get("id")))
+        except KeyError as e:
+            return error("not_found", str(e.args[0]), 404)
+
     async def history_(request):
         try:
             if request.method == "GET":
@@ -2063,6 +2115,7 @@ def create_app(fake=None, ticker=True):
         Route("/api/doctor", doctor),
         Route("/api/addons", addons),
         Route("/api/errors", errors),
+        Route("/api/made", made_, methods=["GET", "POST"]),
         Route("/api/install", install, methods=["POST"]),
         Route("/api/settings", settings, methods=["GET", "POST"]),
         Route("/api/show", show, methods=["POST"]),

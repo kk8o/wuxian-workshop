@@ -434,6 +434,18 @@ def make_app(service, access, handle, mcp=None):
         return await service.addons(request.query_params.get("game_dir") or None)
 
     @api
+    async def made_(request):                        # the App's Agent 插件 (only the App removes: no MCP tool, no command)
+        if request.method != "POST":
+            return await service.made_addons()
+        b = await body_of(request)
+        action = b.get("action")
+        if action == "remove":
+            return await service.made_remove(b.get("addon"))
+        if action == "restore":
+            return await service.made_restore(b.get("id"))
+        raise ApiError(400, "bad_request", 'action: "remove" or "restore"')
+
+    @api
     async def errors(request):
         return await service.errors(request.query_params.get("addon") or None, int_param(request, "limit", 100),
                                     request.query_params.get("game_dir") or None)
@@ -698,6 +710,7 @@ def make_app(service, access, handle, mcp=None):
         Route("/api/fix", fix, methods=["POST"]),
         Route("/api/addons", addons, methods=["GET"]),
         Route("/api/errors", errors, methods=["GET"]),
+        Route("/api/made", made_, methods=["GET", "POST"]),
         Route("/api/install", install, methods=["POST"]),
         Route("/api/quit", quit_, methods=["POST"]),
         Route("/api/session", session, methods=["GET"]),

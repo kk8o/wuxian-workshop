@@ -29,6 +29,12 @@
                                           errors:{available, written, report, dropped, signatures}}
      GET  /api/errors?addon=&limit=    -> {available, written, report, entries:[{kind, message, addon, stack, count, first,
                                           last, build}], total}: what !WuxianWorkshop kept as of the last logout / reload
+     GET  /api/made                    -> {addons:[{name, title, version, how: toc | history, changed, bytes, files,
+                                          saved_variables, saved_files, loaded, errors:{kept, session}, removing}],
+                                          removed:[{id, addon, title, time, folder, saved: moved | waiting, files}],
+                                          game_runs, removed_dir}: the addons an agent made (agent/made.py; /api/addons
+                                          marks them made); POST {action: remove, addon} -> the removed row with
+                                          game_runs and hint, {action: restore, id} -> {addon, folder, files, kept}
      GET  /api/update, POST {action}   -> {supported, reason, state, current, latest, size, notes, progress, error,
                                           checked}; actions check / download / apply (apply restarts the program); the
                                           state also comes with every status as status.update
@@ -314,7 +320,9 @@ function appState() {
     doctor: { checks: [], busy: false, fixing: '', result: '', error: '' },
     addons: { list: null, note: '', busy: false, dir: '', client: null, errors: null, characters: 0,
               open: null, entries: [], entriesBusy: false, entriesNote: '',
-              sel: null, tab: 'info' },          // the addon shown on the right ('*': the error collection) and its tab
+              sel: null, tab: 'info' },          // the addon shown on the right ('*': the error collection, '#made':
+                                               // the addons an agent made) and its tab
+    made: { data: null, busy: false, error: '', result: '', confirm: '', working: '' },   // Agent 插件 (/api/made)
     hist: { open: null, data: null, busy: false, note: '', diff: null, diffKey: '', diffBusy: false, confirm: '',
             working: '', result: null },
     chk: { open: null, busy: false, data: null, error: '' },
@@ -1519,7 +1527,8 @@ function appState() {
                                      errors: d.errors || null, characters: d.characters || 0 });
         this.addons.note = this.addons.list.length ? '' : t('游戏目录里没有找到插件。');
         if (this.addons.open && this.addons.open !== '*' && !this.addons.list.some(a => a.name === this.addons.open)) this.addons.open = null;
-        const keep = this.addons.sel === '*' || this.addons.list.some(a => a.name === this.addons.sel);
+        this.loadMade();
+        const keep = this.addons.sel === '*' || this.addons.sel === '#made' || this.addons.list.some(a => a.name === this.addons.sel);
         if (!keep) {
           const first = this.addons.list.find(a => !a.ours) || this.addons.list[0];
           this.addons.sel = null;
@@ -1552,6 +1561,7 @@ function appState() {
     selectAddon(name) {
       this.addons.sel = name;
       const a = this.selAddon;
+      if (name === '#made') { this.made.result = ''; this.loadMade(); return; }
       let tab = this.addons.tab || 'info';
       if (name === '*') tab = 'errors';
       else if (a && a.ours && (tab === 'check' || tab === 'history')) tab = 'info';
@@ -1559,7 +1569,7 @@ function appState() {
     },
     async setAddonTab(tab) {
       const name = this.addons.sel;
-      if (!name) return;
+      if (!name || name === '#made') return;
       this.addons.tab = tab;
       if (tab === 'errors') { this.addons.open = name; await this.loadErrors(name); }
       if (tab === 'check' && (this.chk.open !== name || (!this.chk.data && !this.chk.busy))) await this.runCheck(name);
@@ -1567,6 +1577,76 @@ function appState() {
         Object.assign(this.hist, { open: name, data: null, diff: null, diffKey: '', confirm: '', result: null });
         await this.loadHistory(name);
       }
+    },
+
+    // ---- Agent 插件 (/api/made): the addons an agent made with the workshop; 移除 moves one with its SavedVariables out
+    //      of the game (the files once the game has exited), 恢复 puts it back. Only the App removes: no MCP tool does
+    get madeCount() {                          // the foot item shows while there are such addons or removed ones
+      const d = this.made.data;
+      if (d) return d.addons.length + d.removed.length;
+      return (this.addons.list || []).filter(a => a.made).length;
+    },
+    async loadMade() {
+      this.made.busy = true;
+      this.made.error = '';
+      try {
+        this.made.data = await this.api('/api/made');
+      } catch (e) {
+        this.made.error = t('读取失败：') + e.message;
+      } finally {
+        this.made.busy = false;
+      }
+    },
+    madeArmed(key) {                           // a second click within 4 s confirms
+      if (this.made.confirm === key) { this.made.confirm = ''; return true; }
+      this.made.confirm = key;
+      setTimeout(() => { if (this.made.confirm === key) this.made.confirm = ''; }, 4000);
+      return false;
+    },
+    async madeRemove(name) {
+      if (!this.madeArmed(name)) return;
+      this.made.working = name;
+      try {
+        const r = await this.api('/api/made', { body: { action: 'remove', addon: name } });
+        let text = r.game_runs ? t('已移除 {name}：重启游戏前仍会加载，存档变量在游戏退出后移走。', { name })
+                               : t('已移除 {name}：插件与存档变量已移到本机保存。', { name });
+        if (r.folder === 'waiting') text += t('文件夹被占用，能移动时自动移走。');
+        this.made.result = text;
+        this.say(t('已移除 {name}', { name }));
+        if (this.addons.sel === name) this.addons.sel = '#made';
+        await this.loadAddons();
+      } catch (e) {
+        this.say(t('移除失败：') + e.message);
+      } finally {
+        this.made.working = '';
+      }
+    },
+    async madeRestore(id) {
+      this.made.working = id;
+      try {
+        const r = await this.api('/api/made', { body: { action: 'restore', id } });
+        this.made.result = t('已恢复 {name}：重启游戏后加载。', { name: r.addon })
+          + (r.kept.length ? t('游戏已重新生成 {n} 个存档变量文件，原文件留在移除记录里。', { n: r.kept.length }) : '');
+        await this.loadAddons();
+      } catch (e) {
+        this.say(t('恢复失败：') + e.message);
+      } finally {
+        this.made.working = '';
+      }
+    },
+    madeLine(a) {                              // 最近修改 · 大小 · 存档变量 · 报错
+      const parts = [t('最近修改 {t}', { t: a.changed ? this.fmtStamp(a.changed) : '—' }),
+                     t('{n} 个文件，{s}', { n: a.files, s: this.fmtBytes(a.bytes) })];
+      if (a.saved_files) parts.push(t('存档变量 {n} 个文件', { n: a.saved_files }));
+      const errs = (a.errors.kept || 0) + (a.errors.session || 0);
+      parts.push(errs ? t('报错：收集 {k} 次，本次运行 {s} 次', { k: a.errors.kept || 0, s: a.errors.session || 0 }) : t('没有报错'));
+      return parts.join(' · ');
+    },
+    fmtBytes(b) {
+      if (!b) return '0 B';
+      if (b < 1024) return b + ' B';
+      if (b < 1048576) return (b / 1024).toFixed(1) + ' KB';
+      return (b / 1048576).toFixed(1) + ' MB';
     },
 
     // ---- the checks before the game (/api/check): 检查 on the 插件 page

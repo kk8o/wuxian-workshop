@@ -4,6 +4,7 @@ r"""Where the companion keeps its run-time files, outside the repository:
     %LOCALAPPDATA%\WuxianWorkshop\snaps   PNGs of the snap command
     %LOCALAPPDATA%\WuxianWorkshop\state   install.json, command.txt, say.txt, companion.stop, daemon.json, settings.json
     %LOCALAPPDATA%\WuxianWorkshop\history kept versions of addons (agent/history.py)
+    %LOCALAPPDATA%\WuxianWorkshop\removed the addons an agent made that the player took out of the game (agent/made.py)
     %LOCALAPPDATA%\WuxianWorkshop\extensions  the local extensions the workshop keeps: one folder each (local/home.py)
 
 WUXIAN_HOME in the environment replaces the %LOCALAPPDATA%\WuxianWorkshop root (tests point it at a temporary folder).
@@ -46,6 +47,11 @@ def state_dir():
 def history_dir():
     """the kept versions of addons (agent/history.py)"""
     return _folder("history")
+
+
+def removed_dir():
+    """the addons an agent made that the player removed, with their SavedVariables: one folder each (agent/made.py)"""
+    return _folder("removed")
 
 
 def extensions_home():

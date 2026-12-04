@@ -1,0 +1,390 @@
+r"""The addons an agent made with the workshop, and the player's way to take them out of the game and put them back.
+
+An agent makes addons right in the game's AddOns folder (new_addon: scaffold.py writes `## X-Made-With: 无限工坊`, or
+`Wuxian Workshop` in English, into the .toc). They stay there: the game loads them at every start, with their errors,
+and their SavedVariables stay under WTF. made() says which addons are such: one whose .toc (any of its .toc files) says
+so ("toc"), or whose kept versions (agent/history.py) begin with a "new" one, which new_addon keeps and pruning never
+drops ("history"). Never made: the workshop's own addons (installer.addons.OURS), WuxianKit, Blizzard's, an extension of
+WuxianKit (its .toc says ## X-WuxianKit-Extension: new_extension's game half says X-Made-With too), and the folders the
+caller names as another's (the extension catalog's, the local extensions' game addons).
+
+Only the player removes one (the App's 插件 page; the MCP `addons` tool marks them, no tool removes them). A removal
+moves, it deletes nothing:
+
+    %LOCALAPPDATA%\WuxianWorkshop\removed\<id>\manifest.json          what was moved from where, and what still waits
+    %LOCALAPPDATA%\WuxianWorkshop\removed\<id>\addon\<Name>\           the addon's folder
+    %LOCALAPPDATA%\WuxianWorkshop\removed\<id>\wtf\Account\...         its SavedVariables files (<Name>.lua, .lua.bak),
+                                                                      account-wide and per character, as under WTF
+
+<id> is <yyyymmdd-hhmmss>-<Name>. The folder moves at once (one in use waits like the files). The SavedVariables files
+move only once the game process has exited: the running game writes them again at logout (the addon stays loaded until
+the game starts again), so remove() leaves them "waiting" while the game runs and settle() moves them when the caller
+says it has stopped (the daemon asks every SETTLE_EVERY seconds and when the game process goes). restore() puts the
+folder and the files back; a file the game made again meanwhile stays where it is and ours stays in the entry (kept).
+"""
+import json
+import os
+import re
+import shutil
+import threading
+import time
+from pathlib import Path
+
+from ..paths import removed_dir
+
+MARKS = ("无限工坊", "wuxian workshop")          # ## X-Made-With of scaffold.py (Chinese, English), case ignored
+NEVER = ("!wuxianworkshop", "wowbridge", "wowbridge_lab", "wuxiankit")   # the workshop's own and WuxianKit, casefolded
+FORMAT = 1
+SETTLE_EVERY = 15.0                            # seconds between the daemon's looks for files that wait for the game
+MAX_FILES = 20000                              # files counted for an addon's size (more: the count stops there)
+HEADER = re.compile(r"^\s*##\s*([^:]+?)\s*:\s*(.*?)\s*$")
+FOLDER = re.compile(r'^[^/\\:*?"<>|.][^/\\:*?"<>|]{0,99}\Z')
+
+_lock = threading.RLock()
+
+
+class MadeError(Exception):
+    status, code = 400, "bad_request"
+
+    def __init__(self, message, status=None, code=None):
+        super().__init__(message)
+        if status is not None:
+            self.status = status
+        if code is not None:
+            self.code = code
+
+
+# --- which addons an agent made -----------------------------------------------------------------------------------
+
+def toc_headers(folder):
+    """{header, casefolded: [values]} of all the .toc files directly in the folder"""
+    out = {}
+    try:
+        tocs = sorted(p for p in Path(folder).iterdir() if p.suffix.lower() == ".toc" and p.is_file())
+    except OSError:
+        return out
+    for toc in tocs:
+        try:
+            text = toc.read_text(encoding="utf-8-sig", errors="replace")
+        except OSError:
+            continue
+        for line in text.splitlines():
+            m = HEADER.match(line)
+            if m:
+                out.setdefault(m.group(1).casefold(), []).append(m.group(2))
+    return out
+
+
+def marked(headers):
+    """whether a .toc's headers say the workshop made it (## X-Made-With: 无限工坊 / Wuxian Workshop; a load condition
+    after it, "[AllowLoadGameType ...]", does not matter)"""
+    for value in headers.get("x-made-with", []):
+        v = value.casefold()
+        if any(v.startswith(mark) for mark in MARKS):
+            return True
+    return False
+
+
+def never(name, headers, others=()):
+    """an addon that is never counted as made: the workshop's own, WuxianKit, Blizzard's, an extension of WuxianKit,
+    one of the folders in others (casefolded names)"""
+    key = name.casefold()
+    return (key in NEVER or key.startswith("blizzard_") or key in others
+            or bool(headers.get("x-wuxiankit-extension")))
+
+
+def made(addons, history_first=None, others=()):
+    """{folder name: "toc" | "history"} of the addons in the AddOns folder an agent made. history_first: {addon,
+    casefolded: the reason of its first kept version} (history.summary's first); others: folder names (casefolded) that
+    are another's (the extension catalog's, the local extensions')"""
+    history_first = {k.casefold(): v for k, v in (history_first or {}).items()}
+    others = {o.casefold() for o in others}
+    out = {}
+    try:
+        folders = sorted((p for p in Path(addons).iterdir() if p.is_dir()), key=lambda p: p.name.casefold())
+    except OSError:
+        return out
+    for folder in folders:
+        how = how_made(folder, history_first, others)
+        if how:
+            out[folder.name] = how
+    return out
+
+
+def how_made(folder, history_first=None, others=()):
+    """"toc", "history" or None for one addon folder (made()'s rule)"""
+    folder = Path(folder)
+    headers = toc_headers(folder)
+    if never(folder.name, headers, others):
+        return None
+    if marked(headers):
+        return "toc"
+    if (history_first or {}).get(folder.name.casefold()) == "new":
+        return "history"
+    return None
+
+
+def folder_stats(folder):
+    """(bytes, files, the newest file's mtime) of a folder and its sub-folders"""
+    size = count = 0
+    newest = 0.0
+    stack = [Path(folder)]
+    while stack and count < MAX_FILES:
+        try:
+            entries = list(os.scandir(stack.pop()))
+        except OSError:
+            continue
+        for e in entries:
+            try:
+                if e.is_symlink():
+                    continue
+                if e.is_dir():
+                    stack.append(Path(e.path))
+                    continue
+                st = e.stat()
+            except OSError:
+                continue
+            size += st.st_size
+            count += 1
+            newest = max(newest, st.st_mtime)
+    return size, count, round(newest, 3) if newest else None
+
+
+def saved_files(game, name):
+    """the SavedVariables files of an addon under the client's WTF: [(path, path relative to WTF as posix)],
+    <name>.lua and <name>.lua.bak, account-wide (Account\\<a>\\SavedVariables) and per character
+    (Account\\<a>\\<realm>\\<character>\\SavedVariables)"""
+    wtf = Path(game) / "WTF"
+    want = {f"{name}.lua".casefold(), f"{name}.lua.bak".casefold()}
+    out = []
+    for pattern in ("Account/*/SavedVariables", "Account/*/*/*/SavedVariables"):
+        for sv in sorted(wtf.glob(pattern)):
+            try:
+                files = [p for p in sv.iterdir() if p.is_file() and p.name.casefold() in want]
+            except OSError:
+                continue
+            for p in sorted(files):
+                out.append((p, p.relative_to(wtf).as_posix()))
+    return out
+
+
+def describe(addons, name, how):
+    """one made addon as the 插件 page's list shows it: {name, title, version, how, changed, bytes, files,
+    saved_variables (the .toc's names), saved_files (how many such files there are under WTF)}"""
+    from ..installer.addons import describe as toc_describe
+    folder = Path(addons) / name
+    d = toc_describe(folder)
+    size, count, changed = folder_stats(folder)
+    return dict(name=name, title=d["title"], version=d["version"], notes=d["notes"], how=how, changed=changed,
+                bytes=size, files=count, saved_variables=d["saved_variables"],
+                saved_files=len(saved_files(Path(addons).parent.parent, name)))
+
+
+# --- removing and putting back ------------------------------------------------------------------------------------
+
+def _entry_dir(eid):
+    if not isinstance(eid, str) or not re.fullmatch(r"\d{8}-\d{6}(?:-\d+)?-[^/\\:*?\"<>|]{1,100}", eid):
+        raise MadeError(f"{eid!r}: not the id of a removed addon", 404, "not_found")
+    return removed_dir() / eid
+
+
+def _read(path):
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) and data.get("format") == FORMAT else None
+
+
+def _write(entry, data):
+    tmp = entry / "manifest.json.tmp"
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+    os.replace(tmp, entry / "manifest.json")
+
+
+def _move(src, dst):
+    """src (a file or folder) to dst, whose parent is made: a rename on the same volume, else a copy and then the source
+    removed (the copy taken back when that fails). OSError when it cannot be moved (in use: nothing moved)"""
+    src, dst = Path(src), Path(dst)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.exists():
+        raise FileExistsError(f"{dst} exists")
+    try:
+        os.rename(src, dst)
+        return
+    except OSError as e:
+        if getattr(e, "winerror", None) != 17 and e.errno != 18:       # ERROR_NOT_SAME_DEVICE / EXDEV
+            raise
+    if src.is_dir():
+        shutil.copytree(src, dst)
+        try:
+            shutil.rmtree(src)
+        except OSError:
+            shutil.rmtree(dst, ignore_errors=True)
+            raise
+    else:
+        shutil.copy2(src, dst)
+        try:
+            os.remove(src)
+        except OSError:
+            os.remove(dst)
+            raise
+
+
+def _row(m, entry=None):
+    """a removed addon as the page lists it"""
+    waiting = m["folder"] == "waiting" or m["saved"] == "waiting"
+    return dict(id=m["id"], addon=m["addon"], title=m.get("title") or m["addon"], version=m.get("version"),
+                time=m["time"], folder=m["folder"], saved=m["saved"], files=len(m.get("files") or []),
+                waiting=waiting, kept=list(m.get("kept") or []), path=str(entry) if entry else None)
+
+
+def _move_saved(m, entry, game):
+    """the addon's SavedVariables files under WTF into the entry now: m's files and saved (moved); a file that cannot
+    be moved stays and is said in m's problems"""
+    for path, rel in saved_files(game, m["addon"]):
+        try:
+            _move(path, entry / "wtf" / rel)
+        except OSError as e:
+            m.setdefault("problems", []).append(f"{rel}: {e}")
+            continue
+        m.setdefault("files", []).append(rel)
+    m["saved"] = "moved"
+
+
+def _move_folder(m, entry, addons):
+    """the addon's folder into the entry now; it stays "waiting" when it cannot be moved (in use)"""
+    try:
+        _move(Path(addons) / m["addon"], entry / "addon" / m["addon"])
+    except FileNotFoundError:
+        m["folder"] = "gone"                      # removed by hand meanwhile
+        return
+    except OSError as e:
+        m["folder"] = "waiting"
+        m["folder_error"] = str(e)
+        return
+    m["folder"] = "moved"
+    m.pop("folder_error", None)
+
+
+def remove(addons, name, game_runs, how, title=None, version=None, clock=time.time):
+    """moves an addon an agent made (how: made()'s answer for it, None refuses) out of the AddOns folder into removed\\:
+    its folder now, its SavedVariables files now when the game does not run, else once it has exited (settle). The
+    entry's row ({id, addon, title, version, time, folder: moved | waiting, saved: moved | waiting, files, waiting,
+    kept, path})"""
+    if not isinstance(name, str) or not FOLDER.match(name):
+        raise MadeError(f"{name!r}: the name of an addon folder in AddOns")
+    addons = Path(addons)
+    folder = addons / name
+    if folder.parent != addons or not folder.is_dir():
+        raise MadeError(f"no addon folder {name!r} in {addons}", 404, "not_found")
+    if not how:
+        raise MadeError(f"{name} was not made with the workshop: only addons an agent made are removed here", 409,
+                        "not_made")
+    with _lock:
+        now = clock()
+        stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(now))
+        eid, n = f"{stamp}-{name}", 1
+        while (removed_dir() / eid).exists():
+            n += 1
+            eid = f"{stamp}-{n}-{name}"
+        entry = removed_dir() / eid
+        entry.mkdir(parents=True)
+        m = dict(format=FORMAT, id=eid, addon=name, title=title or name, version=version, how=how,
+                 time=round(now, 3), addons_dir=str(addons), game_dir=str(addons.parent.parent),
+                 folder="waiting", saved="waiting", files=[], kept=[], restored=None)
+        _write(entry, m)
+        _move_folder(m, entry, addons)
+        if not game_runs:
+            _move_saved(m, entry, addons.parent.parent)
+        _write(entry, m)
+        return _row(m, entry)
+
+
+def entries():
+    """[(entry folder, manifest)] of the removed addons not put back, newest first"""
+    root = removed_dir()
+    out = []
+    for entry in root.iterdir():
+        m = _read(entry / "manifest.json") if entry.is_dir() else None
+        if m and not m.get("restored"):
+            out.append((entry, m))
+    out.sort(key=lambda x: x[1].get("time") or 0, reverse=True)
+    return out
+
+
+def removed():
+    """the removed addons not put back, newest first (rows as remove() answers them)"""
+    with _lock:
+        return [_row(m, entry) for entry, m in entries()]
+
+
+def waiting():
+    """whether a removal still waits for something (a folder in use, files for the game to exit)"""
+    with _lock:
+        return any(m["folder"] == "waiting" or m["saved"] == "waiting" for _, m in entries())
+
+
+def settle(game_runs):
+    """does what the removals left waiting: a folder that was in use is tried again; while the game does not run, the
+    SavedVariables files are moved. The rows of the entries that changed"""
+    done = []
+    with _lock:
+        for entry, m in entries():
+            before = (m["folder"], m["saved"])
+            if m["folder"] == "waiting":
+                _move_folder(m, entry, m["addons_dir"])
+            if m["saved"] == "waiting" and not game_runs:
+                _move_saved(m, entry, m["game_dir"])
+            if (m["folder"], m["saved"]) != before:
+                _write(entry, m)
+                done.append(_row(m, entry))
+    return done
+
+
+def restore(eid):
+    """puts a removed addon back: its folder into the AddOns folder it came from (MadeError addon_exists when one of
+    its name is there), its SavedVariables files where they were; a file the game has made again stays and ours stays
+    in the entry (kept). The entry goes when nothing is left in it. {id, addon, folder: bool (moved back), files: [rel],
+    kept: [rel], restart: True}"""
+    entry = _entry_dir(eid)
+    with _lock:
+        m = _read(entry / "manifest.json")
+        if m is None or m.get("restored"):
+            raise MadeError(f"{eid}: no such removed addon", 404, "not_found")
+        addons = Path(m["addons_dir"])
+        back = addons / m["addon"]
+        if m["folder"] == "moved":
+            if back.exists() or (addons.is_dir() and any(p.name.casefold() == m["addon"].casefold()
+                                                         for p in addons.iterdir())):
+                raise MadeError(f"there is an addon called {m['addon']} in {addons} again: remove or rename it first",
+                                409, "addon_exists")
+            if not addons.is_dir():
+                raise MadeError(f"the AddOns folder {addons} is not there", 404, "no_game_folder")
+            try:
+                _move(entry / "addon" / m["addon"], back)
+            except OSError as e:
+                raise MadeError(f"{m['addon']} could not be put back: {e}", 409, "in_use") from None
+        folder_back = m["folder"] == "moved"
+        wtf = Path(m["game_dir"]) / "WTF"
+        put, kept = [], []
+        for rel in m.get("files") or []:
+            src, dst = entry / "wtf" / rel, wtf / rel
+            if not src.is_file():
+                continue
+            if dst.exists():
+                kept.append(rel)
+                continue
+            try:
+                _move(src, dst)
+                put.append(rel)
+            except OSError:
+                kept.append(rel)
+        m.update(restored=round(time.time(), 3), folder="restored" if folder_back else m["folder"],
+                 saved="restored", kept=kept)
+        if kept:
+            _write(entry, m)
+        else:
+            shutil.rmtree(entry, ignore_errors=True)
+        return dict(id=eid, addon=m["addon"], folder=folder_back, files=put, kept=kept, restart=True,
+                    path=str(entry) if kept else None)

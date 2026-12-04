@@ -45,13 +45,13 @@ from ..local import manifest as local_manifest
 from ..local import summary as local_summary
 from ..local.host import WAKE_PING, Host as LocalHost, call_error
 from ..local.reactions import ReactionError, Reactions
-from ..agent import history, lint, probes
+from ..agent import history, lint, made, probes
 from ..agent.commands import addon_folder, toc_files
 from ..agent.snap import SnapError, capture, in_picture, link_frame, save_snap
 from ..cli.mcpconfig import mcp_command
 from ..core import mailbox as MB
 from ..core.game import isolated
-from ..paths import settings_file, state_dir
+from ..paths import removed_dir, settings_file, state_dir
 from ..transport.link import IDLE
 from ..updater import Scheduler, Updater
 from .api import ApiError, chunk_file, parse_run
@@ -102,6 +102,14 @@ LOCAL_KEPT = 30.0            # seconds the local extensions read for status's ve
                              # theirs, local_changed, forgets them at once)
 RECONCILE_STALE = 3600.0     # seconds after which a link that comes up reconciles the local apps again though nothing
                              # was owed (link_came_up): a kit.app event lost while the game could not tell it
+# what `addons` says when it lists addons an agent made (made: true): only the player removes them
+MADE_NOTE = ("made: true marks an addon made with the workshop (new_addon). It stays in the game, loading at every "
+             "start, until the player removes it: in the App, 插件 (Addons) > Agent 插件 > 移除 (Remove), which moves "
+             "its folder and SavedVariables out and can put them back. When one is no longer needed, tell the player "
+             "so; never delete it yourself")
+# the probe that says which of NAMES the running game has loaded (made_addons)
+LOADED_CHUNK = ("local out = {}\nfor i, n in ipairs(NAMES) do\n\tlocal ok, loaded = pcall(C_AddOns.IsAddOnLoaded, n)\n"
+                "\tout[i] = (ok and loaded) and 'true' or 'false'\nend\nreturn '[' .. table.concat(out, ',') .. ']'")
 
 
 def short_list(numbers, most=12):
@@ -185,6 +193,7 @@ class Service:
         self.extension_approval = extension_approval if extension_approval in EXTENSION_APPROVALS else "ask"
         self.sync_addons_on = sync_addons     # the real daemon: the game folder's addons follow the program (sync_addons)
         self.addon_sync, self.addons_pending = None, None
+        self.made_checks = None               # the removals of addons an agent made that wait for the game (agent/made.py)
         self.updater, self.update_checks = updater, None      # updater.Updater; made in start() unless given
         self.content, self.content_checks = None, None        # content.ContentUpdater: newer content packs
         # the extension catalog: the one kept on disk from start() on, read again in the background every CATALOG_AGE
@@ -283,6 +292,8 @@ class Service:
         self.content_checks = Scheduler(self.content.check, first=40, name="wuxian-content").start()
         if self.sync_addons_on:
             self.addon_sync = Scheduler(self.sync_addons, first=8, every=30, name="wuxian-addons").start()
+        self.made_checks = Scheduler(self.settle_made, first=made.SETTLE_EVERY, every=made.SETTLE_EVERY,
+                                     name="wuxian-made").start()
         self.ext_catalog.load()              # the catalog kept on disk: known at once, read again in the background
         if self.read_catalog:
             first = CATALOG_FIRST if self.ext_catalog.addons else 1        # none kept: read it at once
@@ -301,7 +312,7 @@ class Service:
                 pass
         self.notes.close()                   # the wakes still held for their notes go into the journal
         self.history_pool.shutdown(wait=False, cancel_futures=True)
-        for checks in (self.update_checks, self.content_checks, self.addon_sync, self.catalog_checks):
+        for checks in (self.update_checks, self.content_checks, self.addon_sync, self.catalog_checks, self.made_checks):
             if checks is not None:
                 checks.stop()
         self.worker.stop()
@@ -609,6 +620,8 @@ class Service:
         read once it is up, says which run (holders_are). Openings that fail HOLD_KEPT s after give them up"""
         self.kit_seen, self.kit_missing = None, False
         self.reconcile_owed = True            # its WuxianKit has none of the apps yet: at its link-up
+        if not self.closed:                   # the SavedVariables of the addons removed meanwhile: they can go now
+            threading.Thread(target=self.settle_made, name="wuxian-made-settle", daemon=True).start()
         with self.holding:
             if self.holders:
                 self.holders_kept = time.monotonic()
@@ -3493,10 +3506,160 @@ class Service:
             kept = {r["addon"].casefold(): r for r in await asyncio.to_thread(history.summary)}
         except OSError:
             kept = {}
+        by_agent = await asyncio.to_thread(self.made_map, res["addons_dir"], kept)
         for a in res.get("addons") or []:
             r = kept.get(str(a.get("name", "")).casefold())
             a["history"] = dict(versions=r["versions"], latest=r["latest"], latest_id=r["latest_id"]) if r else None
+            a["made"] = a.get("name") in by_agent
+        if by_agent:
+            res["made_note"] = MADE_NOTE
         return res
+
+    # --- the addons an agent made (agent/made.py): the 插件 page's Agent 插件, 移除 and 恢复 -----------------------------
+
+    def game_runs(self):
+        """(any thread) whether the game process the loop follows runs: its window is there, or the process it knew has
+        not exited yet (its window gone for a moment)"""
+        w = self.worker
+        if getattr(w, "win", None) is not None:
+            return True
+        pid = getattr(w, "pid", None)
+        if pid and pid[1]:
+            from ..core.game import process_start
+            now = process_start(pid[0])
+            return now is not None and int(now) == pid[1]
+        return False
+
+    def made_others(self):
+        """the addon folders (casefolded) that are another's and never an agent's: the extension catalog's (as read, or
+        as kept) and the local extensions' game addons"""
+        out = {a.get("folder") for a in self.ext_catalog.addons or [] if isinstance(a, dict)}
+        try:
+            out |= extensions.listed_folders() or set()
+        except Exception:
+            pass
+        try:
+            for r in self.local.version_rows():
+                out |= set(r.get("addons") or [])
+        except Exception:
+            pass
+        return {o.casefold() for o in out if isinstance(o, str)}
+
+    def made_map(self, addons, kept=None):
+        """{folder: "toc" | "history"} of the addons in that AddOns folder an agent made (blocking). kept: the history
+        summary by casefolded name, read here when not given"""
+        if kept is None:
+            try:
+                kept = {r["addon"].casefold(): r for r in history.summary()}
+            except OSError:
+                kept = {}
+        first = {k: r.get("first") for k, r in kept.items()}
+        return made.made(addons, first, self.made_others())
+
+    def settle_made(self):
+        """(a background thread) what removals left waiting: a folder that was in use, the SavedVariables files once
+        the game has exited"""
+        if self.closed:
+            return
+        try:
+            if not made.waiting():
+                return
+            done = made.settle(self.game_runs())
+        except OSError as e:
+            self.journal.add("INFO", f"removed addons: {e}")
+            return
+        for row in done:
+            self.journal.add("INFO", f"removed addon {row['addon']}: folder {row['folder']}, SavedVariables "
+                                     f"{row['saved']} ({row['files']} files) in {row['path']}")
+
+    async def loaded_in_game(self, names):
+        """{name: whether the running game has it loaded} while the link is online; {} when that cannot be asked"""
+        if not names or not self.link_is_up():
+            return {}
+        code = ("local NAMES = {" + ", ".join(probes.lua_str(n) for n in names) + "}\n" + LOADED_CHUNK)
+        try:
+            data = await self.probe(code, 4000)
+        except Exception:                            # the link went, an older WoWBridge: not known
+            return {}
+        if not isinstance(data, list) or len(data) != len(names):
+            return {}
+        return {n: v is True for n, v in zip(names, data)}
+
+    async def made_addons(self):
+        """the 插件 page's Agent 插件: {addons: [{name, title, version, notes, how, changed, bytes, files, saved_variables,
+        saved_files, loaded: bool | None, errors: {kept, session}, removing: id | None}], removed: [made.removed()
+        rows], game_runs, removed_dir}. errors.kept: the count !WuxianWorkshop stored (as of the last logout or
+        /reload), session: the ERR entries of this daemon's log; loaded: asked of the game while the link is online"""
+        addons = self.addons_dir()
+
+        def look():
+            from ..installer.addons import read_errors
+            by_agent = self.made_map(addons)
+            rows = [made.describe(addons, name, how) for name, how in by_agent.items()]
+            stored = {}
+            for e in read_errors(addons.parent.parent).get("entries") or []:
+                if e.get("addon"):
+                    key = e["addon"].casefold()
+                    stored[key] = stored.get(key, 0) + (e["count"] if isinstance(e["count"], int) else 1)
+            return rows, stored, made.removed(), self.game_runs()
+
+        try:
+            rows, stored, removed, runs = await asyncio.to_thread(look)
+        except OSError as e:
+            raise ApiError(503, "no_game_folder", str(e)) from None
+        session = {}
+        for e in self.journal.since(0, 100000, kinds=["ERR"])[0]:
+            if e.get("addon"):
+                session[e["addon"].casefold()] = session.get(e["addon"].casefold(), 0) + 1
+        loaded = await self.loaded_in_game([r["name"] for r in rows])
+        waiting = {r["addon"].casefold(): r["id"] for r in removed if r["folder"] == "waiting"}
+        for r in rows:
+            key = r["name"].casefold()
+            r["loaded"] = loaded.get(r["name"])
+            r["errors"] = dict(kept=stored.get(key, 0), session=session.get(key, 0))
+            r["removing"] = waiting.get(key)
+        return dict(addons=rows, removed=removed, game_runs=runs, removed_dir=str(removed_dir()))
+
+    async def made_remove(self, addon):
+        """(the App's 移除 only) an addon an agent made out of the game: its folder and SavedVariables files into
+        removed\\ (agent/made.py; the files once the game has exited). Its row with game_runs and hint"""
+        addons = self.addons_dir()
+        if not isinstance(addon, str) or not made.FOLDER.match(addon):
+            raise ApiError(400, "bad_request", "addon: the name of an addon folder in AddOns")
+
+        def do():
+            from ..installer.addons import describe
+            folder = addons / addon
+            how = self.made_map(addons).get(folder.name) if folder.is_dir() else None
+            d = describe(folder) if folder.is_dir() else {}
+            runs = self.game_runs()
+            return made.remove(addons, addon, runs, how, d.get("title"), d.get("version")), runs
+
+        try:
+            row, runs = await asyncio.to_thread(do)
+        except made.MadeError as e:
+            raise ApiError(e.status, e.code, str(e)) from None
+        self.journal.add("INFO", f"removed addon {addon}: folder {row['folder']}, SavedVariables {row['saved']} "
+                                 f"({row['files']} files) in {row['path']}")
+        if runs:
+            hint = ("the game runs: the addon stays loaded until the game starts again; its SavedVariables files are "
+                    "moved once the game has exited")
+        else:
+            hint = "the game does not load it any more"
+        if row["folder"] == "waiting":
+            hint += "; its folder is in use and is moved as soon as it can be"
+        return dict(row, game_runs=runs, hint=hint)
+
+    async def made_restore(self, eid):
+        """(the App's 恢复) a removed addon back where it was (agent/made.py restore)"""
+        try:
+            res = await asyncio.to_thread(made.restore, eid)
+        except made.MadeError as e:
+            raise ApiError(e.status, e.code, str(e)) from None
+        self.journal.add("INFO", f"removed addon {res['addon']} put back ({len(res['files'])} SavedVariables files"
+                                 + (f"; {len(res['kept'])} kept in {res['path']}: the game made them again" if res["kept"] else "")
+                                 + ")")
+        return dict(res, hint="the game finds it when it starts again")
 
     async def errors(self, addon=None, limit=100, game_dir=None):
         """the errors !WuxianWorkshop collected (its SavedVariables, as of the last logout or /reload), newest first;

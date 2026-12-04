@@ -366,8 +366,9 @@ def versions(addons, addon):
 
 
 def summary(sizes=False):
-    """[{addon, versions, latest, latest_id[, bytes]}] of every addon with kept versions; bytes = the space its
-    contents take"""
+    """[{addon, versions, latest, latest_id, first[, bytes]}] of every addon with kept versions; first = the reason of
+    its first version, which pruning keeps ("new": new_addon made it, agent/made.py); bytes = the space its contents
+    take"""
     out = []
     root = history_dir()
     for home in sorted(p for p in root.iterdir() if p.is_dir()):
@@ -376,7 +377,8 @@ def summary(sizes=False):
         if not idx["versions"]:
             continue
         last = idx["versions"][-1]
-        row = dict(addon=home.name, versions=len(idx["versions"]), latest=last["time"], latest_id=last["id"])
+        row = dict(addon=home.name, versions=len(idx["versions"]), latest=last["time"], latest_id=last["id"],
+                   first=idx["versions"][0].get("reason"))
         if sizes:
             row["bytes"] = sum(p.stat().st_size for p in (home / "objects").rglob("*") if p.is_file())
         out.append(row)

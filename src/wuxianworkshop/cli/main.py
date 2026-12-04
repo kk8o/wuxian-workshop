@@ -1682,6 +1682,8 @@ def cmd_addons(client, args):
     for a in res["addons"]:
         iface = ",".join(map(str, a["interface"])) or "?"
         flags = [a["ours"]] if a.get("ours") else []
+        if a.get("made"):
+            flags.append("made by an agent")
         if a["current"] is False:
             flags.append("Interface out of date")
         if a["enabled"] is False:
@@ -1701,6 +1703,8 @@ def cmd_addons(client, args):
               f"(the client writes them at logout or /reload)")
     else:
         print(f"error collection: {e.get('reason')}")
+    if res.get("made_note"):
+        print("the addons made by an agent stay in the game until the player removes them: the App's 插件 page, Agent 插件")
     return 0
 
 

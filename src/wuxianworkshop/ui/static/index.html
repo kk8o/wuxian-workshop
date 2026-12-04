@@ -453,6 +453,7 @@
                 <div class="mitem-sub">
                   <span class="mono" x-text="a.version || '—'"></span>
                   <span class="pill tiny ok" x-show="a.ours" x-text="roleText(a.ours)"></span>
+                  <span x-t class="pill tiny" x-show="a.made" title="用无限工坊新建的插件">Agent</span>
                   <span class="pill tiny warn" x-show="a.current === false">过期</span>
                   <span class="pill tiny off" x-show="a.enabled === false">已禁用</span>
                   <span class="pill tiny off" x-show="a.load_on_demand">按需</span>
@@ -460,8 +461,13 @@
               </li>
             </template>
           </ul>
-          <div class="master-foot" x-show="addons.errors">
-            <a href="#" class="mfoot-item" :class="{active: addons.sel === '*'}" @click.prevent="selectAddon('*')">
+          <div class="master-foot" x-show="addons.errors || madeCount">
+            <a href="#" class="mfoot-item" x-show="madeCount" :class="{active: addons.sel === '#made'}" @click.prevent="selectAddon('#made')">
+              <span>Agent 插件</span>
+              <span class="muted" x-text="t('{n} 个', { n: (made.data ? made.data.addons.length : madeCount) })
+                + (made.data && made.data.removed.length ? t(' · 已移除 {n}', { n: made.data.removed.length }) : '')"></span>
+            </a>
+            <a href="#" class="mfoot-item" x-show="addons.errors" :class="{active: addons.sel === '*'}" @click.prevent="selectAddon('*')">
               <span>错误收集</span>
               <span class="muted" x-text="addons.errors && addons.errors.available ? reportText(addons.errors.report) + ' · ' + t('{n} 种', { n: addons.errors.signatures }) : t('不可用')"></span>
             </a>
@@ -504,6 +510,65 @@
             </div>
           </template>
 
+          <!-- Agent 插件：用无限工坊新建的插件（.toc 的 X-Made-With，或历史的第一份是「新建」）；移除只在这里，存入本机可恢复 -->
+          <template x-if="addons.sel === '#made'">
+            <div x-t class="detail-inner">
+              <div class="detail-head">
+                <div class="grow"><div class="detail-title">Agent 插件</div><div class="muted small">用无限工坊新建的插件，游戏每次启动都会加载。不再需要的可以移除，随时能恢复。</div></div>
+              </div>
+              <div class="detail-scroll">
+                <p class="muted" x-show="made.busy && !made.data">正在读取…</p>
+                <p class="bad-text" x-show="made.error" x-text="made.error"></p>
+                <div class="result ok" x-show="made.result" x-text="made.result"></div>
+                <p class="muted small" x-show="made.data && made.data.game_runs">游戏运行中：移除的插件在重启游戏前仍会加载，存档变量在游戏退出后移走。</p>
+                <p class="muted small" x-show="made.data && !made.data.addons.length">游戏里没有 Agent 新建的插件。</p>
+                <ul class="hist-list" x-show="made.data && made.data.addons.length">
+                  <template x-for="a in (made.data ? made.data.addons : [])" :key="a.name">
+                    <li x-t>
+                      <div class="hist-line">
+                        <b x-text="a.title"></b>
+                        <span class="mono small muted" x-text="a.name + (a.version ? ' · ' + a.version : '')"></span>
+                        <span class="pill tiny ok" x-show="a.loaded === true">已加载</span>
+                        <span class="pill tiny off" x-show="a.loaded === false">未加载</span>
+                        <span class="pill tiny warn" x-show="a.removing">等待移走</span>
+                        <span class="hist-acts">
+                          <button class="btn tiny" @click="selectAddon(a.name)">详情</button>
+                          <button class="btn tiny" :class="made.confirm === a.name ? 'confirm' : ''" x-show="!a.removing"
+                                  :disabled="made.working === a.name" @click="madeRemove(a.name)"
+                                  x-text="made.confirm === a.name ? t('再点一次移除') : t('移除')"></button>
+                        </span>
+                      </div>
+                      <div class="muted small" x-text="madeLine(a)"></div>
+                    </li>
+                  </template>
+                </ul>
+                <template x-if="made.data && made.data.removed.length">
+                  <div x-t>
+                    <h3 class="xp-h">已移除</h3>
+                    <ul class="hist-list">
+                      <template x-for="r in made.data.removed" :key="r.id">
+                        <li x-t>
+                          <div class="hist-line">
+                            <b x-text="r.title"></b>
+                            <span class="mono small muted" x-text="r.addon"></span>
+                            <span class="muted small" x-text="t('移除于 {t}', { t: fmtStamp(r.time) })"></span>
+                            <span x-t class="pill tiny warn" x-show="r.saved === 'waiting'" title="游戏退出后移走存档变量">等待游戏退出</span>
+                            <span x-t class="pill tiny warn" x-show="r.folder === 'waiting'" title="文件夹被占用，能移动时自动移走">文件夹占用</span>
+                            <span class="hist-acts">
+                              <button class="btn tiny" :disabled="made.working === r.id" @click="madeRestore(r.id)">恢复</button>
+                            </span>
+                          </div>
+                          <div class="muted small" x-show="r.saved === 'moved'" x-text="t('存档变量 {n} 个文件', { n: r.files })"></div>
+                        </li>
+                      </template>
+                    </ul>
+                  </div>
+                </template>
+                <p class="muted small tool-note" x-show="made.data">移除不删除文件：插件文件夹和存档变量（账号与角色）移到 <span class="mono selectable" x-text="made.data && made.data.removed_dir"></span>，恢复时放回原处。重启游戏后生效。</p>
+              </div>
+            </div>
+          </template>
+
           <!-- 一个插件 -->
           <template x-if="selAddon">
             <div x-t class="detail-inner">
@@ -514,6 +579,9 @@
                 </div>
                 <button x-t class="btn" x-show="!selAddon.ours" @click="histLoad(selAddon.name)" :disabled="!linkReady" title="按 toc 顺序把它的 Lua 送进游戏（先检查语法）"><svg class="ico"><use href="#i-bolt"/></svg>热加载</button>
                 <button class="btn" @click="reveal(selAddon.name)"><svg class="ico"><use href="#i-folder"/></svg>打开文件夹</button>
+                <button x-t class="btn" x-show="selAddon.made" :class="made.confirm === selAddon.name ? 'confirm' : ''" :disabled="made.working === selAddon.name"
+                        title="移到本机保存，连同存档变量，可在 Agent 插件里恢复" @click="madeRemove(selAddon.name)"
+                        x-text="made.confirm === selAddon.name ? t('再点一次移除') : t('移除')"></button>
               </div>
               <div class="tabs">
                 <button class="tab" :class="{on: addons.tab === 'info'}" @click="setAddonTab('info')">概况</button>
@@ -651,7 +719,7 @@
             </div>
           </template>
 
-          <div class="empty detail-empty" x-show="!selAddon && addons.sel !== '*' && addons.list && addons.list.length">在左边选一个插件</div>
+          <div class="empty detail-empty" x-show="!selAddon && addons.sel !== '*' && addons.sel !== '#made' && addons.list && addons.list.length">在左边选一个插件</div>
         </div>
       </div>
 
