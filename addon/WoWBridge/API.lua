@@ -34,8 +34,8 @@
 --                                  array of at most OVERVIEW_ROWS rows { text = a string of 1..OVERVIEW_TEXT bytes, note
 --                                  = a string of at most OVERVIEW_NOTE bytes (small words at the line's end) or nil,
 --                                  tone = "ok" | "warn" | "bad" or nil (the line's dot: green, amber, red, else grey),
---                                  click = a function or nil (a click on the line; its error goes to the error handler) }; anything else is an
---                                  error at the caller. text and note are plain text: the panel shows them as they are
+--                                  click = a function or nil (a click on the line; an error of it goes to the error
+--                                  handler) }; anything else is an error at the caller. text and note are plain text: the panel shows them as they are
 --                                  (a | starts no colour or link). The addons' lines come in the order the addons first
 --                                  bound, each addon's in the order given; an open panel shows them at once. They last
 --                                  until the UI reloads (a hot load of WoWBridge itself keeps them)
