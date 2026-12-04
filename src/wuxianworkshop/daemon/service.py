@@ -1900,7 +1900,8 @@ class Service:
         standby. The local extensions' apps are reconciled when a round is owed (reconcile_owed: this program's
         first, another game process or UI session, what was added, removed or turned off meanwhile), in another UI
         session than the last round's, or RECONCILE_STALE s after it; else the drive only hears that the link is
-        up (it reads an app's status when that is not fresh). 12-03 to 12-05 a round in each of some 1,200
+        up (it reads an app's status when that is not fresh), and WuxianKit's window is told the extensions' list
+        when it is another (a process that started or stopped meanwhile: no call else). 12-03 to 12-05 a round in each of some 1,200
         sessions from standby: kit.apps, a kit.app.describe of each app, each session longer for it. The reactions'
         temporary app is made what was asked of it meanwhile. After a login or a reload this comes first and
         kit.ready does it again"""
@@ -1909,6 +1910,7 @@ class Service:
             self.soon(self.reconcile_local_apps())
         else:
             self.soon(self.drive_sync("up"))
+            self.roster_again()
         self.soon(self.reactions_hear_again(owed=True))
 
     def kit_event(self, topic, data):
