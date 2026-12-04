@@ -272,6 +272,7 @@ class Service:
         self.kit_heard = 0                   # kit.ready events heard: kit_asked keeps its answer only if none came
         self.ready_session = None            # the UI session whose kit.ready had its round: a second one is a new start
         self.apps_seen = None                # (UI session, kit.apps rows) as the last round read them, kept by kit.app
+        self.reconciling = None              # the Future of the last round reconcile_later started
         self.reacting = None                 # an asyncio.Lock: the apps' own reactions are put and taken one at a time
         self.quiet = Quiet()                 # the event topics the game need not ring for: those nobody listens to
         if self.worker is not None:
@@ -2769,8 +2770,16 @@ class Service:
         if self.extension_approval == "auto" and row.get("enabled") and row.get("start") == "use" \
                 and row.get("allowed") and not row.get("error") and row.get("where") != "game":
             self.local.describe(row["id"]).add_done_callback(_seen)   # in the background: its row says how it went
-        await self.reconcile_local_apps()
-        return row
+        return self.reconcile_later(row)
+
+    def reconcile_later(self, answer):
+        """(the loop) a round of reconcile_local_apps in the background, the answer given meanwhile with reconcile
+        "pending": the round waits for the game (from standby a session opens first, seconds), and a tool or the App
+        should not (12-05: extension_add answered after the whole round). The apps' rows say how it went; a round the
+        game cannot take now is owed until it can"""
+        self.reconcile_owed = True
+        self.reconciling = self.soon(self.reconcile_local_apps())
+        return dict(answer, reconcile="pending") if isinstance(answer, dict) else answer
 
     async def extension_remove(self, id):
         """stops a local extension and takes it off the registry: {removed, id, path, kept, addons}. A linked one's
@@ -2779,8 +2788,7 @@ class Service:
         res = await asyncio.to_thread(self.local.remove, id)
         self.notes.forgive(id)
         self.drive.forget(res.get("id") or id)      # where its apps' wakes got, its reports not sent yet
-        await self.reconcile_local_apps()
-        return res
+        return self.reconcile_later(res)
 
     async def extension_load(self, id):
         """checks a local extension and (re)starts it: {row, check, addons, restart, hint} (its game addons are
@@ -2803,7 +2811,7 @@ class Service:
         res = await asyncio.to_thread(self.local.load_, id)
         row = res["row"]
         self.notes.forgive(row["id"])         # loaded again: its notes are tried at once
-        await self.reconcile_local_apps()
+        res = self.reconcile_later(res)
         if row.get("where") == "game":
             res["loaded"] = await self.game_loaded(res.get("addons") or [])
             res["row"] = await self.extension_waiting(row["id"], fresh=bool(res["loaded"]))
@@ -2885,8 +2893,7 @@ class Service:
         row = await asyncio.to_thread(self.local.approve, id, "player", fingerprint)
         eid = row["id"]
         self.notes.forgive(eid)
-        await self.reconcile_local_apps()
-        return dict(await asyncio.to_thread(self.local.get, eid), installed=row.get("installed"))
+        return self.reconcile_later(dict(await asyncio.to_thread(self.local.get, eid), installed=row.get("installed")))
 
     async def extension_stop(self, id):
         """stops a local extension (shutdown, then its process tree): its row. One in the game only has no process:
@@ -2904,7 +2911,7 @@ class Service:
         row = await asyncio.to_thread(self.local.set, id, enabled, options)
         if enabled is not None:
             self.notes.forgive(row["id"])
-            await self.reconcile_local_apps()
+            return self.reconcile_later(row)
         return row
 
     async def extension_check(self, id):
@@ -3933,7 +3940,7 @@ class Service:
                 self.link_settings_from(stored)      # 常开: the link opens a session by itself
             if self.extension_approval != approval_before:   # what is allowed changed: the rows (the page reads them
                 await asyncio.to_thread(self.local.changed)  # again) and the apps the extensions declare
-                await self.reconcile_local_apps()
+                self.reconcile_later({})
         answer = dict(mode=self.mode, capture=self.worker.capture_wanted, capture_in_use=self.worker.capture,
                       game_dir=self.game_dir, extension_approval=self.extension_approval,
                       language=stored.get("language", "auto"), onboarded=bool(stored.get("onboarded", False)),

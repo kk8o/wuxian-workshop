@@ -232,6 +232,17 @@ class LocalDaemon:
         except urllib.error.HTTPError as e:
             with e:
                 return e.code, json.loads(e.read())
+        finally:                                           # the round a change started in the background: done first
+            self.settled()
+
+    def settled(self):
+        """the background round of reconciling the last change started (reconcile_later) has ended"""
+        future = self.svc.reconciling
+        if future is not None:
+            try:
+                future.result(30)
+            except Exception:
+                pass
 
     def ok(self, method, path, body=None):
         status, res = self.call(method, path, body)
@@ -295,7 +306,7 @@ class LocalApi(LocalDaemon, unittest.TestCase):
                 ("POST", "/api/reactions/set", {"hear": "nothing"}, 400, "bad_args")):
             self.fails(method, path, body, status, code)
         res = self.ok("POST", "/api/local/remove", {"id": "fx"})
-        self.assertEqual(res, dict(removed=True, id="fx", path=str(folder), kept=None, addons=[]))
+        self.assertEqual(res, dict(removed=True, id="fx", path=str(folder), kept=None, addons=[], reconcile="pending"))
         self.assertEqual(self.ok("GET", "/api/local")["extensions"], [])
 
     # --- packages and the game half
@@ -383,7 +394,7 @@ class LocalApi(LocalDaemon, unittest.TestCase):
             self.assertIn("extension_install gx", res["hint"])
         res = self.ok("POST", "/api/local/remove", {"id": "gx"})
         (gone,) = res.pop("addons")
-        self.assertEqual(res, dict(removed=True, id="gx", path=str(folder), kept=None))
+        self.assertEqual(res, dict(removed=True, id="gx", path=str(folder), kept=None, reconcile="pending"))
         self.assertEqual((gone.pop("kept") is not None, gone),                 # (kept: where the history has it)
                          (True, dict(folder="WuxianGx", removed=True, why=None)))
         self.assertFalse((self.addons / "WuxianGx").exists())
