@@ -503,13 +503,16 @@ class AgentAccessApi(unittest.TestCase):
         what the view knows answers, until the player's 刷新"""
         svc = self.handle.service
         request(self.handle, "GET", "/api/agent_access?refresh=1")
-        asked = len(self.game.asked)
+        asked, end = -1, time.monotonic() + 5          # the daemon's own reconciling at its start (owed: kit.local.set,
+        while asked != len(self.game.asked) and time.monotonic() < end:     # kit.apps) may still be going: done first
+            asked = len(self.game.asked)
+            time.sleep(0.3)
         with mock.patch.object(svc, "link_word", return_value="standby"):
             svc.kit_changed()                                                  # (a view that would ask)
             for _ in range(3):
                 access = request(self.handle, "GET", "/api/agent_access")
                 self.assertEqual((access["kit"]["revision"], access["kit_state"]), ("r1", "running"))
-            self.assertEqual(len(self.game.asked), asked)                      # nothing asked of the game
+            self.assertEqual(self.game.asked[asked:], [])                         # nothing asked of the game
             request(self.handle, "GET", "/api/agent_access?refresh=1")
             self.assertGreater(len(self.game.asked), asked)                    # the player's 刷新: asked
 
