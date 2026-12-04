@@ -96,7 +96,7 @@ class Manifest(unittest.TestCase):
         self.assertIn("not valid JSON", problems[0]["message"])
         self.write([1])
         self.assertIn("JSON object", M.check_manifest(self.folder)[1][0]["message"])
-        cases = [({"id": "Voice"}, "id"), ({"id": "sense"}, "id"), ({"id": "wk"}, "id"), ({"title": "长" * 17}, "title"),
+        cases = [({"id": "Voice"}, "id"), ({"id": "sense"}, "id"), ({"id": "wk"}, "id"), ({"title": "长" * 21}, "title"),
                  ({"run": "python main.py"}, "run"), ({"run": []}, "run"), ({"python": "none/python.exe"}, "python"),
                  ({"env": {"A": 1}}, "env"), ({"start": "boot"}, "start"), ({"apps": {}}, "apps"),
                  ({"apps": [{"app": "x", "launch": True}]}, "apps[0]"), ({"apps": [{"app": "X"}]}, "apps[0].app"),

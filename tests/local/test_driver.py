@@ -217,7 +217,7 @@ class Driven(HostCase):
                            (dict(good, key="k" * 65), "key"),
                            (dict(good, text="x" * 201), "text"),
                            (dict(good, step="Submit"), "step"),
-                           (dict(good, data={"big": "x" * 2100}), "data"),
+                           (dict(good, data={"big": "x" * 4100}), "data"),
                            (dict(good, colour="red"), "a report has no colour"),
                            ("text", "a report is a JSON object")):
             self.host.call_sync("fx.tell", {"report": bad} if isinstance(bad, dict) else {"report": {"app": 1}})

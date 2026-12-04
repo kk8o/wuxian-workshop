@@ -286,7 +286,7 @@ class Reports(unittest.TestCase):
                            (dict(ok, text="a\x07b"), "text"),
                            (dict(ok, done="3"), "done"), (dict(ok, total=float("nan")), "total"),
                            (dict(ok, retry=True), "retry"),
-                           (dict(ok, data=[1]), "data"), (dict(ok, data={"big": "x" * 2100}), "data"),
+                           (dict(ok, data=[1]), "data"), (dict(ok, data={"big": "x" * 4100}), "data"),
                            (dict(ok, data={"x": object()}), "data")):
             with self.assertRaises(ValueError, msg=bad) as cm:
                 self.ext.report(**bad)
@@ -296,7 +296,7 @@ class Reports(unittest.TestCase):
         self.t.initialize()
         self.t.ping()
         self.assertEqual(self.t.reports, [])
-        self.ext.report("cocreate", "k" * 64, "failed", text="中" * 66, data={"a": "x" * 2030}, step="a_1")
+        self.ext.report("cocreate", "k" * 64, "failed", text="中" * 66, data={"a": "x" * 4070}, step="a_1")
         self.t.ping()                                    # at the limits: taken
         self.assertEqual(len(self.t.reports), 1)
         self.assertEqual(wk.check_report({"app": "a", "key": "k", "state": "run", "text": "  ", "step": None}),

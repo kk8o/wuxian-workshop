@@ -1,4 +1,4 @@
-"""WuxianKit's rules in one place (local/validate.py LIMITS, Rules): the defaults are what WuxianKit 0.10.2 enforces, a
+"""WuxianKit's rules in one place (local/validate.py LIMITS, Rules): the defaults are its Core/Kit.lua ns.LIMITS, a
 manifest's limits (I2, dotted keys) override them key by key, and the manifest's own extensions (builtin / official)
 replace the built-in list once a manifest says them; everything that checks an app id, an option, a report or an
 app's declaration reads them."""
@@ -67,6 +67,25 @@ class Checks(unittest.TestCase):
         self.assertTrue(any("at most 16 options" in p["message"] for p in problems))
         desc, problems = V.check_description("x", {"protocol": 2, "apps": ["yes"]})
         self.assertIsNone(desc)
+
+    def test_as_kit_lua_has_them(self):
+        """the coop-core ns.LIMITS values: option names of 40, titles of 60, labels of 24, text of 200 bytes, report
+        data of 4096; "app" is no extension's id"""
+        out = []
+        self.assertIsNotNone(V.check_option({"name": "n" * 40}, 0, set(), out))
+        self.assertIsNone(V.check_option({"name": "n" * 41}, 0, set(), out))
+        self.assertIsNotNone(V.check_option({"name": "t", "title": "音" * 20}, 0, set(), out))   # 60 bytes
+        self.assertIsNone(V.check_option({"name": "t", "title": "音" * 21}, 0, set(), out))
+        label = V.check_option({"name": "c", "kind": "choice", "choices": [{"value": 1, "label": "长" * 9}]}, 0, set(),
+                               out)["choices"][0]["label"]
+        self.assertEqual(label, "1")                                     # 27 bytes: no label of the kit's
+        self.assertIsNone(V.value_problem({"kind": "text"}, "x" * 200))
+        self.assertIsNotNone(V.value_problem({"kind": "text"}, "x" * 201))
+        report = {"app": "a", "key": "k", "state": "run"}
+        self.assertIsNotNone(V.check_report(dict(report, data={"a": "x" * 4080}))[0])
+        self.assertIsNone(V.check_report(dict(report, data={"a": "x" * 4100}))[0])
+        self.assertIsNone(V.check_report(dict(report, step="s" * 25))[0])
+        self.assertIsNotNone(M.id_problem("app"))
 
     def test_apps_of_a_manifest(self):
         out = []

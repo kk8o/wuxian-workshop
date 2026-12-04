@@ -80,7 +80,8 @@ from .validate import (APP_ID_HINT, ARG_NAME, ARG_NAME_HINT, CAP_NAME, CAP_NAME_
                        finite, problem, text_of, timeout_problem, tool_name, value_problem)
 
 MANIFEST = "wuxian-extension.json"
-ID = re.compile(r"^[a-z][a-z0-9_]{0,23}\Z")           # an extension's id (an app's: validate.rules())
+ID = re.compile(r"^[a-z][a-z0-9_]{0,23}\Z")           # an extension's id: the kit's local.id, kept to 24 for the
+                                                     # tools' names (an app's: validate.rules())
 # WuxianKit's own extensions (0.10.2's builtin ones and the official guides): only while no manifest of the game's
 # WuxianKit that marks them (its entries' builtin / official) is known (use_kit)
 KIT_EXTENSIONS = ("chat", "game", "route", "sense", "guide", "data", "tune", "gate", "codex", "guides")
@@ -170,10 +171,10 @@ def id_problem(value, where="id", taken=()):
         return problem("error", where, f"{value!r} is not an extension id",
                        "lowercase letters, digits and _, a letter first, at most 24 characters (voice, my_tool)")
     own = kit_extensions()
-    if value in own or value in NOT_IDS:
+    if value in own or value in NOT_IDS or value in rules()["extension.reserved"]:
         return problem("error", where, f"{value!r} is taken",
-                       "WuxianKit's own extensions (" + ", ".join(own) + ") and local, wb, wk, kit are "
-                       "reserved: choose another id")
+                       "WuxianKit's own extensions (" + ", ".join(own) + ") and local, wb, wk, kit, "
+                       + ", ".join(rules()["extension.reserved"]) + " are reserved: choose another id")
     if value in set(taken or ()):
         return problem("error", where, f"{value!r} is taken",
                        "an extension of WuxianKit in this game has that id (wk_kit_extensions lists them): choose "
@@ -272,9 +273,10 @@ def check_manifest(path, taken=()):
     if bad:
         out.append(bad)
     title = d.get("title") if d.get("title") is not None else eid
-    title = text_of(title, TITLE_MAX)
+    title = text_of(title, rules()["local.title.bytes"])
     if title is None:
-        out.append(problem("error", field("title"), "a title is some text of at most 48 bytes",
+        out.append(problem("error", field("title"), f"a title is some text of at most {rules()['local.title.bytes']} "
+                                                    "bytes",
                            "the name the player sees, such as \"声音\" (about 16 Chinese characters at most)"))
     version = d.get("version")
     if version is not None and not text_of(version, 32):
@@ -630,9 +632,10 @@ def check_apps(apps, where, out):
                                "无限工坊 declares the app for the extension (kit.app.declare); an agent starts it by its "
                                "prompt"))
             continue
-        title = text_of(a.get("title") if a.get("title") is not None else aid, TITLE_MAX)
+        most = rules()["app.title.bytes"]
+        title = text_of(a.get("title") if a.get("title") is not None else aid, most)
         if title is None:
-            out.append(problem("error", f"{at}.title", "a title is some text of at most 48 bytes", "\"语音搭子\""))
+            out.append(problem("error", f"{at}.title", f"a title is some text of at most {most} bytes", "\"语音搭子\""))
             continue
         if a.get("hear") is not None and (not isinstance(a["hear"], list)
                                           or not all(isinstance(h, str) and h.strip() for h in a["hear"])):
@@ -785,8 +788,9 @@ def check_controls(controls, where, out):
         return None
     example = ('["stop", {"cmd": "mute", "call": "mute", "args": {"on": true}}, '
                '{"cmd": "again", "label": "再说一遍", "call": "again"}]')
-    if not isinstance(controls, list) or len(controls) > CONTROLS_MOST:
-        out.append(problem("error", where, f"controls is a list of at most {CONTROLS_MOST}", example))
+    most = rules()["app.controls.max"]
+    if not isinstance(controls, list) or len(controls) > most:
+        out.append(problem("error", where, f"controls is a list of at most {most}", example))
         return None
     kept, seen = [], set()
     for i, c in enumerate(controls):
