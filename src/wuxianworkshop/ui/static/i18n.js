@@ -463,6 +463,7 @@ const EN = {
   '机密值误用': 'Secret value misused',
   '不收机密值': 'Takes no secret values',
   '受限时是机密值': 'Secret when restricted',
+  '机密值未检查': 'Secret value untested',
   '在线': 'Online',
   '离线': 'Offline',
   '等待游戏': 'Waiting for the game',
