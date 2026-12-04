@@ -169,6 +169,7 @@ class CompanionLoop:
         self.on_open_failed = None                   # the daemon's: (text) when the game did not answer an opening
         self.on_bye = None                           # the daemon's: (why) when the player ended the session
         self.on_game_gone = None                     # the daemon's: () when the game process exited or another runs
+        self.quiet_now = None                        # the daemon's: () -> the quiet topics now (daemon/quiet.py)
         self.always, self.idle = False, IDLE         # the daemon's settings: a session always; the addon's idle time
         self.by = ()                                 # ... and the titles of the apps that keep it always
         self.bell_file = state_dir() / "doorbell.json"
@@ -224,6 +225,7 @@ class CompanionLoop:
         self.comp.on_open_failed = self._on_open_failed
         self.comp.on_bye = self._on_bye
         self.comp.on_place = self._on_place
+        self.comp.quiet_now = self._quiet_now
         self.comp.settings(self.always, self.idle, self.by)
         self.comp.standby = stands_by(addons)
 
@@ -234,6 +236,9 @@ class CompanionLoop:
     def _on_bye(self, why):
         if self.on_bye is not None:
             self.on_bye(why)
+
+    def _quiet_now(self):
+        return self.quiet_now() if self.quiet_now is not None else None
 
     def link_settings(self, always, idle, by=()):
         """(any thread) the daemon's settings: a session always, or one the addon ends after idle s with nothing passing;

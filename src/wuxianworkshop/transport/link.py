@@ -75,6 +75,12 @@ rather than at ALWAYS_AGAIN, and otherwise says "here" (at most every BACK_EVERY
 backoff, so what waits there rings now. Openings the game did not answer in a row are counted (unanswered: the status
 says so from UNANSWERED_WARN on). Whether the addon stands by (standby) comes from outside (the daemon reads the installed WoWBridge's
 version); a HELLO with less than STANDBY says it does not (legacy, until the game process ends).
+Quiet topics (12-05): to an addon that stands by the companion also says "quiet <list> <ms>" (the event topics, whole
+or a prefix ending in "*", comma-separated, "-" for none, that need not ring the doorbell: they wait in the game for the
+next session; quiet_now() gives them, daemon/quiet.py) in every "here" packet, in the first packet of each session and
+in the next packet after the set changed. A set that narrowed (someone listens to a topic that was quiet) while no
+session is on goes at once, in a packet with a "here": any packet ends the doorbell's backoff, so what the game kept
+rings now. The addon forgets a set it did not hear again within half an hour (it comes every PRESENCE_EVERY s).
 """
 import os
 import re
@@ -124,7 +130,8 @@ UNANSWERED_WARN = 3             # openings the game did not answer in a row from
 BY_MOST = 2                     # titles of the apps that keep a session always that a WELCOME names (by=) ...
 BY_BYTES = 24                   # ... and the bytes of each, at most (UTF-8, cut at a character)
 APP_ID = f"{os.getpid():x}{int(time.time()) % 1000000:x}"   # this program run: a new one ends the session going on
-SAY = (b"ping", b"here", b"bye", b"rest", b"at", b"hold")   # commands that are not requests (no stamp, no session)
+SAY = (b"ping", b"here", b"bye", b"rest", b"at", b"hold", b"quiet")   # commands that are not requests (no stamp, no
+                                                                     # session)
 _POUR_HEAD = re.compile(rb"(\S{1,64}) (\d{1,6})/(\d{1,6})")
 _BY_DROP = re.compile(r"[\x00-\x1f\x7f;,|]")   # in a title of by=: the WELCOME's and the list's separators, the game's
                                               # escape character, control characters
@@ -403,6 +410,10 @@ class Companion(AgentCommands):
         self.rested = None            # (when, why) the last session ended
         self.place = None             # (x, y, physical width, height): where the addon's frame is, as its HELLO said
         self.on_place = None          # (x, y, pw, ph) -> None: a HELLO said where the frame is
+        self.quiet_now = None         # () -> the quiet topics now (a tuple), or None: none said (the daemon's, quiet.py)
+        self.quiet = None             # the quiet topics as last asked
+        self.quiet_told = None        # ... as the game was last told in this game process (None: not yet)
+        self.quiet_due = False        # the next packet says them: a session began, or they changed
 
     def note(self, text, echo=True):
         self.events.append((round(self.clock(), 3), text))
@@ -424,6 +435,7 @@ class Companion(AgentCommands):
         self.legacy, self.session, self.opening, self.stamped, self.link_up = False, False, None, None, False
         self.said_here = False                      # "here" once at the start of each game process (also in a session)
         self.unanswered, self.back_said = 0, None
+        self.quiet_told, self.quiet_due = None, True    # the quiet topics: this process has not heard them
         self.floor = 1                              # slots below were written by an earlier program in this process
         return len([r for r in stale if r[0] != MB.WELCOME])
 
@@ -495,6 +507,7 @@ class Companion(AgentCommands):
             if self.resting is not None and 0 <= now - self.resting < REST_SETTLE:
                 return                              # the last frames before the addon read the rest
             self.session, self.unanswered = True, 0     # the doorbell: the addon has something to send
+            self.quiet_due = True                       # the session's first packet says the quiet topics
             self.note("the doorbell: a frame while standing by, a session")
         self.stats["frames"] += 1
         self.last_frame = now
@@ -667,12 +680,18 @@ class Companion(AgentCommands):
         self._drop_oversized()
         stamp = self._stamp(now)
         records, size = [stamp], MB.HEAD.size + 4 + 3 + len(stamp[1])
+        self.quiet_due = True                       # the first packet of a session says the quiet topics
+        quiet = self._quiet_record(now)
+        if quiet is not None:
+            records.append(quiet)
+            size += 3 + len(quiet[1])
         while self.outbox and size + 3 + len(self.outbox[0][1]) <= MB.MAX_PACKET:
             size += 3 + len(self.outbox[0][1])
             records.append(self.outbox.pop(0))
         slot = self._direct(records, now)
         if slot is None:                            # no slot to write (full, or a file held open)
-            self.outbox = records[1:] + self.outbox
+            self.outbox = [r for r in records[1:] if not self._quiet(r)] + self.outbox
+            self.quiet_due = True
             self._open_failed(now, "the mailbox could not be written")
             return False
         self.session, self.opening, self.open_slot, self.stamped = True, now, slot, (slot, now)
@@ -718,11 +737,68 @@ class Companion(AgentCommands):
                     self.note(f"could not keep the frame's place: {e!r}")
 
     def present(self):
-        """ "here": this program runs (at its start, and every PRESENCE_EVERY s while there is no session)"""
+        """ "here": this program runs (at its start, and every PRESENCE_EVERY s while there is no session), with the
+        quiet topics (the addon forgets a set it does not hear again)"""
         now = self.clock()
         if self.standing_by() and self.slot is not None and not self.full:
-            self._direct([(MB.COMMAND, f"here {int(now * 1000)} {APP_ID}".encode())], now)
+            self.quiet_due = True
+            quiet = self._quiet_record(now)
+            here = (MB.COMMAND, f"here {int(now * 1000)} {APP_ID}".encode())
+            if self._direct([here] + ([quiet] if quiet is not None else []), now) is None:
+                self.quiet_due = True               # not written: the next packet says them
             self.said_here = True
+
+    # --- quiet topics ------------------------------------------------------------------------------------------------
+
+    @staticmethod
+    def _quiet(record):
+        """whether a record is a "quiet" one (said as the set is when it goes: never sent again as it was)"""
+        return record[0] == MB.COMMAND and record[1].startswith(b"quiet ")
+
+    def _quiet_ask(self):
+        """the quiet topics now (kept in self.quiet), or None when nobody says them (no quiet_now: nothing is said)"""
+        if self.quiet_now is None:
+            return None
+        try:
+            q = self.quiet_now()
+        except Exception as e:                      # the daemon's set must not stop the link: the last one holds
+            self.note(f"the quiet topics could not be read: {e!r}")
+            return self.quiet
+        if q is None:
+            return None
+        self.quiet = tuple(q)
+        return self.quiet
+
+    def _quiet_record(self, now):
+        """the "quiet" record for a packet going now when one is due (a session began, the set changed, a "here"),
+        else None; taking it counts as telling the game (a packet that could not be written makes it due again)"""
+        if not self.quiet_due or not self.standing_by():
+            return None
+        q = self._quiet_ask()
+        if q is None:
+            return None
+        self.quiet_due, self.quiet_told = False, q
+        return (MB.COMMAND, f"quiet {','.join(q) or '-'} {int(now * 1000)}".encode())
+
+    def _quiet_poll(self, now):
+        """the quiet topics asked again each round: changed, the next packet says them; narrowed (someone listens to a
+        topic the game holds back) while no session is on, a "here" says them at once, so what the game keeps of them
+        rings now rather than with the next session"""
+        if not self.standing_by():
+            return
+        before = self.quiet
+        q = self._quiet_ask()
+        if q is None:
+            return
+        if q != before:
+            self.quiet_due = True
+        told = self.quiet_told
+        if told is None or not set(told) - set(q):
+            return
+        if self.session or self.opening is not None or self.slot is None or self.full:
+            return                                  # a session going on or opening hears it with its next packet
+        self.note(f"quiet topics narrowed to {','.join(q) or '-'} while standing by: said now")
+        self.present()
 
     def window_back(self, why):
         """the game window can be seen again (restored, the frame's place uncovered): with a session always wanted one
@@ -758,6 +834,7 @@ class Companion(AgentCommands):
                 and now - self.stamped[1] < OPEN_WAIT:
             self.link_up, self.up_told = False, None
             self.opening, self.open_slot = self.stamped[1], self.stamped[0]
+            self.quiet_due = True
             self.note(f"BYE ({why}) before the addon read slot {self.stamped[0]}: that opens the next session")
             return
         self._session_over(now, {"idle": "the addon's idle time", "rest": "ended in the app",
@@ -1112,6 +1189,9 @@ class Companion(AgentCommands):
             if kind == MB.COMMAND and data.startswith(b"ping "):
                 self.pings.pop(data[5:].decode("ascii", "replace"), None)
                 continue
+            if self._quiet((kind, data)):
+                self.quiet_due = True               # not as it was: the next packet says the set as it is now
+                continue
             out.append((kind, data))
         return out
 
@@ -1197,6 +1277,7 @@ class Companion(AgentCommands):
             self.link_up, self.up_told = False, None
             self.note(f"link down: no frame for {self.down_after:.0f} s (covered, minimized, a loading screen, or the addon is off)")
         self._check_watch(now)
+        self._quiet_poll(now)
         self._stand_by(now)
         s = self.sessions.get(self.current)
         if self.slot is None or s is None or not s.welcomed:
@@ -1246,6 +1327,10 @@ class Companion(AgentCommands):
             self.pings[str(self.ping_id)] = now
             self.command(f"ping {self.ping_id}")
         records, size, asked, said = [], MB.HEAD.size + 4, [], []
+        quiet = self._quiet_record(now)             # first in the packet: it is small, and the first of a session
+        if quiet is not None:
+            records.append(quiet)
+            size += 3 + len(quiet[1])
         for msg, bits in asks:
             rec = (MB.PARTS, f"{msg}:{bits}".encode())
             if size + 3 + len(rec[1]) <= MB.MAX_PACKET:
@@ -1273,7 +1358,8 @@ class Companion(AgentCommands):
         try:
             n = MB.write_slot(self.addons, self.slot, s.sid, s.ack, records)
         except OSError as e:                        # held open past atomic_write's retries: the records wait for the next
-            self.outbox = [r for r in records if r[0] not in (MB.HEARTBEAT, MB.PARTS)] + self.outbox
+            self.outbox = [r for r in records if r[0] not in (MB.HEARTBEAT, MB.PARTS) and not self._quiet(r)]                 + self.outbox
+            self.quiet_due = self.quiet_due or quiet is not None
             self.last_packet = now
             self.note(f"could not write mailbox slot {self.slot} ({e}): its records wait for the next packet")
             return
@@ -1419,6 +1505,8 @@ class Companion(AgentCommands):
         rtts = sorted(self.rtts)
         return dict(
             stats=self.stats, events=list(self.events),
+            quiet=dict(now=list(self.quiet) if self.quiet is not None else None,
+                       told=list(self.quiet_told) if self.quiet_told is not None else None),
             ping=dict(n=len(rtts), min=rtts[0] if rtts else None, avg=round(sum(rtts) / len(rtts), 3) if rtts else None,
                       p50=rtts[len(rtts) // 2] if rtts else None, p95=rtts[int(0.95 * (len(rtts) - 1))] if rtts else None,
                       max=rtts[-1] if rtts else None, all=rtts),
