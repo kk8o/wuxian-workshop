@@ -507,6 +507,12 @@ class Reports(Case):
         self.assertTrue(await self.until(lambda: len(self.told()) == 3))
         self.assertEqual([(r["key"], r["done"]) for r in self.told()], [("a", 1), ("a", 4), ("b", 9)])
 
+    async def test_cursors_of_apps_no_longer_declared_go(self):
+        self.drive.kept["cursors"] = {"fx": {"cocreate": 4, "old": 9}, "fy": {"gone": 1}, "fz": {"kept": 2}}
+        await self.drive.declared({"fx": {"cocreate"}, "fy": set()})            # fz is off: not looked at
+        self.assertEqual(self.drive.kept["cursors"], {"fx": {"cocreate": 4}, "fz": {"kept": 2}})
+        self.assertEqual(self.kept()["cursors"], {"fx": {"cocreate": 4}, "fz": {"kept": 2}})
+
     async def test_progress_is_paced_while_standing_by(self):
         """standing by, run after run of a key waits RUN_EVERY after the app's last such one, the newest of each key;
         a state that changed (a first run, done) goes at once and wakes the sender"""

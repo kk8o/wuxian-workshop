@@ -256,6 +256,20 @@ class Drive:
             if self.stopping.get(a.app) is asyncio.current_task():
                 del self.stopping[a.app]
 
+    async def declared(self, apps):
+        """the apps each enabled extension declares now ({eid: {app}}): a cursor of one that declares an app no more
+        goes (the file kept every app ever driven)"""
+        changed = False
+        for eid, have in apps.items():
+            marks = self.kept["cursors"].get(eid)
+            for app in [a for a in marks or {} if a not in have and a not in self.apps]:
+                del marks[app]
+                changed = True
+            if marks == {}:
+                del self.kept["cursors"][eid]
+        if changed:
+            await self.save()
+
     def forget(self, eid):
         """an extension was removed: where its apps' wakes got and its reports not sent are kept no longer"""
         had = self.kept["cursors"].pop(eid, None), self.kept["reports"].pop(eid, None)

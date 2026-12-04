@@ -2063,13 +2063,19 @@ class Service:
             fut.cancel()
             raise
 
-    async def drive_sync(self, event=None):
+    async def drive_sync(self, event=None, want=None):
         """the drive told which apps to drive now: those of driver "local" whose extension's process runs
         (Host.driven), none while the game's WuxianKit is too old. event: "ready" after a kit.ready, "up" when the
-        link is back or the apps were declared anew (the drive's tasks try again at once, and its kept reports go)"""
+        link is back or the apps were declared anew (the drive's tasks try again at once, and its kept reports go).
+        want: a round's declarations (app -> (extension, declaration)): the drive keeps cursors of those only"""
         try:
             wanted = {} if self.kit_outdated() else await asyncio.to_thread(self.local.driven)
             self.drive.sync(wanted, event)
+            if want is not None:
+                apps = {}
+                for app, (eid, _) in want.items():
+                    apps.setdefault(eid, set()).add(app)
+                await self.drive.declared(apps)
         except Exception as e:                # a bug: said, and the daemon goes on
             self.journal.add("INFO", f"local extensions: the apps their programs drive could not be told: {e!r}")
 
@@ -2286,7 +2292,7 @@ class Service:
                     for app in agreed:
                         self.app_checked[app] = (session, revision)
                 await self.apps_running(rows, want, ready)
-                await self.drive_sync("ready" if ready else "up")
+                await self.drive_sync("ready" if ready else "up", want)
                 if read:
                     self.reconciled_in(session)
         except Exception as e:                # a bug: said, and the daemon goes on
@@ -2426,7 +2432,7 @@ class Service:
         await self.holders_from(rows, want)
         await self.stop_undriven(rows, want)
         await self.apps_running(rows, want, ready)
-        await self.drive_sync("ready" if ready else "up")
+        await self.drive_sync("ready" if ready else "up", want)
         return True
 
     def reconciled_in(self, session):
@@ -2455,6 +2461,8 @@ class Service:
         whose titles stand in for a row without one"""
         self.apps_seen = (self.ui_session(), copy.deepcopy(rows))
         live = set()
+        for app in [a for a in self.app_titles if a not in (want or {}) and all(r["id"] != a for r in rows)]:
+            del self.app_titles[app]          # (an app the game has no more: its title went with it)
         for row in rows:
             app = row["id"]
             title = row.get("title")

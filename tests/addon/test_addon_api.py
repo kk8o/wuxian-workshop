@@ -1362,6 +1362,21 @@ class KitTools(unittest.TestCase):
                 asyncio.run(call)
         self.assertEqual(starts, [False, True])
 
+    def test_a_declaration_it_cannot_read_is_not_listed(self):
+        """a capability this module cannot read (args a list) is no tool, and wk_docs says so under Not listed"""
+        from wuxianworkshop.mcp import kit
+
+        m = self.manifest()
+        m["extensions"].append({"id": "odd", "title": "Odd", "addon": "Odd", "state": "on", "capabilities": [
+            {"id": "odd.bad", "kind": "see", "title": "Bad", "args": ["x"]},
+            {"id": "odd.good", "kind": "see", "title": "Good", "args": {}}]})
+        tools = kit.KitTools(self.backend(m), store=False)
+        names = self.settled(tools)
+        self.assertIn("wk_odd_good", names)
+        self.assertNotIn("wk_odd_bad", names)
+        self.assertIn(("`odd.bad` of the game's extension `odd`", "this 无限工坊 cannot read its declaration"),
+                      tools.unlisted())
+
     def test_the_stdio_backend_says_the_link(self):
         """HttpBackend.link_word: the state the daemon's last status said, asked again in the background (passively)
         when older than WORD_FRESH or after a call that did not get through; the watch waits AWAY_IDLE on it"""

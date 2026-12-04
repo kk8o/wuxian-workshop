@@ -692,6 +692,17 @@ def load_cached(path):
 SAVED = {}                                  # path -> the revision written there last by this process
 
 
+def unread(cap, ext, where):
+    """a table row for a capability whose declaration this module cannot read: no tool, listed under Not listed"""
+    cid = str(cap.get("id"))
+    try:
+        name = tool_name(cid)
+    except Exception:
+        name = PREFIX + re.sub(r"[^a-z0-9_]", "_", cid.lower())
+    return (dict(tool=name, cap=cid, where=where, ext=ext.get("id"), kind=cap.get("kind"), title=None, doc=None, args={},
+                 state="on", problem="this 无限工坊 cannot read its declaration"), cap, ext, None)
+
+
 def save_cached(path, manifest):
     """whether it was kept. The same revision is not written again (each view of each session took it: 56 KB on the
     loop each time)"""
@@ -939,8 +950,9 @@ class KitTools:
                                title=text(cap.get("title")), doc=text(cap.get("doc")), args=dict(cap.get("args") or {}),
                                state="on", proposes=bool(cap.get("proposes")))
                     made.append((row, cap, ext, schema(cap)))
-                except Exception as e:                       # a declaration this module cannot read
+                except Exception as e:                       # a declaration this module cannot read: Not listed
                     logger.debug(f"WuxianKit's {cap.get('id')} left out: {e!r}")
+                    made.append(unread(cap, ext, "game"))
         for ext in local_exts.values():
             state = self.state_of(ext["id"])
             for cap in local_caps(ext):
@@ -949,8 +961,9 @@ class KitTools:
                                title=text(cap.get("title")), doc=text(cap.get("doc")), args=dict(cap.get("args") or {}),
                                state=state, timeout=cap.get("timeout"))
                     made.append((row, cap, ext, schema(dict(cap, proposes=False))))
-                except Exception as e:                       # a declaration this module cannot read
+                except Exception as e:                       # a declaration this module cannot read: Not listed
                     logger.debug(f"local {cap.get('id')} left out: {e!r}")
+                    made.append(unread(cap, ext, "local"))
 
         # a name is one row's or nobody's: never one row hiding another
         own = {t.name for t in META}
@@ -963,6 +976,8 @@ class KitTools:
         for row, *_ in made:
             name, local = row["tool"], row["where"] == "local"
             caps = same[(row["where"], name)]
+            if "problem" in row:                           # (not read: its own reason)
+                continue
             if local and row["ext"] in local_problems:
                 row["problem"] = local_problems[row["ext"]]
             elif len(name) > MAX_TOOL:
