@@ -69,7 +69,7 @@ from mcp_types import (CallToolResult, GetPromptResult, Prompt, PromptArgument, 
 
 from .changes import ListChanges
 from ..daemon.api import ApiError
-from ..daemon.kitcache import SHARED  # noqa: F401  (backends read it as kit.SHARED)
+from ..daemon.kitcache import KIT_CALL_MS, KIT_LONG_MS, SHARED  # noqa: F401  (backends read SHARED as kit.SHARED)
 from ..extensions import installed as folder_holds, listed_folders
 from ..local.wakes import AWAY_IDLE, AWAY_TRIES
 from ..local.validate import rules
@@ -85,14 +85,17 @@ RECHECK, AWAY = 600, 30                     # seconds: ask the game for the revi
 # takes a slot of the game's mailbox), AWAY_IDLE (900 s), as local/drive.py waits
 FIRST_WAIT = 8                              # seconds a list waits for the first answer when nothing is known yet
 GONE = re.compile(r"WuxianKit has no ")     # a call's failure that says WuxianKit (or that capability) is not running
-ASK_EVERY = 15                              # seconds wk_wait waits for an event before it asks the game itself
+# seconds wk_wait waits for an event before it asks the game itself (a kit.proposal event may have been dropped).
+# Not while the link stands by: each ask opens a session, and the event rings the doorbell anyway (12-05: 15 s asks
+# kept the link open through every wait)
+ASK_EVERY = 60
 POLL = 10                                   # seconds between the watch's asks when it may not wait for events
 # the calls of the watch: in the background, so they never start the daemon (a daemon the player quit stays quit; a
 # client's own call starts one, as before). HttpBackend reads it
 PASSIVE = contextvars.ContextVar("wuxian_kit_passive", default=False)
 # read by this module, or called by the daemon alone (kit.local.set: the extensions added here, for WuxianKit's
 # window): not tools
-INTERNAL = {"kit.manifest", "kit.revision", "kit.capabilities", "kit.local.set", "kit.app.report"}   # the daemon's own
+INTERNAL = {"kit.manifest", "kit.revision", "kit.capabilities", "kit.local.set", "kit.local.sync", "kit.app.report"}   # the daemon's own
 FINAL = {"done", "failed", "declined", "expired", "undone"}
 MAX_DOC, MAX_SKILLS = 64 * 1024, 20
 READ_ONLY = ToolAnnotations(read_only_hint=True, idempotent_hint=True)
@@ -880,12 +883,17 @@ class KitTools:
                 if isinstance(e, dict) and isinstance(e.get("id"), str)}
         self.tabulate(manifest, exts, self.local_exts)     # the local ones again: their docs name the game's tools
         self.kept = kept and manifest is not None
-        used = getattr(self.backend, "kit_manifest_used", None)     # (the daemon: its rules and quiet topics)
-        if callable(used):
-            try:
+        # WuxianKit's rules (I2) for this process: the daemon takes its quiet topics too; a stdio server the rules only.
+        # (Looked up on the class: a stand-in backend's __getattr__ answers every name)
+        used = self.backend.kit_manifest_used if hasattr(type(self.backend), "kit_manifest_used") else None
+        try:
+            if used is not None:
                 used(manifest)
-            except Exception as e:                         # never the view's failure
-                logger.debug(f"the manifest's rules not taken: {e!r}")
+            elif manifest is not None:
+                from ..local.manifest import use_kit
+                use_kit(manifest)
+        except Exception as e:                             # never the view's failure
+            logger.debug(f"the manifest's rules not taken: {e!r}")
         if save and self.store is not False:
             if manifest is not None and manifest.get("revision"):
                 self.kept = save_cached(self.path(), manifest)
@@ -1007,7 +1015,7 @@ class KitTools:
                 out.append((f"`{row['cap']}` of {whose} `{row['ext']}`", row["problem"]))
         return out
 
-    async def kit(self, name, args=None, timeout_ms=20000):
+    async def kit(self, name, args=None, timeout_ms=KIT_CALL_MS):
         cached = name in ("kit.revision", "kit.manifest")    # (the daemon's kit cache answers these: no most)
         answer = await self.backend.call_exposed(ADDON, name, args, timeout_ms,
                                                  **({} if cached else {"most": ANSWER_MOST}))
@@ -1059,7 +1067,7 @@ class KitTools:
                 return self.use(from_capabilities(caps) if isinstance(caps, list) else None, save=True)
             return self.use(None, save=True)               # not running: disabled, or a restart away
         try:
-            answer = await self.kit("kit.revision", None, 15000)
+            answer = await self.kit("kit.revision", None, KIT_CALL_MS)
         except ApiError as e:
             if e.code != "call_failed" or exposed is not None:
                 raise
@@ -1074,7 +1082,7 @@ class KitTools:
         if not isinstance(revision, str):
             raise ValueError(f"kit.revision answered {answer!r:.100}")
         if not self.manifest or revision != self.manifest.get("revision"):
-            manifest = await self.kit("kit.manifest", None, 30000)       # failing: as the game away, not an older one
+            manifest = await self.kit("kit.manifest", None, KIT_LONG_MS)       # failing: as the game away, not an older one
             if not isinstance(manifest, dict) or not isinstance(manifest.get("extensions"), list):
                 raise ValueError("kit.manifest answered no manifest")
             self.use(manifest, save=True)
@@ -1708,11 +1716,16 @@ class KitTools:
         return "\n".join(lines).strip() + "\n"
 
     async def wait(self, proposal, seconds=120):
+        """the proposal once it ran, was declined or expired (FINAL), or as it is when the time is up (timeout). It
+        waits for kit.proposal events; with none for ASK_EVERY s it asks the game (not while the link stands by), and
+        at once when the UI session changed (a reload drops the proposals that have not run). One the game no longer
+        has: state "gone", final"""
         if not isinstance(proposal, int) or isinstance(proposal, bool):
             raise ToolError("proposal: the id a Send or Change tool answered with")
         seconds = max(0.0, min(float(seconds if isinstance(seconds, (int, float)) else 120), 600.0))
         try:
-            mark = (await self.backend.addon_events(ADDON, "kit.proposal", -1, 1, 0) or {}).get("next", -1)
+            first = await self.backend.addon_events(ADDON, "kit.proposal", -1, 1, 0) or {}
+            mark, session = first.get("next", -1), first.get("session")
             try:
                 now = await self.kit("kit.proposal", {"id": proposal})
             except ApiError as e:
@@ -1735,7 +1748,11 @@ class KitTools:
             except ApiError as e:
                 raise ToolError(f"{e.code}: {brief_error(e.message)}") from None
             mark = answer.get("next", mark)
-            mine = [e.get("data") or {} for e in answer.get("events") or [] if (e.get("data") or {}).get("id") == proposal]
+            said = answer.get("session")
+            reloaded = said is not None and session is not None and said != session
+            session = said if said is not None else session
+            events = answer.get("events") or []
+            mine = [e.get("data") or {} for e in events if (e.get("data") or {}).get("id") == proposal]
             if mine:
                 now = dict(now, **mine[-1])
                 if now.get("state") in FINAL:
@@ -1744,17 +1761,20 @@ class KitTools:
                     except ApiError:
                         full = None
                     return full if isinstance(full, dict) and full.get("state") in FINAL else now
-            else:                                          # none of it: an event may have been dropped, ask the game
-                try:
+            elif reloaded or not events and not self.standing_by():
+                try:                                       # an event may have been dropped: ask the game
                     fresh = await self.kit("kit.proposal", {"id": proposal})
                 except ApiError:
-                    fresh = None
-                if isinstance(fresh, dict) and fresh.get("state"):
-                    now = fresh
-                    if now["state"] in FINAL:
-                        return now
-                if time.monotonic() - t0 < 0.5:            # nothing came, at once: do not spin
-                    await asyncio.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
+                    pass
+                else:
+                    if not isinstance(fresh, dict):
+                        return dict(now, state="gone", note="the game no longer has it: a UI reload drops proposals "
+                                                             "that have not run. Propose it again only if the "
+                                                             "player still wants it.")
+                    if fresh.get("state"):
+                        now = fresh
+            if not events and now.get("state") not in FINAL and time.monotonic() - t0 < 0.5:
+                await asyncio.sleep(min(1.0, max(0.0, deadline - time.monotonic())))   # nothing came at once: no spin
         return now
 
     async def ran(self, proposal):
@@ -1781,7 +1801,7 @@ class KitTools:
             raise ToolError("steps: at least one {cap, args}")
         body = {"steps": steps, **{k: a[k] for k in ("title", "ttl", "after") if a.get(k) is not None}}
         try:
-            return await self.kit("kit.propose", body, 30000)
+            return await self.kit("kit.propose", body, KIT_LONG_MS)
         except ApiError as e:
             raise ToolError(f"{e.code}: {brief_error(e.message)}") from None
 
@@ -1824,7 +1844,7 @@ class KitTools:
                             f"{name} is not available now: its extension may be off, or the game is away. Call wk_docs "
                             "to see the extensions that are on, and status to check the link.")
         try:
-            answer = await self.backend.call_exposed(ADDON, cap, arguments, 30000, most=ANSWER_MOST)
+            answer = await self.backend.call_exposed(ADDON, cap, arguments, KIT_LONG_MS, most=ANSWER_MOST)
         except ApiError as e:
             if e.code == "call_failed" and GONE.search(e.message or ""):    # WuxianKit (or this capability) is gone
                 self.stale = True

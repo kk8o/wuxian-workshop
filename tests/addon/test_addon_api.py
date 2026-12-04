@@ -1362,6 +1362,43 @@ class KitTools(unittest.TestCase):
                 asyncio.run(call)
         self.assertEqual(starts, [False, True])
 
+    def test_the_stdio_backend_says_the_link(self):
+        """HttpBackend.link_word: the state the daemon's last status said, asked again in the background (passively)
+        when older than WORD_FRESH or after a call that did not get through; the watch waits AWAY_IDLE on it"""
+        from wuxianworkshop.mcp import kit
+        from wuxianworkshop.mcp.server import HttpBackend
+
+        asked = []
+
+        class Client:
+            state = "standby"
+
+            def status(self):
+                asked.append(kit.PASSIVE.get())
+                return {"link": {"state": self.state}}
+
+            def call_exposed(self, *a):
+                raise ApiError(409, "link_down", "no frames come from the game")
+        backend = HttpBackend(Client())
+
+        async def go():
+            self.assertIsNone(backend.link_word())              # none yet: asked in the background
+            await asyncio.sleep(0.05)
+            self.assertEqual(backend.link_word(), "standby")
+            tools = kit.KitTools(backend, store=False)
+            self.assertTrue(tools.standing_by())
+            tools.away, tools.misses = True, kit.AWAY_TRIES
+            self.assertEqual(tools.recheck(), kit.AWAY_IDLE)
+            Client.state = "online"
+            with self.assertRaises(ApiError):
+                await backend.call_exposed("WuxianKit", "kit.revision")
+            backend.link_word()
+            await asyncio.sleep(0.05)
+            self.assertEqual(backend.link_word(), "online")
+            self.assertEqual(tools.recheck(), kit.AWAY)
+        asyncio.run(go())
+        self.assertEqual(asked, [True, True])
+
     def test_wait_and_propose(self):
         from wuxianworkshop.mcp import kit
 
@@ -1395,6 +1432,41 @@ class KitTools(unittest.TestCase):
             {"cap": "tune.cvar.set", "args": {"name": "a", "value": 1}},
             {"cap": "chat.send", "args": {"channel": "party", "text": "hi"}}], "title": "Raid setup"}))
         self.assertEqual(r.structured_content["id"], 8)
+
+    def test_wait_hears_a_reload_and_stands_by(self):
+        """wk_wait: another UI session in addon_events' answer asks the game at once, and a proposal it no longer has
+        is "gone" (final); while the link stands by the game is not asked, the events only waited for"""
+        from wuxianworkshop.mcp import kit
+
+        backend = self.backend(self.manifest())
+        tools = kit.KitTools(backend, store=False)
+        sessions, reads, real = iter([4, 4, 5] + [5] * 50), [], backend.call_exposed
+
+        async def addon_events(addon=None, topic=None, since=0, limit=100, wait=0):
+            if topic != "kit.proposal":                                  # (the watch's)
+                return {"events": [], "next": 50}
+            return {"events": [], "next": 50, "session": next(sessions)}
+
+        async def dropped(addon, name, args=None, timeout_ms=10000, most=None):
+            if name != "kit.proposal":
+                return await real(addon, name, args, timeout_ms)
+            reads.append(name)
+            return {"ok": True, "result": dict(backend.proposal) if len(reads) == 1 else None}
+        backend.addon_events, backend.call_exposed = addon_events, dropped
+        word = ["standby"]
+        backend.link_word = lambda: word[0]
+        with mock.patch.object(kit, "ASK_EVERY", 0.05):
+            gone = asyncio.run(tools.call("wk_wait", {"proposal": 7, "seconds": 30})).structured_content
+        self.assertEqual((gone["state"], len(reads)), ("gone", 2))       # the first read, then the reload's
+        sessions, reads[:] = iter([4] * 50), []
+        with mock.patch.object(kit, "ASK_EVERY", 0.05):                  # standing by: no ask while it waits
+            late = asyncio.run(tools.call("wk_wait", {"proposal": 7, "seconds": 0.5})).structured_content
+        self.assertEqual((late["state"], late["timeout"], len(reads)), ("pending", True, 1))
+        word[0], reads[:] = "online", []
+        backend.call_exposed = real
+        with mock.patch.object(kit, "ASK_EVERY", 0.05):                  # online: asked after a wait with no event
+            late = asyncio.run(tools.call("wk_wait", {"proposal": 7, "seconds": 1.5})).structured_content
+        self.assertGreater(len([c for c in backend.calls if c[0] == "kit.proposal"]), 1)
 
 
 @unittest.skipIf(lupa is None, "lupa (Lua 5.1 for Python) is not installed")
