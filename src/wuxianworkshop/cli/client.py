@@ -47,11 +47,11 @@ class DaemonClient:
         self.base = info.get("url", f"http://127.0.0.1:{info['port']}/").rstrip("/")
         self.token = info["token"]
 
-    def request(self, method, path, body=None, params=None, timeout=None, raw=False):
+    def request(self, method, path, body=None, params=None, timeout=None, raw=False, headers=None):
         """one request; the JSON answer as a dict (bytes with raw=True), ApiError for an error answer"""
         url = self.base + path + ("?" + urllib.parse.urlencode(params) if params else "")
         data = json.dumps(body).encode("utf-8") if body is not None else None
-        headers = {"Authorization": f"Bearer {self.token}", "Accept": "application/json"}
+        headers = {"Authorization": f"Bearer {self.token}", "Accept": "application/json", **(headers or {})}
         if data is not None:
             headers["Content-Type"] = "application/json"
         req = urllib.request.Request(url, data=data, method=method, headers=headers)
@@ -245,6 +245,23 @@ class DaemonClient:
 
     def extension_logs(self, id, since=0, limit=200):
         return self.get("/api/local/logs", id=id, since=since, limit=limit)
+
+    def kit_table(self, etag=None, refresh=False):
+        """the daemon's shared WuxianKit table (mcp/kit_shared.py); None while it is still `etag` (304). refresh: the
+        daemon's view asks the game first"""
+        try:
+            return self.request("GET", "/api/kit/table", params={"refresh": 1} if refresh else None,
+                                headers={"If-None-Match": f'"{etag}"'} if etag else None)
+        except ApiError as e:
+            if e.status == 304:
+                return None
+            raise
+
+    def kit_docs(self, extension=None, skill=None, arguments=None):
+        return self.post("/api/kit/docs", extension=extension, skill=skill, arguments=arguments)
+
+    def kit_prompt(self, name, arguments=None):
+        return self.post("/api/kit/prompt", name=name, arguments=arguments)
 
     def local_manifest(self):
         return self.get("/api/local/manifest")

@@ -54,7 +54,9 @@ folder has none, or the App removes it (forget_cached; a session that kept it se
 extension says where it comes from: verified when the extension catalog, as the App last read it, lists its addon.
 The parts with no lifecycle are modules of their own: kit_table.py (the table, pure: its rows, tools and naming rules),
 kit_docs.py (wk_docs and the resources, rendered from a table), kit_skills.py (the skills: the one front matter parser,
-what local extensions add). This module keeps the view: the asks, the watch, the calls, wk_wait / wk_propose, attach."""
+what local extensions add). This module keeps the view: the asks, the watch, the calls, wk_wait / wk_propose, attach.
+A stdio server makes no table of its own: it takes the daemon's (kit_shared.py), and falls back to this view only with a
+daemon from before that."""
 import asyncio
 import contextvars
 import json
@@ -204,8 +206,16 @@ class KitTools:
                 if isinstance(e, dict) and isinstance(e.get("id"), str)}
         self.tabulate(manifest, exts, self.local_exts)     # the local ones again: their docs name the game's tools
         self.kept = kept and manifest is not None
-        # WuxianKit's rules (I2) for this process: the daemon takes its quiet topics too; a stdio server the rules only.
-        # (Looked up on the class: a stand-in backend's __getattr__ answers every name)
+        self.take_rules(manifest)
+        if save and self.store is not False:
+            if manifest is not None and manifest.get("revision"):
+                self.kept = save_cached(self.path(), manifest)
+            else:
+                forget_cached(self.path())
+
+    def take_rules(self, manifest):
+        """WuxianKit's rules (I2) for this process: the daemon takes its quiet topics too; a stdio server the rules only.
+        (Looked up on the class: a stand-in backend's __getattr__ answers every name)"""
         used = self.backend.kit_manifest_used if hasattr(type(self.backend), "kit_manifest_used") else None
         try:
             if used is not None:
@@ -215,11 +225,6 @@ class KitTools:
                 use_kit(manifest)
         except Exception as e:                             # never the view's failure
             logger.debug(f"the manifest's rules not taken: {e!r}")
-        if save and self.store is not False:
-            if manifest is not None and manifest.get("revision"):
-                self.kept = save_cached(self.path(), manifest)
-            else:
-                forget_cached(self.path())
 
     def use_local(self, manifest):
         """the local extensions in force (local_manifest's answer; one this module cannot read: none), and the table
@@ -830,11 +835,11 @@ async def optional(what, coro, empty):
         return empty
 
 
-def attach(mcp, backend, store=None, wait=300, changes=None):
+def attach(mcp, backend, store=None, wait=300, changes=None, view=None):
     """mcp lists and calls WuxianKit's tools, resources and prompts beside its own (wait: as KitTools'; changes: the
-    server's ListChanges, which tells the handshake-era clients too). WuxianKit is optional: its part never breaks the
-    App's own lists"""
-    kit = KitTools(backend, store, notify=lambda: tell_changed(mcp, changes), wait=wait)
+    server's ListChanges, which tells the handshake-era clients too; view: the class of the view, KitTools by default,
+    kit_shared.SharedKitTools for a stdio server). WuxianKit is optional: its part never breaks the App's own lists"""
+    kit = (view or KitTools)(backend, store, notify=lambda: tell_changed(mcp, changes), wait=wait)
     own_tools, own_call = mcp.list_tools, mcp.call_tool
     own_resources, own_read = mcp.list_resources, mcp.read_resource
     own_prompts, own_prompt = mcp.list_prompts, mcp.get_prompt

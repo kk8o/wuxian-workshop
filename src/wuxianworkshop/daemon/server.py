@@ -592,6 +592,25 @@ def make_app(service, access, handle, mcp=None):
         return service.mcp_report(await body_of(request))
 
     @api
+    async def kit_table(request):
+        """the shared WuxianKit table (mcp/kit_shared.py): 304 while If-None-Match names its etag"""
+        etag = (request.headers.get("if-none-match") or "").strip().removeprefix("W/").strip('"') or None
+        wire = await service.access.kit_table(etag, request.query_params.get("refresh") in ("1", "true"))
+        if wire is None:
+            return Response(status_code=304, headers={"ETag": f'"{etag}"'})
+        return JSONResponse(wire, headers={"ETag": f'"{wire["etag"]}"'})
+
+    @api
+    async def kit_docs_(request):
+        b = await body_of(request)
+        return await service.access.kit_docs(b.get("extension"), b.get("skill"), b.get("arguments"))
+
+    @api
+    async def kit_prompt(request):
+        b = await body_of(request)
+        return await service.access.kit_prompt(b.get("name"), b.get("arguments"))
+
+    @api
     async def local_(request):
         return await service.local_extensions()
 
@@ -738,6 +757,9 @@ def make_app(service, access, handle, mcp=None):
         Route("/api/extensions", extensions_, methods=["GET", "POST"]),
         Route("/api/agent_access", agent_access, methods=["GET"]),
         Route("/api/kit/apps", kit_apps, methods=["GET"]),
+        Route("/api/kit/table", kit_table, methods=["GET"]),
+        Route("/api/kit/docs", kit_docs_, methods=["POST"]),
+        Route("/api/kit/prompt", kit_prompt, methods=["POST"]),
         Route("/api/mcp/report", mcp_report, methods=["POST"]),
         Route("/api/check", check, methods=["POST"]),
         Route("/api/local", local_, methods=["GET"]),

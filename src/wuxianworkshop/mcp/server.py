@@ -34,7 +34,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp_types import ToolAnnotations
 
 from .. import __version__, apidocs, compat, guide as guides, seen, uidocs
-from . import kit as kit_tools, kit_docs
+from . import kit as kit_tools, kit_docs, kit_shared
 from .changes import ListChanges, advertise
 from .presence import Presence
 from ..daemon.api import ApiError
@@ -85,8 +85,9 @@ class HttpBackend:
     cli.client.connect, which also starts one, unless the call is a passive one: kit.PASSIVE, the watch of WuxianKit's
     tools). Other failures are reported, never repeated (a run may have run). The asks of WuxianKit's view of what runs
     (kit.SHARED) say so (shared): the daemon answers them once for all its clients (daemon/kitcache.py). link_word
-    says the link's state as the daemon's status last did (WORD_FRESH), so the watch waits AWAY_IDLE while it stands
-    by, as the daemon's own view does."""
+    says the link's state as the daemon's status last did (WORD_FRESH), so wk_wait (and, with a daemon from before the
+    shared table, the watch) treats a link that stands by as the daemon's own view does. kit_table / kit_docs /
+    kit_prompt read the daemon's WuxianKit table and its docs (mcp/kit_shared.py)."""
     WORD_FRESH = 30.0          # seconds a status's link state answers for
 
     def __init__(self, client, reconnect=None):
@@ -229,6 +230,15 @@ class HttpBackend:
 
     async def local_manifest(self):
         return await self._call("local_manifest")
+
+    async def kit_table(self, etag=None, refresh=False):
+        return await self._call("kit_table", etag, refresh)
+
+    async def kit_docs(self, extension=None, skill=None, arguments=None):
+        return await self._call("kit_docs", extension, skill, arguments)
+
+    async def kit_prompt(self, name, arguments=None):
+        return await self._call("kit_prompt", name, arguments)
 
     async def local_call(self, cap, args=None, timeout_ms=None, caller=None):
         return await self._call("local_call", cap, args, timeout_ms, caller)
@@ -1279,9 +1289,11 @@ def build_server(backend, name="wuxian"):
             raise ToolError("bad_request: names: a list of 1 to 100 names")
         return await call(backend.verify(names, members))
 
-    # WuxianKit's tools, when the game runs it; over HTTP its watch asks now and then instead of waiting in a thread
-    mcp.kit_tools = presence.kit = kit_tools.attach(mcp, backend, wait=0 if isinstance(backend, HttpBackend) else 300,
-                                                    changes=changes)
+    # WuxianKit's tools, when the game runs it. Over HTTP the daemon's table (kit_shared.SharedKitTools); with a daemon
+    # from before it, a view of its own whose watch asks now and then instead of waiting in a thread
+    stdio = isinstance(backend, HttpBackend)
+    mcp.kit_tools = presence.kit = kit_tools.attach(mcp, backend, wait=0 if stdio else 300, changes=changes,
+                                                    view=kit_shared.SharedKitTools if stdio else None)
     return mcp
 
 
@@ -1313,7 +1325,10 @@ class Reporter(threading.Thread):
         while not self.stopped.wait(wait):
             wait = self.EVERY
             try:
-                self.backend.client.post("/api/mcp/report", timeout=5, **report(self.mcp))
+                answer = self.backend.client.post("/api/mcp/report", timeout=5, **report(self.mcp))
+                notice = getattr(getattr(self.mcp, "kit_tools", None), "notice", None)
+                if callable(notice) and isinstance(answer, dict):
+                    notice(answer.get("kit"))           # the daemon's WuxianKit table is another: fetched again
             except ApiError as e:
                 if e.status in (404, 405):             # a daemon from before the reports
                     wait = self.OLDER

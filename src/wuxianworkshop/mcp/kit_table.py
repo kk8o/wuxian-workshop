@@ -314,11 +314,39 @@ class Table:
     problems of the names that are none (`broken`, {tool: why}) and the local extensions not listed at all
     (`local_problems`, {id: why}). Only data: a view (KitTools) holds one in force"""
 
+    made = 0                                   # tables made by this process (serial)
+
     def __init__(self, manifest=None, exts=None, local_exts=None, listed=None, topics=frozenset()):
+        Table.made += 1
+        self.serial = Table.made
         self.manifest, self.exts, self.local_exts = manifest, exts or {}, local_exts or {}
         self.listed, self.topics = listed, topics
         self.tools, self.ids, self.local_tools, self.local_ids = [], {}, [], {}
         self.local_problems, self.table, self.rows, self.broken = {}, [], {}, {}
+
+    def to_wire(self):
+        """the table as JSON, for a view that uses the daemon's (kit_shared.py): its rows, tools and problems, the local
+        extensions' ids, and of the manifest its head (head_of): what calls, lists and reports read there"""
+        return dict(manifest=head_of(self.manifest), local_exts=list(self.local_exts), tools=dumped(self.tools),
+                    local_tools=dumped(self.local_tools), ids=self.ids, local_ids=self.local_ids, table=self.table,
+                    broken=self.broken, local_problems=self.local_problems, topics=sorted(self.topics))
+
+    @classmethod
+    def from_wire(cls, data):
+        """a table to_wire gave (ValueError for one this module cannot read). Its extensions are ids only: the docs
+        and the skills are the daemon's to render"""
+        try:
+            made = cls(data["manifest"], {}, {eid: {"id": eid} for eid in data["local_exts"]}, None,
+                       frozenset(data["topics"]))
+            made.tools = [Tool.model_validate(t) for t in data["tools"]]
+            made.local_tools = [Tool.model_validate(t) for t in data["local_tools"]]
+            made.ids, made.local_ids, made.table = dict(data["ids"]), dict(data["local_ids"]), list(data["table"])
+            made.broken, made.local_problems = dict(data["broken"]), dict(data["local_problems"])
+            made.rows = {r["tool"]: r for r in made.table
+                         if "problem" not in r and (r["tool"] in made.ids or r["tool"] in made.local_ids)}
+        except (KeyError, TypeError, ValueError, AttributeError) as e:
+            raise ValueError(f"not a table: {e!r}") from None
+        return made
 
     def listing(self):
         """the wk_ tools: the game's WuxianKit's, then the local extensions' (the rows without a problem: no name
@@ -358,6 +386,22 @@ class Table:
         """the apps there: the manifest's, then those the local extensions bring that it has not"""
         apps = apps_of(self.manifest)
         return apps + [a for a in self.local_apps() if all(a["id"] != k["id"] for k in apps)]
+
+
+def dumped(items):
+    """MCP objects (tools, prompts, resources) as JSON"""
+    return [i.model_dump(mode="json", by_alias=True, exclude_none=True) for i in items]
+
+
+def head_of(manifest):
+    """what of a manifest a view of a shared table needs: its revision and protocol (the reports, newer), its limits and
+    which extensions are WuxianKit's own (the local rules: local.manifest.use_kit); None for none"""
+    if not isinstance(manifest, dict):
+        return None
+    own = [{k: e[k] for k in ("id", "builtin", "official") if k in e}
+           for e in manifest.get("extensions") or [] if isinstance(e, dict) and isinstance(e.get("id"), str)]
+    return dict(revision=manifest.get("revision"), protocol=manifest.get("protocol"), limits=manifest.get("limits"),
+                extensions=own)
 
 
 def tabulate(manifest, exts, local_exts, state_of=lambda eid: "on", listed=None):

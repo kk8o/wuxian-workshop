@@ -61,7 +61,35 @@ class AgentAccess:
                       seen=time.time())
         self.mcp_reports[record["pid"]] = record
         self.forget_silent()
-        return dict(ok=True)
+        return dict(ok=True, kit=self.kit_etag())
+
+    def kit_etag(self):
+        """the etag of the daemon's WuxianKit table now (mcp/kit_shared.py), for a stdio server's report: another one
+        than it has, it fetches the table again; None before the daemon has a view"""
+        view = self.view_known()
+        if view is None:
+            return None
+        from ..mcp import kit_shared
+        try:
+            return kit_shared.etag_of(view)
+        except Exception:                            # never the report's failure
+            return None
+
+    async def kit_table(self, etag=None, refresh=False):
+        """the shared table of WuxianKit (GET /api/kit/table): None while it is `etag` (the route answers 304)"""
+        from ..mcp import kit_shared
+        wire = await kit_shared.wire_of(await self.page_kit(), refresh)
+        return None if etag is not None and etag == wire["etag"] else wire
+
+    async def kit_docs(self, extension=None, skill=None, arguments=None):
+        """wk_docs (POST /api/kit/docs): the overview, an extension's docs or a skill, as the daemon's view writes it"""
+        from ..mcp import kit_shared
+        return await kit_shared.docs_of(await self.page_kit(), extension, skill, arguments)
+
+    async def kit_prompt(self, name, arguments=None):
+        """a skill as a prompt (POST /api/kit/prompt), filled in by the daemon's view"""
+        from ..mcp import kit_shared
+        return await kit_shared.prompt_text(await self.page_kit(), name, arguments)
 
     def forget_silent(self):
         now = time.time()
