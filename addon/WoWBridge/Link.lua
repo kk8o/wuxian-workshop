@@ -62,11 +62,14 @@
 -- doorbell until it is back). The addon stands by only after an app said "here" or stamped a packet (db.appNew): an
 -- older app does neither, and the addon shows its HELLO as ever; and entering the world in a new game process with no app
 -- heard within LOGIN_QUIET s (an app started after the addon read the mailbox, or an older one) shows it LOGIN_SHOW s. Off, the mailbox is still read (no backlog builds up
--- meanwhile) and only "here" and "bye" are heard. Standing by with an app that should be there (no "bye") and no packet
+-- meanwhile) and only "here", "bye" and "quiet" are heard. Standing by with an app that should be there (no "bye") and no packet
 -- for PROBE_AFTER s (it says "here" every 600 s), the HELLO shows LOGIN_SHOW s: it says which mailbox slot the addon
 -- reads, so an app that writes elsewhere (it emptied the mailbox after this process had read the last one's stamp) learns
 -- it; again after twice that, at most PROBE_MAX. A session kept across /reload (db.link) shows its HELLO at once, as
 -- ever; a new app ("here" with another <app>) reads the frames of one going on and takes it over.
+-- The app also says "quiet <topics> <ms>" (with every "here" and in a session's first packet): the event topics nobody
+-- listens to. Their events wait, as many as ever, and go with the next session; they do not ring (Muted). One not said
+-- again within QUIET_TTL s counts as none: every event rings, as for an app that never says it.
 -- Who keeps a session (0.10.0, for the panel's first line: L.Kept): a WELCOME with idle=0 means a session always, by the
 -- app's settings, or, when it also says by=<title>,<title> (the first few) and byn=<how many>, by the apps that hold the
 -- link while they run. The titles are data: the panel shows them as plain text.
@@ -113,6 +116,8 @@ local LOGIN_QUIET, LOGIN_SHOW = 20, 10           -- entering the world in a new 
                                                  -- The doorbell waits for it (no app there: 10 s of frame, not 30)
 local REACH = 660                                -- s an app that stands by counts as there after its last packet (it says
                                                  -- "here" every 600 s while there is no session: link.py PRESENCE_EVERY)
+local QUIET_TTL = 1800                           -- s an app's "quiet" holds: it says one with every "here", so an older one
+                                                 -- is from an app gone or one before it (every topic rings then, as ever)
 
 local P = {
 	helloW = 64, helloH = 16, hbW = 32, hbH = 8,
@@ -443,7 +448,7 @@ function L.Command(text)
 		local age = (time() * 1000 - (tonumber(nonce) or 0)) % 1e8
 		if age > RELOAD_STALE and age < 1e8 - 60000 then return end
 		ns.UI.AskReload(reason ~= "" and reason or nil)
-	elseif cmd == "at" or cmd == "rest" or cmd == "here" or cmd == "bye" or cmd == "hold" then
+	elseif cmd == "at" or cmd == "rest" or cmd == "here" or cmd == "bye" or cmd == "hold" or cmd == "quiet" then
 		return                               -- the session's say, done in OnPacket
 	elseif handlers[cmd] then
 		handlers[cmd](rest)
@@ -544,8 +549,9 @@ local function Fresh(ms)
 end
 
 -- the app's say about the session, before the packet's other records: "at" (the packet's stamp),
--- "rest", "here", "bye", and "hold" (the app listens a while: prints and errors do not ring; only in a
--- session, its own or the one the packet opened: one that came while off or too late keeps nothing). Gives whether
+-- "rest", "here", "bye", "hold" (the app listens a while: prints and errors do not ring; only in a
+-- session, its own or the one the packet opened: one that came while off or too late keeps nothing), and
+-- "quiet <topics> <ms>" (the event topics nobody listens to: they wait and do not ring; "-": none). Gives whether
 -- the packet opened a session
 local function Say(pkt)
 	local opened
@@ -572,13 +578,19 @@ local function Say(pkt)
 			holdUntil = GetTime() + math.max(0, math.min(tonumber(a), 600))
 		elseif cmd == "rest" and Fresh(a) and (state == "hello" or state == "online") then
 			Leave("standby", "rest")
+		elseif cmd == "quiet" and a ~= "" then          -- (in any state: kept across /reload, until QUIET_TTL)
+			local list = {}
+			if a ~= "-" then
+				for p in a:gmatch("[^,]+") do list[#list + 1] = p end
+			end
+			db.quiet = { list = list, at = time() }
 		end
 	end
 	return opened
 end
 
 -- what makes a session busy: a request (not the app's heartbeat, its say about the session, or a ping)
-local SAY = { at = true, rest = true, here = true, bye = true, ping = true, hold = true }
+local SAY = { at = true, rest = true, here = true, bye = true, ping = true, hold = true, quiet = true }
 
 local function Busy(pkt)
 	for _, r in ipairs(pkt.records) do
@@ -622,14 +634,30 @@ local function OnPacket(pkt)
 	end
 end
 
+-- whether an event's topic is one the app said nobody listens to ("quiet"): exact, or a prefix when the pattern ends
+-- in "*". Each session costs a mailbox slot and the frame (12-05: 815 of 1,120 sessions in 60 h were doorbells, most
+-- for guide.* events nobody read), so those wait for the next session instead of opening one
+local function Muted(topic)
+	local q = db and db.quiet
+	if type(topic) ~= "string" or type(q) ~= "table" or type(q.list) ~= "table" then return false end
+	local age = time() - (tonumber(q.at) or 0)
+	if age < -60 or age >= QUIET_TTL then return false end
+	for _, p in ipairs(q.list) do
+		if p == topic or (p:sub(-1) == "*" and topic:sub(1, #p - 1) == p:sub(1, -2)) then return true end
+	end
+	return false
+end
+
 -- data of the addon's own waits to go up (rings the doorbell): a message not shown yet that is not a print or an
--- error, a pour's segments, an addon's event (API.lua keeps those while the link is not online). One shown and not
--- acknowledged yet does not: the app most likely has it, and asks for what it misses in the next session
+-- error, a pour's segments, an addon's event (API.lua keeps those while the link is not online) on a topic that is not
+-- quiet (Muted: it waits and goes up with the next session's). One shown and not acknowledged yet does not: the app
+-- most likely has it, and asks for what it misses in the next session
 local function Wanted()
 	for _, m in ipairs(queue) do
 		if m.kind ~= "debug" and not m.shown then return true end
 	end
-	return pours[1] ~= nil or (ns.EventsWaiting ~= nil and ns.EventsWaiting() > 0)
+	local Ringing = ns.EventsRinging or ns.EventsWaiting
+	return pours[1] ~= nil or (Ringing ~= nil and Ringing(Muted) > 0)
 end
 
 -- a message of the addon's own (not a print or an error) not acknowledged yet

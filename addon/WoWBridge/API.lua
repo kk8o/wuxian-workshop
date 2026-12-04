@@ -56,7 +56,7 @@ local RATE, BURST, MAX, KEEP, QUEUE, QUEUE_BYTES, NAME_MAX = 10, 20, 8000, 20, 4
 
 local addons = {}     -- addon -> { exposed = { name -> { fn, doc } }, order = { names }, topics = { topic -> n },
                       -- progress = { name -> fn (OnProgress) }, tokens, at, dropped }
-local waiting = {}    -- events from before the link was online, oldest first: { text, entry, request, deadline }
+local waiting = {}    -- events from before the link was online, oldest first: { text, entry, topic, request, deadline }
 local pending = {}    -- request id -> { addon, topic, callback }, until answered or timed out
 local asked = 0       -- requests made in this UI session (the ids: "<WoWBridge session>.<n>")
 local OVERVIEW_ROWS, OVERVIEW_TEXT, OVERVIEW_NOTE = 6, 60, 30
@@ -139,7 +139,7 @@ local function Send(self, topic, data, request, timeout)
 	e.topics[topic] = (e.topics[topic] or 0) + 1
 	local body = Json.Encode(data, WB.EVENT_DEPTH)
 	if #body > MAX then body = ('{"cut":true,"bytes":%d}'):format(#body) end
-	local item = { entry = e, request = request, deadline = request and now + timeout,
+	local item = { entry = e, topic = topic, request = request, deadline = request and now + timeout,
 		text = '{"a":' .. Json.Encode(self.addon) .. ',"t":' .. Json.Encode(topic) .. ',"d":' .. body
 			.. (e.dropped > 0 and (',"x":' .. e.dropped) or "") .. (request and (',"r":"%s"'):format(request) or "") }
 	e.dropped = 0
@@ -352,5 +352,16 @@ function ns.ProgressWatcher(addon, name)
 	return e and e.progress[name] or nil
 end
 
--- events waiting for the link to be online (Link.lua: they ring the doorbell)
+-- events waiting for the link to be online (Link.lua: a session ends only when none waits)
 function ns.EventsWaiting() return #waiting end
+
+-- the ones of them that ring the doorbell: those whose topic `muted(topic)` does not keep quiet (the app said nobody
+-- listens; they go with the next session's Flush)
+function ns.EventsRinging(muted)
+	if not muted then return #waiting end
+	local n = 0
+	for _, item in ipairs(waiting) do
+		if not muted(item.topic) then n = n + 1 end
+	end
+	return n
+end
