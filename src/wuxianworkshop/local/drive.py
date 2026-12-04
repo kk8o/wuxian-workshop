@@ -19,6 +19,10 @@ each such app one task here, for as long as that holds:
              catch-up
     beat     kit.app.status by beat_rule(lease), as `wuxian listen` does it; after a kit.ready or when the link came
              back the status is read at once and what was missed is caught up
+    quiet    a game that stands by and did not answer AWAY_TRIES times in a row (out of the world, on the character
+             screen) is asked again only every AWAY_IDLE seconds, by open and beat alike: each ask opens a session
+             and takes a slot of the game's mailbox (12-04: kit.app.status every 70 s for three hours, about 150
+             sessions for nothing). The link back (up) or a kit.ready asks at once
     end      kit.app {on: false}: why "player" waits as above; any other why (expired, left, extension, stopped, ...)
              opens it again after REOPEN seconds. The app is no longer driven (its process stopped, the extension was
              set off): kit.app.stop {app, why: "extension"}
@@ -53,6 +57,8 @@ REFUSED, REFUSED_MOST = 5.0, 60.0     # seconds before an app WuxianKit would no
                                       # twice as long each time, and the longest
 AWAY, AWAY_MOST = 5.0, 60.0   # ... and while the game does not answer (a link that stands by is asked: each try
                               # costs it a packet); a link that is offline is only looked at, every AWAY seconds
+AWAY_TRIES, AWAY_IDLE = 3, 900.0     # asks in a row a game that stands by did not answer, after which it is asked
+                                     # only every AWAY_IDLE seconds (the module's text: quiet)
 WAKES_MOST = 64               # wakes of one app that wait for its program at most: older ones are dropped, and
                               # caught up from the game once the program reads on
 REPORT_KEYS = 16              # keys of one app whose newest report is kept while the game cannot be told
@@ -361,8 +367,7 @@ class Drive:
                     pause = self.refuse(a, first_line(e.message))
                 else:
                     a.state, a.why = "away", f"{e.code}: {first_line(e.message)}"
-                    pause = min(AWAY_MOST, AWAY * 2 ** a.away)
-                    a.away += 1
+                    pause = self.away_wait(a)
                 continue
             status = status if isinstance(status, dict) else {}
             if status.get("on") is False:                # declared, and it cannot start now: WuxianKit says why
@@ -381,6 +386,16 @@ class Drive:
                     f"{wait:g} s")
         return wait
 
+    def away_wait(self, a):
+        """the game did not answer once more: the seconds until it is asked again. Twice as long each time, AWAY_MOST
+        at most; a link that stands by, after AWAY_TRIES such asks in a row, AWAY_IDLE (the module's text: quiet)"""
+        a.away += 1
+        if a.away >= AWAY_TRIES and self.link() == "standby":
+            self.say(a, f"the game did not answer {a.away} times in a row: asked again when the link is back, after "
+                        f"the next login or UI reload, or in {AWAY_IDLE:g} s")
+            return AWAY_IDLE
+        return min(AWAY_MOST, AWAY * 2 ** (a.away - 1))
+
     async def feed(self, a, status):
         """the app runs: its wakes to its program until it ends: (why it ended, whether it is opened again at once)"""
         a.state, a.why, a.running, a.missed = "running", None, True, False
@@ -398,7 +413,7 @@ class Drive:
                     why = await self.rejoin(a)
                     if why is not None:
                         return why, False
-                    if a.missed:
+                    if a.missed and not a.away:      # (not while the game does not answer: its wait stays)
                         await self.catch_up(a)
                 continue
             kind, data = got
@@ -411,7 +426,8 @@ class Drive:
                 why = await self.rejoin(a)
                 if why is not None:
                     return why, kind == "ready"
-                await self.catch_up(a)
+                if not a.away:
+                    await self.catch_up(a)
 
     def joined(self, a, status):
         """the app's status read: when the next heartbeat is due, and where its wakes are (a cursor past the app's
@@ -446,8 +462,9 @@ class Drive:
             if e.code == "call_failed":                  # the game knows no app of this id any more
                 return "forgotten"
             a.missed = True
-            a.beat_at = self.tick() + AWAY_MOST
+            a.beat_at = self.tick() + self.away_wait(a)
             return None
+        a.away = 0
         status = status if isinstance(status, dict) else {}
         if not status.get("on"):
             return str(status.get("why") or "stopped")

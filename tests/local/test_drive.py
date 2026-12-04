@@ -355,6 +355,42 @@ class Ends(Case):
         self.drive.heard("kit.app", {"app": "cocreate", "on": False, "why": "expired"})
         self.assertTrue(await self.until(lambda: self.state() == "away"))
 
+    async def test_a_game_that_stands_by_and_does_not_answer_is_asked_rarely(self):
+        """12-04: the game out of the world for three hours, kit.app.status every 70 s, a session and a mailbox slot
+        each: after AWAY_TRIES asks without an answer, only every AWAY_IDLE seconds; the link back asks at once"""
+        self.game.link, self.game.error = "standby", ApiError(409, "link_down", "no frames came")
+        with mock.patch.multiple(D, AWAY_TRIES=3, AWAY_IDLE=30.0):
+            self.drive.sync({"cocreate": "fx"})
+            self.assertTrue(await self.until(lambda: len(self.game.calls) >= 3))
+            await asyncio.sleep(0.4)
+            self.assertEqual(len(self.game.calls), 3)                # quiet now, not every AWAY_MOST
+            self.assertIn("asked again when the link is back", self.notes[-1])
+            self.game.error = None
+            self.drive.sync({"cocreate": "fx"}, "up")
+            self.assertTrue(await self.until(lambda: self.state() == "running"))
+            self.assertEqual(self.drive.apps["cocreate"].away, 0)
+
+    async def test_online_it_goes_on_asking(self):
+        """the link online (frames come, the call failed otherwise): the wait stays AWAY_MOST at most"""
+        self.game.error = ApiError(504, "timeout", "no answer")
+        with mock.patch.multiple(D, AWAY_TRIES=2, AWAY_IDLE=30.0):
+            self.drive.sync({"cocreate": "fx"})
+            self.assertTrue(await self.until(lambda: len(self.game.calls) >= 5))
+
+    async def test_the_heartbeat_of_a_game_that_stands_by_and_does_not_answer(self):
+        with mock.patch.object(D, "beat_rule", lambda lease: (0.05, 0.0)), \
+                mock.patch.multiple(D, AWAY_TRIES=2, AWAY_IDLE=30.0):
+            await self.running()
+            self.game.link, self.game.error = "standby", ApiError(409, "link_down", "no frames came")
+            n = len(self.game.calls)
+            self.assertTrue(await self.until(lambda: len(self.game.calls) >= n + 2))
+            await asyncio.sleep(0.4)
+            self.assertEqual(len(self.game.calls), n + 2)
+            self.game.error = None
+            self.drive.sync({"cocreate": "fx"}, "up")
+            self.assertTrue(await self.until(lambda: len(self.game.calls) > n + 2 and
+                                             self.drive.apps["cocreate"].away == 0))
+
     async def test_a_game_without_wuxiankit(self):
         self.game.error = D.Absent()
         self.drive.sync({"cocreate": "fx"})
