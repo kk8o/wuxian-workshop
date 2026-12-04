@@ -70,7 +70,9 @@ import re
 from pathlib import Path
 
 from . import reactions as R
-from .validate import (ARG_NAME, ARG_NAME_HINT, CAP_NAME, CAP_NAME_HINT, CAP_NAME_MAX, DEFAULTS, KINDS,  # noqa: F401
+from . import validate as V
+from .validate import (APP_ID_HINT, ARG_NAME, ARG_NAME_HINT, CAP_NAME, CAP_NAME_HINT, CAP_NAME_MAX,  # noqa: F401
+                       DEFAULTS, KINDS, rules,
                        LATER_KINDS, OPTION_KINDS, OPTION_NAME, OPTION_NAME_HINT, PROTOCOL, SOURCE_NAME, SOURCE_NAME_HINT,
                        SPEC_HINT, TEXT_MOST, TIMEOUT_DEFAULT, TIMEOUT_MOST, TITLE_MAX, TOOL_NAME_MAX, TYPES, arg_problem,
                        cap_name_problem, check_capability, check_description, check_option, check_report, check_source,
@@ -78,16 +80,42 @@ from .validate import (ARG_NAME, ARG_NAME_HINT, CAP_NAME, CAP_NAME_HINT, CAP_NAM
                        finite, problem, text_of, timeout_problem, tool_name, value_problem)
 
 MANIFEST = "wuxian-extension.json"
-ID = re.compile(r"^[a-z][a-z0-9_]{0,23}\Z")
-APP_ID = ID
+ID = re.compile(r"^[a-z][a-z0-9_]{0,23}\Z")           # an extension's id (an app's: validate.rules())
+# WuxianKit's own extensions (0.10.2's builtin ones and the official guides): only while no manifest of the game's
+# WuxianKit that marks them (its entries' builtin / official) is known (use_kit)
 KIT_EXTENSIONS = ("chat", "game", "route", "sense", "guide", "data", "tune", "gate", "codex", "guides")
-RESERVED = KIT_EXTENSIONS + ("local", "wb", "wk", "kit")
+NOT_IDS = ("local", "wb", "wk", "kit")
+RESERVED = KIT_EXTENSIONS + NOT_IDS
+OWN = KIT_EXTENSIONS                                # in force: kit_extensions()
+
+
+def own_of(manifest):
+    """WuxianKit's own extensions as its manifest marks them (entries with builtin or official true); None when the
+    manifest does not say (none, or a WuxianKit before official: its builtin alone leaves the guides out)"""
+    exts = manifest.get("extensions") if isinstance(manifest, dict) else None
+    if not isinstance(exts, list) or not any(isinstance(e, dict) and "official" in e for e in exts):
+        return None
+    return tuple(e["id"] for e in exts if isinstance(e, dict) and isinstance(e.get("id"), str)
+                 and (e.get("builtin") is True or e.get("official") is True))
+
+
+def use_kit(manifest):
+    """the game's WuxianKit manifest in force (None: none known): its limits are the rules (validate.use_limits), its
+    builtin and official extensions the ids no local extension may have"""
+    global OWN
+    V.use_limits(manifest.get("limits") if isinstance(manifest, dict) else None)
+    OWN = own_of(manifest) or KIT_EXTENSIONS
+
+
+def kit_extensions():
+    """WuxianKit's own extensions now (its manifest's, else KIT_EXTENSIONS)"""
+    return OWN
 NOTES_MAX = 400
 NOT_IN_APP = ("temp", "launch")
 DRIVERS = ("agent", "local")                        # who runs an app: an agent by its skill, or the extension's program
-DRIVER_KIT = "0.7.0"                                # the WuxianKit that takes an app the workshop keeps open
+DRIVER_KIT = "0.7.0"           # the WuxianKit that takes what the workshop hands it: a list of local extensions, an
+                               # app it keeps open, the reports (daemon/service.py KIT_NEEDS is this)
 STARTS = ("use", "workshop")
-KIT_APP_ID = re.compile(r"^[a-z0-9_]{1,24}\Z")   # an app id as WuxianKit writes it
 ADDS_MOST = 8
 ADDS_FIELDS = ("wake", "skill")
 WAKE_FIELDS = ("call", "timeout")
@@ -141,9 +169,10 @@ def id_problem(value, where="id", taken=()):
     if not isinstance(value, str) or not ID.match(value):
         return problem("error", where, f"{value!r} is not an extension id",
                        "lowercase letters, digits and _, a letter first, at most 24 characters (voice, my_tool)")
-    if value in RESERVED:
+    own = kit_extensions()
+    if value in own or value in NOT_IDS:
         return problem("error", where, f"{value!r} is taken",
-                       "WuxianKit's own extensions (" + ", ".join(KIT_EXTENSIONS) + ") and local, wb, wk, kit are "
+                       "WuxianKit's own extensions (" + ", ".join(own) + ") and local, wb, wk, kit are "
                        "reserved: choose another id")
     if value in set(taken or ()):
         return problem("error", where, f"{value!r} is taken",
@@ -588,9 +617,9 @@ def check_apps(apps, where, out):
             out.append(problem("error", at, "an app is a JSON object", "kit.app.open's fields"))
             continue
         aid = a.get("app")
-        if not isinstance(aid, str) or not APP_ID.match(aid):
-            out.append(problem("error", f"{at}.app", f"{aid!r} is not an app id",
-                               "lowercase letters, digits and _, a letter first, at most 24 characters"))
+        why = rules().app_id_problem(aid)
+        if why:
+            out.append(problem("error", f"{at}.app", why, APP_ID_HINT))
             continue
         if aid in seen:
             out.append(problem("error", f"{at}.app", f"the app {aid} is declared twice", "one entry per app"))
@@ -609,6 +638,13 @@ def check_apps(apps, where, out):
                                           or not all(isinstance(h, str) and h.strip() for h in a["hear"])):
             out.append(problem("error", f"{at}.hear", "hear is a list of entries <source>:<what>",
                                '["game:combat", "route:*"]'))
+            continue
+        most = {"hear": rules()["app.hear.max"], "see": rules()["app.see.max"]}
+        over = [k for k, n in most.items() if isinstance(a.get(k), list) and len(a[k]) > n]
+        if over:
+            out.append(problem("error", f"{at}.{over[0]}", f"{over[0]} is a list of at most {most[over[0]]} entries "
+                                                           f"(it has {len(a[over[0]])}): WuxianKit takes no more",
+                               "hear a wider entry (\"route:*\") and pass on what the app needs"))
             continue
         driver = a.get("driver")
         if driver is not None and driver not in DRIVERS:
@@ -778,9 +814,10 @@ def check_controls(controls, where, out):
                                                                  "label", "leave label out, or choose another cmd"))
             else:
                 label = text_of(label)
-                if label is None or " " in label:
+                if label is None or " " in label or len(label.encode("utf-8")) > rules()["app.label.bytes"]:
                     out.append(problem("error", f"{at}.label", "a control of the app's own needs a label",
-                                       "the button's text, one word without spaces (/wk <app> <label> gives it)"))
+                                       f"the button's text, one word without spaces, at most "
+                                       f"{rules()['app.label.bytes']} bytes (/wk <app> <label> gives it)"))
                     continue
                 entry["label"] = label
             call = c.get("call")
@@ -838,7 +875,7 @@ def check_adds(adds, eid, folder, where, out):
     kept = {}
     for app, a in sorted(adds.items()):
         at = f"{where}.{app}"
-        if not KIT_APP_ID.match(app):
+        if not rules().app_id(app):
             out.append(problem("error", at, f"{app!r} is not an app id",
                                "one app by its id (lowercase letters, digits and _, at most 24 characters), such as "
                                "\"guild\"; no wildcards"))

@@ -58,7 +58,7 @@ from .api import ApiError, chunk_file, parse_run
 from .journal import REQUEST_ID
 from .kitcache import KIT, SHARED, KitCache
 from .notes import REASONS, Notes
-from .quiet import Quiet
+from .quiet import Quiet, base_of as quiet_base
 
 OWN_READS = ("kit.revision", "kit.manifest", "kit.capabilities", "kit.apps")   # what WuxianKit's views read of it for themselves
 
@@ -75,8 +75,8 @@ LINK_MODES = ("auto", "always")
 HOLD_KEPT = 900.0            # seconds after the game exited (or another process came) that the apps which held the link
                              # still hold it, till kit.apps says which run in the new one: then openings that failed give
                              # them up
-KIT_NEEDS = "0.7.0"          # the WuxianKit the local side works with: an older one in the game is told nothing of the
-                             # local extensions (no list, no apps, no reports), and status says it is outdated
+KIT_NEEDS = local_manifest.DRIVER_KIT   # the WuxianKit the local side works with: an older one in the game is told
+                             # nothing of the local extensions (no list, no apps, no reports), and status says it is outdated
 NO_KIT = "has no WoWBridge handle"   # in a call_failed of a call of WuxianKit: the game runs none
 KIT_MOST = 256 * 1024        # bytes an answer of WuxianKit may be when the daemon itself asks, or an agent's tool
                              # (call_exposed's most: without it an answer may be 16 MB, and is waited for as long)
@@ -300,6 +300,7 @@ class Service:
             self.catalog_checks = Scheduler(self.catalog_check, first=first, every=self.CATALOG_AGE,
                                             name="wuxian-catalog").start()
         self.local.autostart()              # the local extensions that start with 无限工坊 (start "workshop")
+        self.kit_manifest_used(self.kit_manifest_known())    # the rules and quiet topics of the one kept on disk
 
     def close(self):
         """stop the worker; whoever waits for a job hears that the daemon is going"""
@@ -1598,7 +1599,7 @@ class Service:
             if not addons:
                 return []
             return local_summary.detected(addons, skip=[e["folder"] for e in cat.addons],
-                                          official=local_manifest.KIT_EXTENSIONS)
+                                          official=local_manifest.kit_extensions())
         return dict(catalog=cat.status(), addons=await asyncio.to_thread(look), addons_dir=str(addons) if addons else None,
                     app=extensions.app_version(), detected=await asyncio.to_thread(found))
 
@@ -2433,6 +2434,14 @@ class Service:
             return client_interface(Path(addons).parent.parent)[1]
         except Exception:
             return None
+
+    def kit_manifest_used(self, manifest):
+        """(a view of WuxianKit, start) the manifest of the game's WuxianKit in force (None: none): what WuxianKit
+        enforces (its limits, I2: local/validate.py rules) and which extensions are its own (builtin / official)
+        are read from it (local/manifest.py use_kit), and the topics the game need not ring for (its quiet topics
+        and the events it marks quiet: daemon/quiet.py); without them, the built-in ones"""
+        local_manifest.use_kit(manifest)
+        self.quiet.use(quiet_base(manifest))
 
     def kit_manifest_known(self):
         """the WuxianKit manifest known now without asking the game: a view's, the kit cache's newest, the one kept on

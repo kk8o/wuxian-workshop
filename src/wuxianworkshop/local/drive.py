@@ -51,16 +51,13 @@ from pathlib import Path
 from ..daemon.api import ApiError
 from .registry import write_json
 from .rpc import RpcError
+from .wakes import AWAY_IDLE, AWAY_TRIES, CATCHUP, LEASE, beat_rule  # noqa: F401  (one place: wakes.py)
 
-LEASE = 600                   # an app's lease when its status gives none
-CATCHUP = 100                 # the items a catch-up asks kit.app.recent for: all an app keeps
 REOPEN = 5.0                  # seconds before an app that ended (not by the player) is opened again
 REFUSED, REFUSED_MOST = 5.0, 60.0     # seconds before an app WuxianKit would not open is tried again: the first wait,
                                       # twice as long each time, and the longest
 AWAY, AWAY_MOST = 5.0, 60.0   # ... and while the game does not answer (a link that stands by is asked: each try
                               # costs it a packet); a link that is offline is only looked at, every AWAY seconds
-AWAY_TRIES, AWAY_IDLE = 3, 900.0     # asks in a row a game that stands by did not answer, after which it is asked
-                                     # only every AWAY_IDLE seconds (the module's text: quiet)
 WAKES_MOST = 64               # wakes of one app that wait for its program at most: older ones are dropped, and
                               # caught up from the game once the program reads on
 REPORT_KEYS = 16              # keys of one app whose newest report is kept while the game cannot be told
@@ -74,17 +71,6 @@ class Absent(Exception):
 
 class Gone(Exception):
     """the extension's process went while a wake waited for its answer: the task of that app ends"""
-
-
-def beat_rule(lease):
-    """(every, slack) of an app's heartbeat for its lease in seconds (LEASE when it gives none), as `wuxian listen`
-    and the SDK's Client.app have it: kit.app.status every max(30, lease / 3) s while the link to the game is online;
-    while it stands by (a heartbeat would open a session for itself alone) not before lease - max(90, lease / 3) s
-    since the last one. (None, None) for a lease of 0: an app without one needs no heartbeat"""
-    if lease == 0 and not isinstance(lease, bool):
-        return None, None
-    lease = lease if isinstance(lease, (int, float)) and not isinstance(lease, bool) and lease > 0 else LEASE
-    return max(30.0, lease / 3), lease - max(90.0, lease / 3)
 
 
 def _id(v):

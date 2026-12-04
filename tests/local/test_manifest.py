@@ -143,8 +143,9 @@ class Manifest(unittest.TestCase):
             self.assertIsNone(M.id_problem(good), good)
         for bad in ("", "1a", "A", "a-b", "a" * 25, None, "chat", "guides", "local", "wb", "voice\n", "a\n"):
             self.assertIsNotNone(M.id_problem(bad), bad)
-        for pattern in (M.ID, M.KIT_APP_ID, M.CONTROL_CMD, M.ENV_NAME, M.VERSION, M.ADDON_FOLDER, M.CAP_NAME,
-                        M.ARG_NAME, M.R.ID, M.R.APP, M.R.SOURCE, M.R.WHAT, M.R.CAP, M.R.ARG, M.R.PATH):
+        self.assertFalse(M.rules().app_id("a\n"))                     # an app's id is matched whole (fullmatch)
+        for pattern in (M.ID, M.CONTROL_CMD, M.ENV_NAME, M.VERSION, M.ADDON_FOLDER, M.CAP_NAME,
+                        M.ARG_NAME, M.R.ID, M.R.SOURCE, M.R.WHAT, M.R.CAP, M.R.ARG, M.R.PATH):
             self.assertTrue(pattern.pattern.endswith("\\Z"), pattern.pattern)    # a name ends where the pattern does
             self.assertIsNone(pattern.match("a\n"), pattern.pattern)
 

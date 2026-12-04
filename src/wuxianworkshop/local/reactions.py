@@ -47,6 +47,8 @@ import json
 import re
 import time
 
+from .validate import rules
+
 MAX_REACTIONS = 32                              # the reactions the agent set (an app's own are not counted)
 MAX_APP_REACTIONS = 16                          # the reactions one app's manifest declares
 MAX_RUNNING = 16                                # calls of all reactions at once
@@ -62,7 +64,6 @@ KINDS = ("see", "keep", "point")
 ACTIVITIES = ("quiet", "normal", "lively")      # WuxianKit's activities of an app (of its pace), from less to more
 
 ID = re.compile(r"^[A-Za-z0-9_.-]{1,32}\Z")
-APP = re.compile(r"^[a-z][a-z0-9_]{0,23}\Z")
 SOURCE = re.compile(r"^[a-z][a-z0-9_]{0,23}\Z")
 WHAT = re.compile(r"^(\*|[a-z0-9_]+(\.[a-z0-9_]+)*(\.\*)?)\Z")
 CAP = re.compile(r"^[a-z][a-z0-9_]*(\.[a-z0-9_]+)+\Z")
@@ -236,7 +237,7 @@ class Reactions:
         MAX_APP_REACTIONS) are set, owner the app, ids <app>.1, <app>.2, ...; the ones set for it before go. The same
         specs again change nothing (the reactions keep their counts and cooldowns). -> the specs that were not taken,
         a line each"""
-        if not isinstance(app, str) or not APP.match(app):
+        if not rules().app_id(app):
             return [f"{app!r} is no app id"]
         specs = list(specs or [])[:MAX_APP_REACTIONS]
         key = json.dumps(specs, sort_keys=True, ensure_ascii=False, default=repr)
@@ -419,7 +420,7 @@ class Reactions:
         out["id"] = rid
 
         owner = spec.get("owner")
-        if owner is not None and (not isinstance(owner, str) or not APP.match(owner)):
+        if owner is not None and not rules().app_id(owner):
             raise ReactionError("owner is an app id (lowercase letters, digits and _, at most 24, such as \"companion\"): "
                                 "the reaction goes when that app stops; leave it out to keep it until reaction_clear")
         out["owner"] = owner

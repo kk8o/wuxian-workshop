@@ -71,7 +71,8 @@ from .changes import ListChanges
 from ..daemon.api import ApiError
 from ..daemon.kitcache import SHARED  # noqa: F401  (backends read it as kit.SHARED)
 from ..extensions import installed as folder_holds, listed_folders
-from ..local.drive import AWAY_IDLE, AWAY_TRIES
+from ..local.wakes import AWAY_IDLE, AWAY_TRIES
+from ..local.validate import rules
 from ..paths import state_dir
 
 logger = logging.getLogger("wuxian.mcp")
@@ -357,7 +358,6 @@ def topics_of(manifest):
     return out
 
 
-APP_ID = re.compile(r"^[a-z0-9_]{1,24}\Z")
 DRIVERS = ("local",)                        # an app's driver when it is not an agent: its local extension's program
 
 
@@ -372,7 +372,7 @@ def apps_of(manifest):
     for a in apps if isinstance(apps, list) else []:
         if isinstance(a, dict) and "id" not in a and isinstance(a.get("app"), str):
             a = dict(a, id=a["app"])                       # a declaration: kit.app.open's fields
-        if not isinstance(a, dict) or not isinstance(a.get("id"), str) or not APP_ID.match(a["id"]):
+        if not isinstance(a, dict) or not rules().app_id(a.get("id")):
             continue
         hear = a.get("hear") if isinstance(a.get("hear"), list) else []
         out.append(dict(id=a["id"], title=one_line(text(a.get("title")))[:48] or a["id"], by=a.get("by"),
@@ -504,7 +504,7 @@ def adds_of(ext):
     adds = ext.get("adds") if isinstance(ext.get("adds"), dict) else {}
     out = {}
     for app, a in sorted(adds.items(), key=lambda kv: str(kv[0])):
-        if not isinstance(app, str) or not APP_ID.match(app) or not isinstance(a, dict):
+        if not rules().app_id(app) or not isinstance(a, dict):
             continue
         call = a["wake"].get("call") if isinstance(a.get("wake"), dict) else None
         call = call if isinstance(call, str) and call.startswith(ext["id"] + ".") else None
@@ -880,6 +880,12 @@ class KitTools:
                 if isinstance(e, dict) and isinstance(e.get("id"), str)}
         self.tabulate(manifest, exts, self.local_exts)     # the local ones again: their docs name the game's tools
         self.kept = kept and manifest is not None
+        used = getattr(self.backend, "kit_manifest_used", None)     # (the daemon: its rules and quiet topics)
+        if callable(used):
+            try:
+                used(manifest)
+            except Exception as e:                         # never the view's failure
+                logger.debug(f"the manifest's rules not taken: {e!r}")
         if save and self.store is not False:
             if manifest is not None and manifest.get("revision"):
                 self.kept = save_cached(self.path(), manifest)
