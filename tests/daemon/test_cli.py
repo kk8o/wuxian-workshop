@@ -896,6 +896,19 @@ class BackgroundStart(unittest.TestCase):
         self.assertTrue(calls[0] & client.CREATE_BREAKAWAY_FROM_JOB)
         self.assertFalse(calls[1] & client.CREATE_BREAKAWAY_FROM_JOB)
 
+    def test_a_big_daemon_log_is_rotated_when_one_starts(self):
+        from wuxianworkshop.cli import client
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"WUXIAN_HOME": tmp}), \
+                mock.patch.object(client, "DAEMON_LOG_MAX", 10):
+            path = client.logs_dir() / "daemon.log"
+            path.write_bytes(b"x" * 5)
+            self.assertEqual(client.daemon_log(), path)
+            self.assertFalse(path.with_name("daemon.log.1").exists())       # small: written on
+            path.write_bytes(b"y" * 50)
+            client.daemon_log()
+            self.assertEqual(path.with_name("daemon.log.1").read_bytes(), b"y" * 50)
+            self.assertFalse(path.exists())
+
     def test_refused_connection_is_daemon_gone(self):
         from wuxianworkshop.cli import client
         c = client.DaemonClient({"port": 1, "token": "x"}, timeout=10)     # nothing listens on port 1 (Windows says so

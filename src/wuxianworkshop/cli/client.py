@@ -315,6 +315,19 @@ def background_command():
 
 
 CREATE_BREAKAWAY_FROM_JOB = 0x01000000
+DAEMON_LOG_MAX = 5 * 1024 * 1024    # daemon.log's size past which a new daemon starts a new one (the old one: .1)
+
+
+def daemon_log():
+    """logs/daemon.log for a daemon about to start: past DAEMON_LOG_MAX it becomes daemon.log.1 first (the one before
+    goes). A running daemon holds it open, so it is rotated only here; one that cannot be renamed is written on"""
+    path = logs_dir() / "daemon.log"
+    try:
+        if path.stat().st_size > DAEMON_LOG_MAX:
+            os.replace(path, path.with_name(path.name + ".1"))
+    except OSError:                                  # none yet, or another daemon has it open
+        pass
+    return path
 
 
 def spawn_daemon(args=()):
@@ -323,7 +336,7 @@ def spawn_daemon(args=()):
     server (the Python MCP SDK does: KILL_ON_JOB_CLOSE): the daemon asks to leave that job, so that it outlives the
     agent's session; a job that does not allow it keeps the daemon (it then stops with the server). Node hosts (Claude
     Code, Cursor) let grandchildren leave their job silently."""
-    out = open(logs_dir() / "daemon.log", "ab")
+    out = open(daemon_log(), "ab")
     flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
     command = self_command() + background_command() + list(args)
     try:

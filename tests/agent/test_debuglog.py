@@ -1,6 +1,6 @@
 """debug.log (agent/debuglog.py): the file stays open and every entry is written through, entries from several threads
-stay whole, past its size the file becomes debug.log.1 (one old file only), a rename that fails does not lose entries,
-and close() lets the file go."""
+stay whole, past its size the file becomes debug.log.1 (KEEP older files), a rename that fails does not lose entries,
+close() lets the file go, and the values of secret fields are written as REDACTED."""
 import os
 import re
 import tempfile
@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest import mock
 
 from wuxianworkshop.agent import debuglog
-from wuxianworkshop.agent.debuglog import DebugLog, debug_writer, rotated
+from wuxianworkshop.agent.debuglog import REDACTED, DebugLog, debug_writer, redact, rotated
 
 LINE = re.compile(r"^(\d\d:\d\d:\d\d \w+ .*|    .*)$")
 
@@ -50,21 +50,24 @@ class DebugLogFile(unittest.TestCase):
         log("OUT", "你好")
         self.assertEqual([line[9:] for line in lines(self.path)], ["OUT 你好"])
 
-    def test_rotates_to_one_older_file(self):
+    def test_rotates_to_keep_older_files(self):
         log = self.log(max_bytes=300)
         for i in range(40):
             log("OUT", f"entry {i:02d} " + "x" * 20)
         old = rotated(self.path)
         self.assertEqual(old.name, "debug.log.1")
-        self.assertTrue(old.exists())
-        self.assertEqual(sorted(p.name for p in self.path.parent.iterdir()), ["debug.log", "debug.log.1"])
+        self.assertEqual(rotated(self.path, 3).name, "debug.log.3")
+        self.assertEqual(debuglog.KEEP, 3)
+        self.assertEqual(sorted(p.name for p in self.path.parent.iterdir()),
+                         ["debug.log", "debug.log.1", "debug.log.2", "debug.log.3"])     # the oldest went
         self.assertLess(self.path.stat().st_size, 300)
         self.assertLessEqual(old.stat().st_size, 300 + 60)            # rotated after the entry that went past
-        both = lines(old) + lines(self.path)
-        self.assertTrue(all(LINE.match(line) for line in both))      # no entry cut in two
-        self.assertEqual(both[-1][9:], "OUT entry 39 " + "x" * 20)   # the newest last, in order
-        numbers = [int(line[19:21]) for line in both]
+        every = lines(rotated(self.path, 3)) + lines(rotated(self.path, 2)) + lines(old) + lines(self.path)
+        self.assertTrue(all(LINE.match(line) for line in every))     # no entry cut in two
+        self.assertEqual(every[-1][9:], "OUT entry 39 " + "x" * 20)  # the newest last, in order
+        numbers = [int(line[19:21]) for line in every]
         self.assertEqual(numbers, list(range(numbers[0], 40)))
+        self.assertGreater(numbers[0], 0)
 
     def test_a_file_already_past_the_size_rotates_on_the_first_entry(self):
         self.path.write_bytes(b"x" * 500)
@@ -119,10 +122,40 @@ class DebugLogFile(unittest.TestCase):
         os.replace(self.path, self.path.with_name("again.log"))
         self.assertEqual(lines(self.path.with_name("again.log"))[0][9:], "INFO after close")
 
+    def test_secrets_are_not_written(self):
+        log = self.log()
+        log("RUN", '12 ok =call (90 B, 1.0 ms, 1 value): "{\\"token\\":\\"abcdef0123456789\\",\\"n\\":3}"')
+        log("INFO", 'answer {"upload_token": "s3cr3t", "key": "progress", "Password": "hunter2"}')
+        text = self.path.read_text(encoding="utf-8")
+        for secret in ("abcdef0123456789", "s3cr3t", "hunter2"):
+            self.assertNotIn(secret, text)
+        self.assertIn('\\"n\\":3', text)
+        self.assertIn('"key": "progress"', text)                     # a report's key is no secret
+
     def test_a_debuglog_is_what_debug_writer_gives(self):
         self.assertIsInstance(self.log(), DebugLog)
         self.assertEqual(self.logs[-1].max_bytes, debuglog.MAX_BYTES)
         self.assertEqual(debuglog.MAX_BYTES, 10 * 1024 * 1024)
+
+
+class Redact(unittest.TestCase):
+    def test_names(self):
+        for name in ("token", "TOKEN", "secret", "password", "api_key", "apiKey", "upload_token", "accessToken",
+                     "client-secret", "private_key", "Authorization"):
+            self.assertEqual(redact(f'{{"{name}": "v1"}}'), f'{{"{name}": "{REDACTED}"}}', name)
+        for name in ("tokens", "keyword", "monkey", "passes", "hotkey", "secretary"):
+            self.assertEqual(redact(f'{{"{name}": "v1"}}'), f'{{"{name}": "v1"}}', name)
+
+    def test_a_bare_key_only_when_long(self):
+        self.assertEqual(redact('{"key":"F1"}'), '{"key":"F1"}')
+        self.assertEqual(redact('{"key":"' + "k" * 32 + '"}'), '{"key":"' + REDACTED + '"}')
+
+    def test_escaped_and_query(self):
+        self.assertEqual(redact('"{\\"token\\":\\"t0k\\"}"'), '"{\\"token\\":\\"' + REDACTED + '\\"}"')
+        self.assertEqual(redact("GET https://x.test/up?id=3&token=abc123 200"),
+                         "GET https://x.test/up?id=3&token=" + REDACTED + " 200")
+        self.assertEqual(redact("plain text, nothing here"), "plain text, nothing here")
+        self.assertIsNone(redact(None))
 
 
 if __name__ == "__main__":
