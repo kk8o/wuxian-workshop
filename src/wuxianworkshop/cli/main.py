@@ -97,8 +97,10 @@ END stopped, code 1). While it waits it is the app's heartbeat (kit.app.status e
 while the link stands by with no session, only once lease - max(90, lease / 3) seconds have passed since the last one).
 
 The game away (not running, minimized, the link down) or the daemon gone: it waits and tries again every 5 seconds,
-says so once on stderr, and prints nothing on stdout; only --max ends that (TIMEOUT). Once the game answers again it
-goes on where it was, or prints END <why> when the app stopped meanwhile."""
+says so once on stderr, and prints nothing on stdout; only --max ends that (TIMEOUT). A game that did not answer 3
+times in a row while the link stands by (out of the world, on the character screen) is asked only every 900 seconds,
+at once when the link is online again or after a login or UI reload. Once the game answers again it goes on where it
+was, or prints END <why> when the app stopped meanwhile."""
 
 
 def build_parser():
@@ -651,6 +653,9 @@ def summary_changed(changes):
     from ..local import summary
     return summary.changed(changes)
 RETRY = 5.0                 # seconds between tries after a failure (the game away, the daemon gone, a call that failed)
+AWAY_TRIES, AWAY_IDLE = 3, 900.0    # asks in a row a game that stands by did not answer, after which it is asked only
+                                    # every AWAY_IDLE s (each ask opens a session and takes a slot of the game's
+                                    # mailbox), as local/drive.py waits; the link back or a kit.ready asks at once
 clock, sleep, wall = time.monotonic, time.sleep, time.time      # tests replace them
 
 
@@ -688,7 +693,9 @@ class Listening:
     stdout: OPEN <status> once; each wake as one JSON line {t, topic, data}; NEXT <item id> after each batch of them;
     END <why> when the app does not run (any more); TIMEOUT after --max seconds (NEXT before it when the cursor is
     known). Failures go to stderr, each once until it changes, and are tried again every RETRY s: the game away (the
-    link down) and the daemon gone are waited for and end nothing by themselves"""
+    link down) and the daemon gone are waited for and end nothing by themselves. A game that did not answer AWAY_TRIES
+    asks in a row while the link stands by (out of the world, on the character screen) is asked again only after
+    AWAY_IDLE s, at once when the link is online again or a kit.ready comes"""
 
     def __init__(self, client, app, since=None, once=False, limit=None):
         self.client, self.app, self.once = client, app, once
@@ -704,18 +711,43 @@ class Listening:
         self.slack = None                   # seconds a heartbeat may wait while the link stands by (spare)
         self.beaten = None                  # when the last heartbeat went
         self.retry = 0.0                    # when what failed is tried again
+        self.away = 0                       # asks of the game in a row that it did not answer
+        self.idle = False                   # ... AWAY_TRIES of them while the link stood by: waiting AWAY_IDLE s
         self.held = []                      # wakes that wait for the cursor or behind a catch-up that failed, in order
         self.said, self.wide = None, False
 
     def out(self, line):
         print(line, flush=True)
 
-    def failed(self, what, e):
+    def failed(self, what, e, game=False):
+        """what failed, said once until it changes; tried again in RETRY s. game: an ask of the game that it did not
+        answer: after AWAY_TRIES in a row while the link stands by, in AWAY_IDLE s"""
         text = f"{what}: {e.message} ({e.code})" if isinstance(e, ApiError) else f"{what}: {e}"
+        if game:
+            self.away += 1
+            if self.away >= AWAY_TRIES and self.link() == "standby":
+                if not self.idle:
+                    say_error(f"{text}; the game did not answer {self.away} times in a row: asked again when the "
+                              f"link is back, after the next login or UI reload, or in {AWAY_IDLE:g} s")
+                self.idle, self.said = True, text
+                self.retry = clock() + AWAY_IDLE
+                return
         if text != self.said:
             say_error(f"{text}; waiting, tried again every {RETRY:g} s")
             self.said = text
         self.retry = clock() + RETRY
+
+    def link(self):
+        """the link's state as the daemon's status says it ("online", "standby", "offline"); None when it cannot be
+        read (the daemon gone, slow, or a stand-in without status)"""
+        try:
+            return ((self.client.status() or {}).get("link") or {}).get("state")
+        except Exception:
+            return None
+
+    def answered(self):
+        """the game answered (or a kit.ready says it is back): asked as before"""
+        self.away, self.idle = 0, False
 
     def end(self, why, code=0):
         if self.woke:
@@ -748,10 +780,11 @@ class Listening:
             if e.status == 401:
                 raise
             if e.code != "call_failed":
-                self.failed("kit.app.status", e)
+                self.failed("kit.app.status", e, game=True)
                 return None
             say_error(f"kit.app.status: {e.message} ({e.code}): WuxianKit has no app {self.app}")
             self.end("stopped", 1)
+        self.answered()
         if not isinstance(status, dict) or not status.get("on"):
             self.end(status.get("why") if isinstance(status, dict) else None)
         lease = status.get("lease")
@@ -767,11 +800,7 @@ class Listening:
         there). The daemon's status says how the link is; one that cannot be read: the beat goes as it is due"""
         if self.slack is None or self.beaten is None or now - self.beaten >= self.slack:
             return False
-        try:
-            state = ((self.client.status() or {}).get("link") or {}).get("state")
-        except Exception:                   # the daemon gone, slow, or a stand-in without status: beat as before
-            return False
-        if state != "standby":
+        if self.link() != "standby":        # (not known: the daemon gone, slow, a stand-in: beat as before)
             return False
         self.beat = self.beaten + self.slack
         return True
@@ -816,7 +845,7 @@ class Listening:
         except ApiError as e:
             if e.status == 401:
                 raise
-            self.failed("kit.app.recent", e)
+            self.failed("kit.app.recent", e, game=True)
             self.joined = False
             return False
         res = res if isinstance(res, dict) else {}
@@ -888,6 +917,9 @@ class Listening:
         try:
             if self.at is None:               # the journal from now on, taken before the status: no wake after it is lost
                 self.at = self.ask(-1, 0)["next"]
+            if self.idle and now < self.retry and self.link() == "online":
+                self.answered()               # the link is back: asked at once
+                self.retry = 0.0
             if now >= self.retry:
                 if not self.joined or (self.beat is not None and now >= self.beat and not self.spare(now)):
                     self.join()
@@ -928,6 +960,7 @@ class Listening:
                     self.end(data.get("why"))
             elif topic == "kit.ready":                    # a login or a reload: see that it still runs
                 self.joined, self.retry = False, 0.0
+                self.answered()
         self.batch()
 
     def run(self):

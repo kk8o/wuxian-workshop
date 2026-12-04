@@ -158,7 +158,7 @@ class Parser(unittest.TestCase):
             cli.build_parser().parse_args(["listen", "--help"])
         text = out.getvalue()
         for word in ("never opens", "wk_kit_app_open", "NEXT <item id>", "END <why>", "TIMEOUT", "catchup",
-                     "The game away", "tries again every 5 seconds"):
+                     "The game away", "tries again every 5 seconds", "every 900 seconds"):
             self.assertIn(word, text)
 
     def test_bad_arguments(self):
@@ -479,6 +479,41 @@ class Linked(Daemon):
         if state is None:
             raise ApiError(503, "stopping", "the daemon is shutting down")
         return {"link": {"state": state}}
+
+
+class StandingBy(unittest.TestCase):
+    """a game that stands by and does not answer (out of the world, on the character screen): after AWAY_TRIES asks in
+    a row, asked only every AWAY_IDLE s (each ask opens a session and takes a slot of its mailbox), as local/drive.py
+    waits; the link online again or a kit.ready asks at once. Online, or offline: every RETRY s as ever"""
+
+    def test_asked_rarely(self):
+        game = Game(heard=[40])
+        game.away(0, 9999)
+        code, out, err = listen(Linked(game, [(0, "standby")]), "--max", "2000")
+        self.assertEqual((code, out), (0, ["TIMEOUT"]))
+        self.assertEqual([at for _, _, at in game.calls], [0.0, 5.0, 10.0, 910.0, 1810.0])
+        self.assertEqual(err.count("did not answer 3 times in a row"), 1)          # said once
+
+    def test_online_it_goes_on_asking(self):
+        game = Game(heard=[40])
+        game.away(0, 9999)
+        listen(Linked(game, [(0, "online")]), "--max", "60")
+        self.assertEqual([at for _, _, at in game.calls], [5.0 * n for n in range(12)])
+
+    def test_the_link_back_asks_at_once(self):
+        game = Game(heard=[40])
+        game.away(0, 250)
+        code, out, _ = listen(Linked(game, [(0, "standby"), (300, "online")]), "--max", "320")
+        self.assertEqual([at for _, _, at in game.calls][:4], [0.0, 5.0, 10.0, 310.0])
+        self.assertTrue(out[0].startswith("OPEN"))
+
+    def test_kit_ready_asks_at_once(self):
+        game = Game(heard=[40])
+        game.away(0, 50)
+        daemon = Linked(game, [(0, "standby")], timeline=[(100, "kit.ready", {"version": "0.10.2"})])
+        code, out, _ = listen(daemon, "--max", "120")
+        self.assertEqual([at for _, _, at in game.calls][:4], [0.0, 5.0, 10.0, 100.0])
+        self.assertTrue(out[0].startswith("OPEN"))
 
 
 class Heartbeat(unittest.TestCase):
