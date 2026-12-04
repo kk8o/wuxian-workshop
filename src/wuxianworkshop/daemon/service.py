@@ -1716,12 +1716,15 @@ class Service:
         and that kit}. The kit is /mcp's own view of it (the page's own when there is no /mcp): read from the game when it
         is online, else the manifest kept on disk. An extension's tools are its capabilities'; wk_docs, wk_wait and
         wk_propose go with WuxianKit's own (kit). Asked before /mcp is built, it has it built now and waits: its view of the
-        kit is the one to use, and the mcp package is not imported on this loop"""
+        kit is the one to use, and the mcp package is not imported on this loop. While the link stands by the game is
+        not asked (the page asks every 20 s, and each ask from standby opens a session): what the view knows answers,
+        until refresh (the player's 刷新) or a session that is open anyway"""
         from ..mcp import kit as kit_tools
         view = await self.page_kit()
         if refresh:
             view.stale = True
-        await view.current(wait=True)
+        asked = refresh or self.link_word() != "standby"
+        await view.current(wait=True, ask=asked)
         try:
             addons = self.addons_dir()
         except ApiError:
@@ -1755,8 +1758,8 @@ class Service:
                        newer=bool(kit_tools.newer(manifest)))
         if kit is not None:
             kit_state = "cached" if kit["source"] == "cache" else "running"
-        elif view.away:
-            kit_state = "unknown"
+        elif view.away or (not asked and view.checked is None and (kit_addon or {}).get("there")):
+            kit_state = "unknown"                            # (standing by, never asked: not known whether it runs)
         else:
             kit_state = "stopped" if kit_addon and kit_addon["there"] else "absent"
         self.forget_silent()

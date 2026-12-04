@@ -36,21 +36,22 @@ to an app that is not (or is) its own: the daemon adds the wake call's answer to
 section per file, by extension id, after NOTE: each at most MAX_SECTION characters, its headings two levels down so
 that none passes for a chapter of the skill itself.
 Docs and skills are read from the addon folders, not over the game's link. The manifest is kept on disk with its revision.
-It is read again when the game tells of another revision (kit.changed, kit.ready: a watch on the events, which then tells
-the clients that the lists changed), when the game's UI session changed (a reload or a restart may run another WuxianKit,
-or none), or when kit.revision answers another one (asked at most every RECHECK seconds, every AWAY seconds while it does
-not answer). One ask at a time: a list gives what is known at once and the clients hear when the ask changed it (only
-with nothing known yet does it wait, at most FIRST_WAIT seconds). Every view asks the same after a reload (the daemon's
-own and each stdio server's), so its asks are SHARED: the daemon asks the game once for all (daemon/kitcache.py), and
-answers the others with what that UI session told it. The game is asked only while the AddOns folder holds
-WuxianKit, and then first what it exposed (addon_api: an addon that is not running fails no call, so nothing fails in the
-log and no run counts in the game). WuxianKit is optional: whatever goes wrong with it (the game away, an answer this
-module cannot read) leaves the App's own tools alone, keeps the last manifest and asks again AWAY seconds later. While
-the game is away the last manifest stands and calling its tools fails. A WuxianKit from before the spec still gets its
-tools, from kit.capabilities; one of a later protocol than this module knows gets wk_docs only (and no prompts), which
-says to update 无限工坊. The kept manifest goes when the game answers without WuxianKit, the AddOns folder has none, or
-the App removes it (forget_cached; a session that kept it sees the file gone). Another addon's extension says where it
-comes from: verified when the extension catalog, as the App last read it, lists its addon."""
+It is read again when the game tells of another revision (kit.changed, kit.ready: a watch on the events, which then
+tells the clients that the lists changed), when the game's UI session changed (a reload or a restart may run another
+WuxianKit, or none), or when kit.revision answers another one (asked at most every RECHECK seconds, every AWAY seconds
+while it does not answer; AWAY_IDLE seconds once it did not answer AWAY_TRIES times in a row while the link stands by,
+as the backend's link_word says it). One ask at a time: a list gives what is known at once and the clients hear when the
+ask changed it (only with nothing known yet does it wait, at most FIRST_WAIT seconds). Every view asks the same after a
+reload (the daemon's own and each stdio server's), so its asks are SHARED: the daemon asks the game once for all
+(daemon/kitcache.py), and answers the others with what that UI session told it. The game is asked only while the AddOns
+folder holds WuxianKit, and then first what it exposed (addon_api: an addon that is not running fails no call, so
+nothing fails in the log and no run counts in the game). WuxianKit is optional: whatever goes wrong with it (the game
+away, an answer this module cannot read) leaves the App's own tools alone, keeps the last manifest and asks again AWAY
+seconds later. While the game is away the last manifest stands and calling its tools fails. A WuxianKit from before the
+spec still gets its tools, from kit.capabilities; one of a later protocol than this module knows gets wk_docs only (and
+no prompts), which says to update 无限工坊. The kept manifest goes when the game answers without WuxianKit, the AddOns
+folder has none, or the App removes it (forget_cached; a session that kept it sees the file gone). Another addon's
+extension says where it comes from: verified when the extension catalog, as the App last read it, lists its addon."""
 import asyncio
 import codecs
 import contextvars
@@ -70,6 +71,7 @@ from .changes import ListChanges
 from ..daemon.api import ApiError
 from ..daemon.kitcache import SHARED  # noqa: F401  (backends read it as kit.SHARED)
 from ..extensions import installed as folder_holds, listed_folders
+from ..local.drive import AWAY_IDLE, AWAY_TRIES
 from ..paths import state_dir
 
 logger = logging.getLogger("wuxian.mcp")
@@ -78,6 +80,8 @@ ADDON, PREFIX, PROTOCOL, URI = "WuxianKit", "wk_", 1, "wuxian://kit"
 ANSWER_MOST = 256 * 1024     # bytes an answer of WuxianKit to a tool may be (the daemon's call takes most: without
                              # it an answer may be 16 MB, and is waited for as long)
 RECHECK, AWAY = 600, 30                     # seconds: ask the game for the revision again after; while it is away
+# ... and after AWAY_TRIES asks in a row it did not answer while the link stands by (each ask opens a session and
+# takes a slot of the game's mailbox), AWAY_IDLE (900 s), as local/drive.py waits
 FIRST_WAIT = 8                              # seconds a list waits for the first answer when nothing is known yet
 GONE = re.compile(r"WuxianKit has no ")     # a call's failure that says WuxianKit (or that capability) is not running
 ASK_EVERY = 15                              # seconds wk_wait waits for an event before it asks the game itself
@@ -851,6 +855,7 @@ class KitTools:
     def __init__(self, backend, store=None, notify=None, wait=300):
         self.backend, self.store, self.notify, self.wait_events = backend, store, notify, wait
         self.manifest, self.loaded, self.stale, self.away, self.checked = None, False, True, False, None
+        self.misses = 0                # asks in a row the game did not answer (away)
         self.tools, self.ids, self.exts, self.kept, self.listed, self.topics = [], {}, {}, False, None, set()
         self.addons, self.addons_at, self.watching, self.asking, self.session = None, None, None, None, None
         # the local extensions (backend.local_manifest): tools, their capability ids by tool name, the entries by id.
@@ -1030,10 +1035,11 @@ class KitTools:
         except Exception as e:
             logger.debug(f"WuxianKit not read now: {e!r}")
             self.away, self.stale, self.checked = True, False, time.monotonic()
+            self.misses += 1
             return
         finally:
             SHARED.reset(shared)
-        self.away, self.stale, self.checked = False, False, time.monotonic()
+        self.away, self.stale, self.checked, self.misses = False, False, time.monotonic(), 0
 
     async def ask_game(self):
         """none when the AddOns folder has no WuxianKit (the game is not asked); else what WuxianKit exposed, then its
@@ -1068,7 +1074,23 @@ class KitTools:
             self.use(manifest, save=True)
 
     def due(self):
-        return self.stale or self.checked is None or time.monotonic() - self.checked > (AWAY if self.away else RECHECK)
+        return self.stale or self.checked is None or time.monotonic() - self.checked > self.recheck()
+
+    def recheck(self):
+        """seconds after the last ask that the game is asked again: RECHECK; while it does not answer AWAY, and
+        AWAY_IDLE after AWAY_TRIES such asks in a row while the link stands by"""
+        if not self.away:
+            return RECHECK
+        return AWAY_IDLE if self.misses >= AWAY_TRIES and self.standing_by() else AWAY
+
+    def standing_by(self):
+        """whether the link to the game stands by (a call opens a session), as the backend says (one that cannot
+        say: no)"""
+        word = getattr(self.backend, "link_word", None)
+        try:
+            return callable(word) and word() == "standby"
+        except Exception:
+            return False
 
     def signature(self):
         return ((self.manifest or {}).get("revision"), (self.local or {}).get("revision"),
@@ -1181,10 +1203,11 @@ class KitTools:
         elif self.local_checked is None:
             await asyncio.wait({task}, timeout=FIRST_WAIT)
 
-    async def current(self, wait=False):
+    async def current(self, wait=False, ask=True):
         """the manifest in force. When it may have changed the game is asked in the background (refresh) and the
         clients hear when the lists changed; the caller waits for that with wait, or (at most FIRST_WAIT seconds) when
-        nothing is known yet"""
+        nothing is known yet. ask false: what is known only, the game is not asked (the 扩展 page while the link
+        stands by)"""
         if not self.loaded:
             self.loaded = True
             if self.manifest is None and self.store is not False and await self.installed() is not False:
@@ -1194,7 +1217,7 @@ class KitTools:
             self.stale = True
         if self.manifest is not None and await self.installed() is False:    # its folder went: ask (no game call)
             self.stale = True
-        if self.due():
+        if ask and self.due():
             task = self.refresh()
             if wait:
                 await asyncio.shield(task)
