@@ -188,7 +188,8 @@ class LocalSeams(LocalDaemon, unittest.TestCase):
         self.assertEqual((first["owner"], first["hear"], first["call"], first["args"]),
                          ("companion", "fx:said", "fx.echo", {"text": "听到"}))
         self.assertEqual((second["owner"], second["hear"], second["note"]), ("companion", "game:combat", "a pull"))
-        self.assertEqual(self.ok("GET", "/api/local")["extensions"][0]["state"], "running")   # started to describe
+        self.assertTrue(until(lambda: self.ok("GET", "/api/local")["extensions"][0]["state"] == "running"),
+                        self.ok("GET", "/api/local"))                     # started to describe (it may still be starting)
         self.assertTrue(until(lambda: self.kit.asked("kit.app.open")))     # the game source: the temporary app
         self.assertEqual(self.kit.asked("kit.app.open")[-1]["temp"]["hear"], ["game:combat"])
         with self.watched() as (calls, _):
