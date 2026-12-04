@@ -689,14 +689,22 @@ def load_cached(path):
     return data if isinstance(data, dict) and isinstance(data.get("extensions"), list) else None
 
 
+SAVED = {}                                  # path -> the revision written there last by this process
+
+
 def save_cached(path, manifest):
-    """whether it was kept"""
+    """whether it was kept. The same revision is not written again (each view of each session took it: 56 KB on the
+    loop each time)"""
+    revision = manifest.get("revision") if isinstance(manifest, dict) else None
+    if revision is not None and SAVED.get(str(path)) == revision and Path(path).exists():
+        return True
     try:
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(path.name + ".tmp")
         tmp.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
         os.replace(tmp, path)
+        SAVED[str(path)] = revision
         return True
     except OSError:
         return False
@@ -1367,11 +1375,15 @@ class KitTools:
             folder = None if self.held(e) else e.get("skills")   # (not allowed yet: its words are not read)
             if isinstance(folder, str) and folder and os.path.isabs(folder):
                 owners.append((e, None, None, Path(folder)))
+        wanted = []
         for ext, app, docs, folder in owners:
             if folder is None or os.path.normcase(str(folder)) in read:
                 continue
             read.add(os.path.normcase(str(folder)))
-            for s in skills_from(folder):
+            wanted.append((ext, app, docs, folder))
+        found = await asyncio.to_thread(lambda: [skills_from(w[3]) for w in wanted])   # (the disk: not on the loop)
+        for (ext, app, docs, folder), skills in zip(wanted, found):
+            for s in skills:
                 prompt = s["name"] if s["name"] not in seen else f"{(app or ext)['id']}-{s['name']}"
                 if prompt in seen:                         # that one too (a local extension with a game one's id): none
                     continue
@@ -1390,8 +1402,9 @@ class KitTools:
         addons = await self.addons_dir()
         if m:
             hub = self.exts.get("kit")
-            lines = [self.doc_of(addons, hub) or "# WuxianKit\n\nEach capability of its extensions is a tool "
-                                                 "wk_<extension>_<name>.", "", "## Extensions on", ""]
+            hub_doc = await asyncio.to_thread(self.doc_of, addons, hub)     # (the disk: not on the loop)
+            lines = [hub_doc or "# WuxianKit\n\nEach capability of its extensions is a tool wk_<extension>_<name>.",
+                     "", "## Extensions on", ""]
             later = newer(m)
             if later:
                 lines[:0] = [f"> {update_note(later)}", ""]
@@ -1567,7 +1580,7 @@ class KitTools:
             raise ToolError(f"no extension {eid!r} in the game's WuxianKit or on this computer; there: "
                             f"{', '.join(dict.fromkeys([*self.exts, *self.local_exts])) or 'none'}")
         addons = await self.addons_dir()
-        body = (self.doc_of(addons, ext) or "").strip()
+        body = (await asyncio.to_thread(self.doc_of, addons, ext) or "").strip()   # (the disk: not on the loop)
         head = re.match(r"#\s+(.+)\n*", body)                # the guide's own title, else the one in the game
         title, body = (head.group(1).strip(), body[head.end():]) if head else (ext.get("title") or eid, body)
         lines = [f"# {title}", "", f"Extension id `{eid}` (tools wk_{eid}_*), from the addon {ext.get('addon') or '?'}; "

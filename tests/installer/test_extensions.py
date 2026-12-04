@@ -106,6 +106,10 @@ class Catalog(unittest.TestCase):
         cat.refresh()
         self.assertEqual(X.listed_folders(store), {"Demo"})
         self.assertIsNone(X.listed_folders(self.dir / "none.json"))
+        with mock.patch.object(Path, "read_text", side_effect=AssertionError("read again")):
+            self.assertEqual(X.listed_folders(store), {"Demo"})              # the file the same: not read again
+        store.write_text(json.dumps({"addons": [{"folder": "Other"}]}), encoding="utf-8")
+        self.assertEqual(X.listed_folders(store), {"Other"})                 # changed (its size): read
 
     def test_a_catalog_starts_from_the_one_kept(self):
         """load(): the store's addons while nothing was read (the version report knows them before the first read);

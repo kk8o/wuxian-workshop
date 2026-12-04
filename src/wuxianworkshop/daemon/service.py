@@ -273,6 +273,7 @@ class Service:
         self.ready_session = None            # the UI session whose kit.ready had its round: a second one is a new start
         self.apps_seen = None                # (UI session, kit.apps rows) as the last round read them, kept by kit.app
         self.reconciling = None              # the Future of the last round reconcile_later started
+        self.manifest_read = None            # ((path, mtime_ns, size), manifest): kit_manifest_known's disk read
         self.reacting = None                 # an asyncio.Lock: the apps' own reactions are put and taken one at a time
         self.quiet = Quiet()                 # the event topics the game need not ring for: those nobody listens to
         if self.worker is not None:
@@ -2611,11 +2612,18 @@ class Service:
         if kept:
             return kept[-1]
         from ..paths import state_dir
-        try:
-            manifest = json.loads((state_dir() / "kit-manifest.json").read_text(encoding="utf-8"))
+        path = state_dir() / "kit-manifest.json"
+        try:                                  # (each round asks: read again only when the file changed)
+            st = path.stat()
+            mark = (str(path), st.st_mtime_ns, st.st_size)
+            if self.manifest_read is not None and self.manifest_read[0] == mark:
+                return self.manifest_read[1]
+            manifest = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return None
-        return manifest if isinstance(manifest, dict) else None
+        manifest = manifest if isinstance(manifest, dict) else None
+        self.manifest_read = (mark, manifest)
+        return manifest
 
     @staticmethod
     def kit_kind(manifest, cap):
