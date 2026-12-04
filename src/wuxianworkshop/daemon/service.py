@@ -742,7 +742,10 @@ class Service:
                         slots_left=(MB.POOL - comp.slot + 1) if comp.slot is not None else None, hb=s.hb if s else None,
                         ping_p50=rtts[len(rtts) // 2] if rtts else None, last_frame=comp.last_frame,
                         addon_version=s.version_text if s else None, pour=self.can_pour(),
-                        slot_rate=round(comp.slot_rate(time.time(), s) * 60, 2) if comp.slot is not None else None)
+                        slot_rate=round(comp.slot_rate(time.time(), s) * 60, 2) if comp.slot is not None else None,
+                        # hours until the mailbox is used up at the last hour's pace (transport/link.py)
+                        slots_hours=(round(comp.slots_hours(time.time(), s), 1)
+                                     if comp.slot is not None and hasattr(comp, "slots_hours") else None))
             watch = sorted(str(p) for p in list(comp.watched))      # the worker thread may change it meanwhile
             reload_pending = comp.reload_pending()
         link["mode"] = self.link_mode

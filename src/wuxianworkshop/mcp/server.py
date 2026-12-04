@@ -510,6 +510,7 @@ def build_server(backend, name="wuxian"):
         - link.blocked "missing": the running game's folder has no WoWBridge yet (a new client); ask the user to exit
           the game (the program then installs it) and start it again.
         - link.slots_left: messages this game process can still receive; at 0 nothing reaches the game until a restart.
+          link.slots_hours: about how many hours they last at the last hour's pace.
         - reload_pending true: a reload button waits for the player's click. watch: the files hot-loaded on every save.
         - mcp.stale true (only when this server runs on stdio): it runs old code and may lack tools. You cannot fix that:
           tell the user mcp.action.
