@@ -1,7 +1,19 @@
 -- WoWBridge for addons: WoWBridge.Bind(<the addon's name>) gives a handle with the calls an addon makes for the agent that
 -- works on it through 无限工坊 (MCP `events`, `call`, `respond`, `addon_api`):
---   handle:Emit(topic, data)       an event: what happened, as data (no chat line, no print); the agent reads or waits for
---                                  it with `events`
+--   handle:Emit(topic, data[, opts])   an event: what happened, as data (no chat line, no print); the agent reads or
+--                                  waits for it with `events`. Returns ok, why (0.10.3; before: ok alone): true, "sent"
+--                                  (in the link's queue), true, "queued" (waits for the link, or for room: opts.keep),
+--                                  true, "muted" (standing by on a topic nobody listens to: it waits for the next
+--                                  session, and a newer one of the addon's on the topic takes its place, uncounted), true,
+--                                  "cut" (its data over MAX bytes: {"cut":true,"bytes":n} went in its place); false,
+--                                  "rate" (over RATE a second) or false, "full" (the link's queue full): dropped and
+--                                  counted ("x" on the addon's next event). opts.keep = true: one that would be dropped so
+--                                  waits instead (at most KEPT an addon, the oldest then dropped and counted) and goes, in
+--                                  the order emitted, as soon as there is room: true, "queued". A muted or kept event's
+--                                  data is written when it goes: change no table of it after the Emit
+--   handle:Listening(topic)        (0.10.3) whether an app is there to read events now (a session on, or one standing by
+--                                  and heard from) and, given a topic, the app did not say nobody listens to it: an addon
+--                                  can spare work for nobody
 --   handle:Expose(name, fn, doc)   a function the agent may call with `call`: fn gets the call's arguments (a table made
 --                                  from JSON) and its first return value goes back as JSON; `doc` says what it does
 --   handle:Request(topic, data, callback, timeout)   a question for the agent: an event that carries a request id, which
@@ -22,7 +34,7 @@
 --                                  array of at most OVERVIEW_ROWS rows { text = a string of 1..OVERVIEW_TEXT bytes, note
 --                                  = a string of at most OVERVIEW_NOTE bytes (small words at the line's end) or nil,
 --                                  tone = "ok" | "warn" | "bad" or nil (the line's dot: green, amber, red, else grey),
---                                  click = a function or nil (a click on the line: pcall(click)) }; anything else is an
+--                                  click = a function or nil (a click on the line; its error goes to the error handler) }; anything else is an
 --                                  error at the caller. text and note are plain text: the panel shows them as they are
 --                                  (a | starts no colour or link). The addons' lines come in the order the addons first
 --                                  bound, each addon's in the order given; an open panel shows them at once. They last
@@ -36,6 +48,8 @@
 -- "dropped", and one whose time ran out meanwhile is not asked at all). Events are best effort: at most QUEUE of them, or
 -- QUEUE_BYTES of their text, wait in the link's queue (more are dropped and counted); small ones go up several to a
 -- frame, and a run's result goes up before them. Topics and addon names are at most NAME_MAX bytes.
+-- WoWBridge.Language() is the language WoWBridge speaks ("zhCN" or "enUS"), WoWBridge.Size(data) the bytes an event's
+-- data takes as it is written (EVENT_DEPTH levels; over MAX it goes cut) (both 0.10.3).
 -- An addon that uses this names WoWBridge in its .toc (## OptionalDeps: WoWBridge): addons load in name order, and one
 -- that loads before WoWBridge finds no WoWBridge to bind to.
 -- A call reaches WoWBridge.Call(addon, name, args) as data (a CALL record that Agent.lua reads, from 0.9.7) or, for a
@@ -53,12 +67,20 @@ local WB = _G.WoWBridge
 local Json = ns.Json
 
 local RATE, BURST, MAX, KEEP, QUEUE, QUEUE_BYTES, NAME_MAX = 10, 20, 8000, 20, 40, 6000, 64
+local KEPT = 50       -- events an addon's opts.keep holds back at most
+local AGAIN = 0.2     -- s between tries of the kept events while there is no room
 
-local addons = {}     -- addon -> { exposed = { name -> { fn, doc } }, order = { names }, topics = { topic -> n },
-                      -- progress = { name -> fn (OnProgress) }, tokens, at, dropped }
-local waiting = {}    -- events from before the link was online, oldest first: { text, entry, topic, request, deadline }
-local pending = {}    -- request id -> { addon, topic, callback }, until answered or timed out
-local asked = 0       -- requests made in this UI session (the ids: "<WoWBridge session>.<n>")
+-- On the namespace (0.10.3): a hot load of WoWBridge runs this file again, and the addons' handles, the events waiting
+-- and the requests asked keep going (they were lost: a request's answer found no callback)
+-- addons: addon -> { exposed = { name -> { fn, doc } }, order = { names }, topics = { topic -> n }, progress = { name ->
+--   fn (OnProgress) }, tokens, at, dropped, kept = { { topic, data } } (opts.keep) }
+-- waiting: events from before the link was online, oldest first: { entry, addon, topic, text (written: all but the
+--   closing brace) or data (a muted one, written when it goes), x, muted, request, deadline }
+-- pending: request id -> { addon, topic, callback }, until answered or timed out; asked: requests made in this UI
+--   session (the ids: "<WoWBridge session>.<n>"); quietGen, quietBy: what the muted flags were last decided by
+ns.api = ns.api or { addons = {}, waiting = {}, pending = {}, asked = 0 }
+local api = ns.api
+local addons, waiting, pending = api.addons, api.waiting, api.pending
 local OVERVIEW_ROWS, OVERVIEW_TEXT, OVERVIEW_NOTE = 6, 60, 30
 local TONES = { ok = true, warn = true, bad = true }
 -- the panel's 正在使用: order = { addon -> the turn it first bound in }, n = the turns given, rows = { addon -> its rows
@@ -70,9 +92,10 @@ local overview = ns.overview
 local function Entry(addon)
 	local e = addons[addon]
 	if not e then
-		e = { exposed = {}, order = {}, topics = {}, progress = {}, tokens = BURST, at = GetTime(), dropped = 0 }
+		e = { exposed = {}, order = {}, topics = {}, progress = {}, tokens = BURST, at = GetTime(), dropped = 0, kept = {} }
 		addons[addon] = e
 	end
+	e.kept = e.kept or {}
 	return e
 end
 
@@ -98,8 +121,21 @@ local function Safe(fn, ...)
 	return failed
 end
 
--- the event's text as it goes now: a request says how long it still waits
+-- an event's data as it is written: the JSON text, and whether it was cut (over MAX bytes)
+local function Body(data)
+	local body = Json.Encode(data, WB.EVENT_DEPTH)
+	if #body > MAX then return ('{"cut":true,"bytes":%d}'):format(#body), true end
+	return body, false
+end
+
+-- the event's text as it goes now (a muted one written now: newer ones took its place meanwhile); a request says how
+-- long it still waits
 local function Out(item)
+	if not item.text then
+		item.text = '{"a":' .. Json.Encode(item.addon) .. ',"t":' .. Json.Encode(item.topic) .. ',"d":' .. Body(item.data)
+			.. ((item.x or 0) > 0 and (',"x":' .. item.x) or "")
+		item.data = nil
+	end
 	if not item.deadline then return item.text .. "}" end
 	return item.text .. (',"w":%d}'):format(math.max(1, math.floor(item.deadline - GetTime())))
 end
@@ -107,7 +143,7 @@ end
 -- the oldest event waiting goes to make room: counted for its addon (its next event says so); a request is called back
 local function Evict()
 	local old = table.remove(waiting, 1)
-	old.entry.dropped = old.entry.dropped + 1
+	old.entry.dropped = old.entry.dropped + 1 + (old.x or 0)   -- (what it would have said, too)
 	local p = old.request and pending[old.request]
 	if p then
 		pending[old.request] = nil
@@ -125,33 +161,100 @@ local function Flush()
 	end
 end
 
--- an event out (or waiting for the link), a request with its id and the seconds it waits; false when it was dropped
-local function Send(self, topic, data, request, timeout)
-	local e = Entry(self.addon)
-	local now = GetTime()
-	e.tokens, e.at = math.min(BURST, e.tokens + (now - e.at) * RATE), now
-	local online = Online()
-	if e.tokens < 1 or (online and not Room()) then   -- too many, or the link is busy: counted, and the next one says so
+-- an event behind the ones still waiting, in order
+local function Wait(item)
+	if #waiting >= ((ns.Link.CanStandBy and ns.Link.CanStandBy()) and QUEUE or KEEP) then Evict() end   -- (standing
+	                                                    -- by: they ring, and go in a second or two)
+	waiting[#waiting + 1] = item
+	Flush()
+end
+
+-- whether the app said nobody listens to the topic (Link.lua: standing by, such an event rings no doorbell)
+local function Muted(topic)
+	return ns.Link.Muted ~= nil and ns.Link.Muted(topic) == true
+end
+
+local Later
+
+-- an event held back for room (opts.keep): at most KEPT an addon, the oldest then dropped and counted
+local function Keep(e, topic, data)
+	if #e.kept >= KEPT then
+		table.remove(e.kept, 1)
 		e.dropped = e.dropped + 1
-		return false
+	end
+	e.kept[#e.kept + 1] = { topic = topic, data = data }
+	Later()
+	return true, "queued"
+end
+
+-- an event out (or waiting for the link), a request with its id and the seconds it waits: ok, why (handle:Emit). keep:
+-- one there is no room for goes to the addon's kept events; retry: one of those, tried again (not counted again)
+local function Send(addon, topic, data, request, timeout, keep, retry)
+	local e = Entry(addon)
+	local now = GetTime()
+	local online = Online()
+	if not online and not request and Muted(topic) then
+		-- decided once, here: it waits, rings nothing, and the addon's newer one on the topic takes its place (what
+		-- the older said of drops goes with the newer); written when it goes
+		local x = e.dropped
+		for i = #waiting, 1, -1 do
+			local old = waiting[i]
+			if old.muted and old.entry == e and old.topic == topic then
+				x = x + (old.x or 0)
+				table.remove(waiting, i)
+				break
+			end
+		end
+		e.dropped = 0
+		e.topics[topic] = (e.topics[topic] or 0) + 1
+		Wait({ entry = e, addon = addon, topic = topic, data = data, x = x, muted = true })
+		return true, "muted"
+	end
+	e.tokens, e.at = math.min(BURST, e.tokens + (now - e.at) * RATE), now
+	local why = e.tokens < 1 and "rate" or (online and not Room()) and "full" or nil
+	if why then                                       -- too many, or the link is busy
+		if retry then return false, why end
+		if keep then return Keep(e, topic, data) end
+		e.dropped = e.dropped + 1                     -- counted, and the next one says so
+		return false, why
 	end
 	e.tokens = e.tokens - 1
 	e.topics[topic] = (e.topics[topic] or 0) + 1
-	local body = Json.Encode(data, WB.EVENT_DEPTH)
-	if #body > MAX then body = ('{"cut":true,"bytes":%d}'):format(#body) end
-	local item = { entry = e, topic = topic, request = request, deadline = request and now + timeout,
-		text = '{"a":' .. Json.Encode(self.addon) .. ',"t":' .. Json.Encode(topic) .. ',"d":' .. body
+	local body, cut = Body(data)
+	local item = { entry = e, addon = addon, topic = topic, request = request, deadline = request and now + timeout,
+		x = e.dropped, text = '{"a":' .. Json.Encode(addon) .. ',"t":' .. Json.Encode(topic) .. ',"d":' .. body
 			.. (e.dropped > 0 and (',"x":' .. e.dropped) or "") .. (request and (',"r":"%s"'):format(request) or "") }
 	e.dropped = 0
 	if online and #waiting == 0 then
 		ns.Link.Send(Out(item), "event")
-	else                                                    -- behind the ones still waiting, in order
-		if #waiting >= ((ns.Link.CanStandBy and ns.Link.CanStandBy()) and QUEUE or KEEP) then Evict() end   -- (standing
-		                                                    -- by: they ring, and go in a second or two)
-		waiting[#waiting + 1] = item
-		Flush()
+		return true, cut and "cut" or "sent"
 	end
-	return true
+	Wait(item)
+	return true, cut and "cut" or "queued"
+end
+
+-- the kept events (opts.keep), each addon's in the order emitted, as far as there is room; again in AGAIN s while some
+-- are left
+local function Pump()
+	api.pumping = nil
+	local left = false
+	for addon, e in pairs(addons) do
+		local kept = e.kept
+		while kept and kept[1] do
+			if not Send(addon, kept[1].topic, kept[1].data, nil, nil, false, true) then
+				left = true
+				break
+			end
+			table.remove(kept, 1)
+		end
+	end
+	if left then Later() end
+end
+
+function Later()
+	if api.pumping then return end
+	api.pumping = true
+	C_Timer.After(AGAIN, Pump)
 end
 
 local function Topic(topic, call)
@@ -160,19 +263,31 @@ local function Topic(topic, call)
 	end
 end
 
-local function Emit(self, topic, data)
-	Topic(topic, "Emit(topic, data)")
-	return Send(self, topic, data)
+local function Emit(self, topic, data, opts)
+	Topic(topic, "Emit(topic, data, opts)")
+	if opts ~= nil and type(opts) ~= "table" then error("Emit(topic, data, opts): opts is a table { keep = true } or nil", 2) end
+	local keep = opts ~= nil and opts.keep == true
+	local e = keep and addons[self.addon]
+	if e and e.kept and e.kept[1] then return Keep(e, topic, data) end   -- behind the addon's kept ones, in order
+	return Send(self.addon, topic, data, nil, nil, keep)
+end
+
+-- whether an app reads events now, and (a topic) wants this one
+local function Listening(self, topic)
+	if topic ~= nil then Topic(topic, "Listening(topic)") end
+	local link = ns.Link
+	if not (link and link.Reachable and link.Reachable()) then return false end
+	return topic == nil or not Muted(topic)
 end
 
 local function Request(self, topic, data, callback, timeout)
 	Topic(topic, "Request(topic, data, callback, timeout)")
 	if type(callback) ~= "function" then error("Request(topic, data, callback, timeout): callback is a function", 2) end
 	timeout = math.max(1, math.min(tonumber(timeout) or 60, 600))
-	asked = asked + 1
-	local id = ("%d.%d"):format(ns.session or 0, asked)
+	api.asked = api.asked + 1
+	local id = ("%d.%d"):format(ns.session or 0, api.asked)
 	pending[id] = { addon = self.addon, topic = topic, callback = callback }
-	if not Send(self, topic, data, id, timeout) then
+	if not Send(self.addon, topic, data, id, timeout) then
 		pending[id] = nil
 		C_Timer.After(0, function() Safe(callback, nil, "dropped") end)
 		return nil
@@ -263,7 +378,11 @@ function ns.OverviewRows()
 	return out
 end
 
-local Handle = { Emit = Emit, Expose = Expose, Request = Request, OnProgress = OnProgress, Overview = Overview }
+-- the handles' methods: one table on the namespace, so that the handles from before a hot load get the new ones
+ns.apiHandle = ns.apiHandle or {}
+local Handle = ns.apiHandle
+Handle.Emit, Handle.Expose, Handle.Request, Handle.OnProgress, Handle.Overview, Handle.Listening =
+	Emit, Expose, Request, OnProgress, Overview, Listening
 Handle.__index = Handle
 
 -- the handle of an addon (its name: the first ... of its files)
@@ -344,7 +463,21 @@ function WB.Describe(addon, brief)
 	return Json.Encode({ addons = all })
 end
 
-C_Timer.NewTicker(1, Flush)      -- what waited goes once the link is online
+-- the language WoWBridge speaks ("zhCN" or "enUS": the panel's setting, else the client's)
+function WB.Language()
+	return ns.lang == "zhCN" and "zhCN" or "enUS"
+end
+
+-- the bytes of an event's data as it is written (EVENT_DEPTH levels), before any cut (over MAX it goes cut)
+function WB.Size(data)
+	return #Json.Encode(data, WB.EVENT_DEPTH)
+end
+
+if api.ticker then api.ticker:Cancel() end         -- (the one from before a hot load)
+api.ticker = C_Timer.NewTicker(1, function()       -- what waited goes once the link is online, and what was kept
+	Flush()
+	if not api.pumping then Pump() end
+end)
 
 -- the fn an addon gave OnProgress for one of its names, or nil (Agent.lua asks as that name's answer goes up)
 function ns.ProgressWatcher(addon, name)
@@ -356,12 +489,18 @@ end
 function ns.EventsWaiting() return #waiting end
 
 -- the ones of them that ring the doorbell: those whose topic `muted(topic)` does not keep quiet (the app said nobody
--- listens; they go with the next session's Flush)
+-- listens; they go with the next session's Flush). Decided as each was emitted (Send), and again for all only when the
+-- quiet topics in force change (Link.QuietGen) or another `muted` asks: not every event on every tick
 function ns.EventsRinging(muted)
 	if not muted then return #waiting end
+	local gen = ns.Link.QuietGen and ns.Link.QuietGen()
+	if gen ~= api.quietGen or muted ~= api.quietBy then
+		api.quietGen, api.quietBy = gen, muted
+		for _, item in ipairs(waiting) do item.muted = not item.request and muted(item.topic) == true end
+	end
 	local n = 0
 	for _, item in ipairs(waiting) do
-		if not muted(item.topic) then n = n + 1 end
+		if not item.muted then n = n + 1 end
 	end
 	return n
 end
