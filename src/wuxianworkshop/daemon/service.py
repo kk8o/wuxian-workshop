@@ -58,6 +58,7 @@ from .api import ApiError, chunk_file, parse_run
 from .journal import REQUEST_ID
 from .kitcache import KIT, SHARED, KitCache
 from .notes import REASONS, Notes
+from .quiet import Quiet
 
 OWN_READS = ("kit.revision", "kit.manifest", "kit.capabilities", "kit.apps")   # what WuxianKit's views read of it for themselves
 
@@ -248,7 +249,9 @@ class Service:
         self.roster_sent = 0                 # how many times it was told (local_option: once for a change)
         self.roster_lock = None              # an asyncio.Lock: one telling at a time
         self.reacting = None                 # an asyncio.Lock: the apps' own reactions are put and taken one at a time
+        self.quiet = Quiet()                 # the event topics the game need not ring for: those nobody listens to
         if self.worker is not None:
+            self.worker.quiet_now = self.quiet.current   # (daemon/quiet.py; the Companion says them to the game)
             self.worker.before_load = self.watch_saved   # the saves of a watch keep a version first
             self.worker.on_session = self.session_started
             self.worker.on_up = self.link_came_up
@@ -1246,6 +1249,7 @@ class Service:
 
         loop, arrived = asyncio.get_running_loop(), asyncio.Event()
         stop = self.journal.subscribe(loop, lambda e: arrived.set() if matches(e) else None)   # before the first look
+        heard = self.quiet.listen(addon, topics)    # what it asks for rings in the game now (daemon/quiet.py)
         try:
             events, next_id, truncated = pick()
             if not events and wait:
@@ -1256,6 +1260,7 @@ class Service:
                 events, next_id, truncated = pick()
         finally:
             stop()
+            heard()
         comp = getattr(self.worker, "comp", None)          # the UI session: another one may run another WuxianKit
         return dict(events=events, next=next_id, truncated=truncated, session=getattr(comp, "current", None))
 

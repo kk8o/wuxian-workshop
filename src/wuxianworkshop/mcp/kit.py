@@ -1274,7 +1274,9 @@ class KitTools:
         while True:
             t0 = time.monotonic()
             try:
-                answer = await self.backend.addon_events(ADDON, "kit.*", since, 100, self.wait_events)
+                # kit.changed and kit.ready, all that heard() reads: a wait on kit.* would also have the game ring for
+                # kit.dropped and kit.extension (daemon/quiet.py), and a glob rather than a list any daemon takes
+                answer = await self.backend.addon_events(ADDON, "kit.[cr]*", since, 100, self.wait_events)
             except Exception:                              # the daemon away: try again later (not a cancel)
                 answer = None
             if not isinstance(answer, dict) or "next" not in answer:

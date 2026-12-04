@@ -545,7 +545,7 @@ class McpTools(unittest.TestCase):
         asyncio.run(mcp.call_tool("respond", {"request": "12.3", "data": {"text": "x"}}))
         self.assertFalse(tools["respond"].annotations.read_only_hint)
         self.assertEqual(sorted(tools["call"].input_schema["properties"]), ["addon", "args", "name", "timeout_ms"])
-        watch = [("addon_events", ("WuxianKit", "kit.*", -1, 100, 300)),     # WuxianKit's watch, whenever it runs,
+        watch = [("addon_events", ("WuxianKit", "kit.[cr]*", -1, 100, 300)),  # WuxianKit's watch, whenever it runs,
                  ("addon_events", ("local", "local.*", -1, 100, 300))]        # and the local extensions'
         self.assertEqual([c for c in backend.calls if c not in watch],
                          [("status", ()), ("addon_api", ("WuxianKit", True)),  # not running: no call of it, no wk_ tools
