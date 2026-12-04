@@ -42,8 +42,18 @@ writes, with its line:
     this client refuses one in addon code (SECRET_DOES, CONVERTS: arithmetic, < >, == against its own type, #, indexing
     a string, a table key, testing a boolean, a numeric for, math / string functions); "secret-arg" (error): passed to a
     function that takes no secret values from addon code (SecretArguments AllowedWhenUntainted or NotAllowed). A result
-    passed to canaccessvalue / issecretvalue (or to an addon's own test named like isSecret) is not reported; those
-    secret only in a restricted state (SecretWhen…, SecretIn…: plain out of combat) are one note ("secret-maybe")
+    passed to canaccessvalue / issecretvalue (or to an addon's own test named like isSecret) is not reported
+  - "secret-unchecked" (warning): the same uses of a value that is secret only in a restricted state (combat, an
+    encounter, chat lockdown …), not tested with issecretvalue / canaccessvalue first: the result of a function the
+    manual marks SecretWhen… / SecretIn… (UnitGUID(unit), UnitClass; not with the constant unit "player" where the
+    restriction is a unit's identity, casts or power: PLAYER_PLAIN), and an event's payload in its handler (the
+    manual's SecretPayloads / SecretWhen… / SecretIn… on the event, and SECRET_PAYLOADS: what the live client gave as
+    secret where the manual says nothing). == and ~= count there also against a value of unknown type (msg ==
+    ERR_SOMETHING). A handler is a function whose first or second parameter is named like event (the payload follows
+    it), a function given to SetScript("OnEvent") (the second parameter), or one stored under an event's name
+    (frame:CHAT_MSG_SYSTEM(msg)); its event is the one an if on the event parameter selects (if event ==
+    "UI_ERROR_MESSAGE" then), else every event the file registers on its frame (all must give a secret there). Past
+    SECRET_WARNINGS in a report, the rest are one note ("secret-unchecked")
 A name this client does not have (missing-lib, lua52, nil in the running game) is an error where nil surely fails:
 called, indexed or computed with where the function always gets (the main chunk: when the file loads), or passed to a
 function there; it is a warning where the read keeps it (local X = X, in a table) and nothing so uses it, only tests it
@@ -207,6 +217,29 @@ CONVERTS = {    # Lua functions that turn their arguments into numbers or string
 }
 CONVERT_ARGS = {"select": {0}}  # only these arguments (from 0) are converted: select(n, ...) passes the rest on
 TAKES_SECRETS = GUARDS | {"scrub", "secretwrap"}    # the manual says AllowedWhenUntainted, the client takes them anyway
+# a unit's restrictions taken as plain for the addon's own character: a function's result with the constant unit "player"
+# first (UnitGUID("player"): seen plain in the live client; the casts and the power by the same reading), an event's
+# payload when the file registers the event only with RegisterUnitEvent(event, "player"). Not health, stats, auras or
+# threat: those of the player are secret in combat too
+PLAYER_PLAIN = {"SecretWhenUnitIdentityRestricted", "SecretWhenUnitNameIdentityRestricted",
+                "SecretWhenUnitSpellCastRestricted", "SecretWhenUnitPowerRestricted", "SecretWhenUnitPowerMaxRestricted"}
+SECRET_WARNINGS = 20            # "secret-unchecked" warnings one by one in a report; the rest in a note
+# event payloads the live client gave as secret values where the API manual says nothing (the manual's own flags on an
+# event come first): event -> (the payload's indexes from 0, why). UI_ERROR_MESSAGE's message: an addon's
+# `if msg == TRANSFER_ABORT_TOO_MANY_INSTANCES` raised "attempt to compare local 'msg' (a secret string value …)" in
+# 1.60.1 (12-05); its errorType was not seen so
+SECRET_PAYLOADS = {"UI_ERROR_MESSAGE": ((1,), "seen secret in the live client")}
+# a CHAT_MSG_* event the manual does not mark (CHAT_MSG_LOOT, CHAT_MSG_MONEY …): its text (payload 1) like the marked
+# ones' (SecretInChatMessagingLockdown: CHAT_MSG_SYSTEM's text was secret in the same addon); not the addon channel,
+# whose prefix addons compare to read it and which nothing showed secret
+CHAT_TEXT_WHY = "chat text: seen secret in the live client"
+CHAT_PLAIN = {"CHAT_MSG_ADDON", "CHAT_MSG_ADDON_LOGGED"}
+EVENT_PARAM = re.compile(r"^(event|evt|ev|eventname|event_name)$", re.I)   # an event handler's parameter (1st or 2nd)
+EVENT_NAME = re.compile(r"^[A-Z][A-Z0-9]*(_[A-Z0-9]+)+$")     # a handler stored under an event's name
+EVENTS, NOT_EVENTS = -1, -2     # _flow's state: the events a handler may / does not handle here (keys beside registers)
+SECRET_UNCHECKED_HINT = ("in a restricted state (combat, an encounter, chat lockdown …) it is a secret value: test it "
+                         "first, if issecretvalue and issecretvalue(v) then return end (or canaccessvalue(v)); to show "
+                         "it, hand it as it is to FontString:SetText or SetFormattedText, which take secret values")
 SYNTAX_HINTS = (    # (a part of 5.1's error, the source text near it) -> hint
     ("'/'", "//", "Lua 5.1 has no integer division (//): use math.floor(a / b)"),
     ("'goto'", "goto", "Lua 5.1 has no goto: use a flag, break, or an early return (a 'continue' can be an if around the "
@@ -259,7 +292,7 @@ class _Reader:
 
     def function(self):
         f = dict(source=self.string(), line=self.int(), last=self.int())
-        f["nups"], _, _, f["maxstack"] = self.take(4)  # nups, numparams, is_vararg, maxstacksize
+        f["nups"], f["nparams"], f["vararg"], f["maxstack"] = self.take(4)
         n = self.int()
         f["code"] = list(struct.unpack(f"{self.e}{n}I", self.take(4 * n)))
         consts = []
@@ -478,14 +511,22 @@ def _upvalues_set(p, memo):
 
 def _merge(states):
     """where ways join: a register keeps what every way agrees it may hold; a call's result on one way and anything
-    else on another keep only the call's result (which the reads of globals do not see: as if it were not known)"""
+    else on another keep only the call's result (which the reads of globals do not see: as if it were not known), an
+    event's payload too; the events a handler may handle (EVENTS): those of every way, the events it does not
+    (NOT_EVENTS): those of all ways"""
     if len(states) == 1:
         return dict(states[0])
     keys = set(states[0]).intersection(*states[1:])
     out = {}
     for r in keys:
+        if r == NOT_EVENTS:
+            out[r] = frozenset.intersection(*(s[r] for s in states))
+            continue
         v = frozenset().union(*(s[r] for s in states))
-        calls = frozenset(o for o in v if o[0] == "c")
+        if r == EVENTS:
+            out[r] = v
+            continue
+        calls = frozenset(o for o in v if o[0] in ("c", "p"))
         out[r] = calls if calls else v
     return out
 
@@ -500,7 +541,13 @@ def _flow(main):
     uses: [(kind, call, result, line, extra)]: a call's result (index from 0) where the client refuses a secret value
     (SECRET_DOES's kinds; "eq": extra = the other side: ("k", Lua type) or ("c", ((call, result), ...)) or None; "arg":
     extra = (the called name or None, the argument's index)), checked: the calls whose results go to a test of secrecy
-    (GUARDS, or a function named like one: GUARD_NAME, local isSecret = issecretvalue or …)}.
+    (GUARDS, or a function named like one: GUARD_NAME, local isSecret = issecretvalue or …), firstarg: {call: its first
+    argument when a string constant}, params: [{fixed: the event a handler is stored under or None, index: the
+    payload's index from 0, name}]: the event payloads handlers get, puses: [(kind, param, line, extra, the events the
+    handler may handle there or None, those it does not or None)] like uses, pchecked: the params a test of secrecy
+    gets, registers: [(the object's name, event, the units)] obj:RegisterEvent("EVENT") and
+    obj:RegisterUnitEvent("EVENT", "unit", …)}. A local set from issecretvalue (local isS = issecretvalue or …) is a
+    test of secrecy under its name.
     A read of nil surely fails when its value is called, indexed, computed with or used as a key where the function
     always gets (no condition, loop or early return before it; the main chunk: when the file loads), directly or from a
     local of that function; or when the read always runs and its value is passed to a function or returned without
@@ -508,11 +555,23 @@ def _flow(main):
     condition: guarded.
     A register holds a set of origins: ("s", read) a value read in this function, ("u", read) one through an upvalue,
     ("k", text) a string constant, ("t", key) a table built here, ("e",) a table named like an environment, ("c", call,
-    result) a call's result"""
+    result) a call's result, ("n", number) a number constant, ("p", param) an event's payload, ("v",) a handler's event
+    name. Beside the registers a state has EVENTS / NOT_EVENTS: the events (by name) an if on the event name selects"""
     sites = []                   # per read: [name, line, base read, kept, fails, called, always runs, goes on]
     ctor = {}                    # a table built by NEWTABLE -> the keys set on it
-    out = dict(defines=set(), fdefines=set(), env=set(), calls=[], uses=[], checked=set())
+    out = dict(defines=set(), fdefines=set(), env=set(), calls=[], uses=[], checked=set(), firstarg={}, params=[],
+               puses=[], pchecked=set(), registers=[])
     memo = {}
+    pids = {}                    # (a handler, a payload's index) -> its index in out["params"]
+    handlers = {}                # a handler (id) -> (the event it is stored under or None, the object it is a script of)
+    aliases = set()              # the names of locals set from a test of secrecy (local isS = issecretvalue or …)
+    now = [None, None]           # the events the instruction followed may (EVENTS) and does not (NOT_EVENTS) handle
+
+    def pid(h, i, name):
+        if (h, i) not in pids:
+            pids[h, i] = len(out["params"])
+            out["params"].append(dict(fixed=handlers[h][0], obj=handlers[h][1], index=i, name=name, h=h))
+        return pids[h, i]
 
     def name_of(v):
         """the global (or global.field) a called value is, or None"""
@@ -526,6 +585,8 @@ def _flow(main):
         for o in v or ():
             if o[0] == "c":
                 out["uses"].append((kind, o[1], o[2], line, extra))
+            elif o[0] == "p":
+                out["puses"].append((kind, o[1], line, extra, now[0], now[1]))
 
     def side(st, x, K):
         """an operand of EQ as the other side of a comparison: ("k", Lua type), ("c", results) or None"""
@@ -580,7 +641,10 @@ def _flow(main):
             got.add(("e",))
         return frozenset(got) or None
 
-    def walk(f, upv):
+    def walk(f, upv, how=None, ev=(None, None)):
+        """how: ("key", NAME) a function stored under an event's name, ("onevent", the object's name or None) one given
+        to obj:SetScript("OnEvent");
+        ev: what the function that makes it knows of the events (EVENTS, NOT_EVENTS)"""
         code, K, lines = f["code"], f["consts"], f["lines"]
         n = len(code)
         nxt = _next_pcs(f)
@@ -596,6 +660,11 @@ def _flow(main):
                     if line & 0x3F == OP["MOVE"] and j in inner:
                         reassigned.setdefault((line >> 23) & 0x1FF, []).append(pc)
         stable = [not any(s <= pc < e for pc in written.get(r, []) + reassigned.get(r, [])) for _, s, e, r in locs]
+        for name, s, _e, r in locs:              # local isS = issecretvalue or function() return false end
+            if any(code[pc] & 0x3F == OP["GETGLOBAL"] and (code[pc] >> 6) & 0xFF == r and K[code[pc] >> 14] in GUARDS
+                   and not any(code[q] & 0x3F == OP["CALL"] and (code[q] >> 6) & 0xFF <= r for q in range(pc, s))
+                   for pc in range(max(s - 6, 0), s)):
+                aliases.add(name)
         begins = {}
         for i, (_, s, _e, _r) in enumerate(locs):
             begins.setdefault(s, []).append(i)
@@ -603,7 +672,28 @@ def _flow(main):
         env_locals = [(s, e, r) for name, s, e, r in locs if ENV_NAME.search(name)]
         start_value = {}                         # a stable local -> what it holds (from where it starts)
         incoming = {}                            # pc -> the states jumps bring there
-        state, falls = {}, True
+        state, falls = {key: v for key, v in zip((EVENTS, NOT_EVENTS), ev) if v is not None}, True
+        # an event handler: its parameters after the event's name (and its ...) are the event's payload
+        params = [nm or "" for nm, _s, _e in f["locals"][:f.get("nparams", 0)]]
+        k_ev = next((i for i, nm in enumerate(params[:2]) if EVENT_PARAM.match(nm)), None)
+        fixed = how[1] if how and how[0] == "key" else None
+        if k_ev is None and how and how[0] == "onevent" and len(params) >= 2:
+            k_ev = 1                             # SetScript("OnEvent", function(self, event, ...)): by its place
+        pfirst = None                            # the first parameter that is payload (None: not a handler)
+        if fixed:
+            pfirst = k_ev + 1 if k_ev is not None else 1 if params[:1] == ["self"] else 0
+            state = {EVENTS: frozenset([fixed])}
+        elif k_ev is not None:
+            pfirst = k_ev + 1
+            state = {k_ev: frozenset([("v",)])}
+        if pfirst is not None:
+            handlers[id(f)] = (fixed, how[1] if how and how[0] == "onevent" else None)
+            for j in range(pfirst, len(params)):
+                state[j] = frozenset([("p", pid(id(f), j - pfirst, params[j]))])
+        vbase = len(params) - pfirst if pfirst is not None and f.get("vararg", 0) & 2 else None
+        scripts = {}                             # obj:SetScript( / HookScript( base register -> [obj's name, "OnEvent"
+                                                 # its first argument]; obj:RegisterEvent( / RegisterUnitEvent( -> [obj's
+                                                 # name, None, the event, the units]
         label = {}                               # register -> the name of the global, upvalue or local it was read from
         local_names = {}                         # register -> [(startpc, endpc, name)] of the locals kept in it
         for name, s, e, r in locs:
@@ -617,6 +707,20 @@ def _flow(main):
 
         def from_up(st, r):                      # the registers from r up (B = 0: up to the top)
             return [st[x] for x in sorted(st) if x >= r]
+
+        def narrow(st, split, skips):
+            """what a way out of an if on the event's name knows of the events: EQ skips the next instruction (its
+            JMP) when the names are equal for A = 0, when they differ for A = 1"""
+            if split is not None:
+                eq_a, name = split
+                if skips == (eq_a == 0):
+                    st[EVENTS] = frozenset([name])
+                    st.pop(NOT_EVENTS, None)
+                elif EVENTS in st:
+                    st[EVENTS] = st[EVENTS] - {name}
+                else:
+                    st[NOT_EVENTS] = st.get(NOT_EVENTS, frozenset()) | {name}
+            return st
 
         for pc in range(n):
             if nxt[pc] is None:
@@ -641,13 +745,26 @@ def _flow(main):
                         elif o[0] == "t" and ENV_NAME.search(name):
                             out["env"] |= ctor[o[1]]
             if pc in heads:                      # a loop comes back here: only the stable locals are known
+                kept = {key: st[key] for key in (EVENTS, NOT_EVENTS) if key in st}    # and the event's name
                 st = {locs[i][3]: v for i, v in start_value.items() if locs[i][1] <= pc < locs[i][2]}
+                st.update(kept)
+            now[0], now[1] = st.get(EVENTS), st.get(NOT_EVENTS)
             sure = pc in always
             follow = pc + 1
+            split = None                         # an if on the event's name: (EQ's A, the name)
             if op == OP["MOVE"]:
                 put(st, a, st.get(b))
             elif op == OP["LOADK"]:
-                put(st, a, frozenset([("k", K[bx])]) if isinstance(K[bx], str) else None)
+                put(st, a, frozenset([("k", K[bx])]) if isinstance(K[bx], str) else
+                    frozenset([("n", K[bx])]) if isinstance(K[bx], float) else None)
+                if a - 2 in scripts and isinstance(K[bx], str):
+                    if scripts[a - 2][1] is None:
+                        scripts[a - 2][2] = K[bx]
+                    elif K[bx] == "OnEvent":
+                        scripts[a - 2][1] = True
+                for base, (_obj, mode, event, units) in scripts.items():   # RegisterUnitEvent(event, "player")
+                    if mode is None and event and a >= base + 3 and isinstance(K[bx], str):
+                        units.append(K[bx])
             elif op == OP["LOADNIL"]:
                 for r in range(a, b + 1):
                     st.pop(r, None)
@@ -705,6 +822,9 @@ def _flow(main):
                     touch("key", st.get(c), line)
                 st.pop(a, None)
                 put(st, a + 1, v)
+                if c & RK and K[c & 0xFF] in ("SetScript", "HookScript") + REGISTERS:
+                    obj = next((nm for s0, e0, nm in local_names.get(b, ()) if s0 <= pc < e0), None) or label.get(b)
+                    scripts[a] = ([obj, None, None, []] if K[c & 0xFF] in REGISTERS else [obj, False, None, None])
             elif op in (OP["CALL"], OP["TAILCALL"]):
                 fn = st.get(a)
                 use(fn, sure, call=True)
@@ -716,18 +836,36 @@ def _flow(main):
                 callee = name_of(fn)
                 call = len(out["calls"])
                 out["calls"].append((callee, line, b - 1 if b else None))
-                guard = callee in GUARDS or bool(GUARD_NAME.search(callee or label.get(a) or ""))
+                if args and args[0][1] and len(args[0][1]) == 1:
+                    (o,) = args[0][1]
+                    if o[0] == "k":
+                        out["firstarg"][call] = o[1]             # UnitGUID("player")
+                guard = (callee in GUARDS or bool(GUARD_NAME.search(callee or label.get(a) or ""))
+                         or label.get(a) in aliases)
                 for i, v in args:
                     if guard:
                         out["checked"].update(o[1] for o in v or () if o[0] == "c")
+                        out["pchecked"].update(o[1] for o in v or () if o[0] == "p")
                     else:
                         touch("arg", v, line, (callee, i))
+                if a in scripts and scripts[a][1] is None and scripts[a][2]:
+                    out["registers"].append((scripts[a][0], scripts[a][2], tuple(scripts[a][3])))
+                for r in [r for r in scripts if r >= a]:
+                    del scripts[r]
+                picked = None                    # select(n, ...) in a handler: the payload's n-th value on
+                if callee == "select" and len(args) >= 2:
+                    nums = [o[1] for o in args[0][1] or () if o[0] == "n"]
+                    if len(nums) == 1 and nums[0] >= 1 and nums[0] == int(nums[0]):
+                        picked = (int(nums[0]) - 1, [out["params"][o[1]] for o in args[1][1] or () if o[0] == "p"])
                 first = st.get(a + 1) if b != 1 else None
                 for r in [r for r in st if r >= a]:
                     del st[r]
                 if op == OP["CALL"]:             # its results: R(A) ... R(A + C - 2); C = 0: from R(A) to the top
                     for i in range(c - 1 if c else 1):
                         put(st, a + i, frozenset([("c", call, i)]))
+                        if picked and picked[1]:
+                            put(st, a + i, frozenset(("p", pid(p["h"], p["index"] + picked[0] + i, "..."))
+                                                     for p in picked[1]))
                 if fn and {sites[o[1]][0] for o in fn if o[0] in ("s", "u")} == {"setmetatable"} and c != 1:
                     put(st, a, first)            # setmetatable(t, mt) gives t back
             elif op == OP["RETURN"]:
@@ -747,6 +885,8 @@ def _flow(main):
                 for x, y in ((b, c), (c, b)):
                     if not x & RK:
                         touch("eq", st.get(x), line, side(st, y, K))
+                        if y & RK and isinstance(K[y & 0xFF], str) and ("v",) in st.get(x, ()):
+                            split = (a, K[y & 0xFF])     # if event == "CHAT_MSG_SYSTEM" then
             elif op in (OP["UNM"], OP["LEN"]):
                 use(st.get(b), sure)
                 touch("arith" if op == OP["UNM"] else "len", st.get(b), line)
@@ -777,12 +917,21 @@ def _flow(main):
                         ups.append(start_value.get(i) if i is not None and stable[i] else None)
                     else:
                         ups.append(upv[r] if r < len(upv) else None)
-                walk(q, ups)
+                after = pc + 1 + q["nups"]       # stored under an event's name, or given to SetScript("OnEvent")
+                nx = code[after] if after < n else 0
+                key = K[(nx >> 23) & 0xFF] if (nx & 0x3F == OP["SETTABLE"] and (nx >> 14) & 0x1FF == a
+                                               and (nx >> 23) & RK) else None
+                how = (("key", key) if isinstance(key, str) and EVENT_NAME.match(key) else
+                       ("onevent", scripts[a - 3][0]) if scripts.get(a - 3, [0, 0])[1] is True else None)
+                walk(q, ups, how, (st.get(EVENTS), st.get(NOT_EVENTS)))
                 st.pop(a, None)
                 follow = pc + 1 + q["nups"]
             elif op == OP["VARARG"]:
                 for r in [r for r in st if r >= a and (not b or r < a + b - 1)]:
                     del st[r]
+                if vbase is not None:            # local msg = ... in a handler (B = 0: the first one only)
+                    for i in range(b - 1 if b else 1):
+                        put(st, a + i, frozenset([("p", pid(id(f), vbase + i, "..."))]))
             elif op == OP["FORLOOP"]:
                 st.pop(a, None)
                 st.pop(a + 3, None)
@@ -814,9 +963,9 @@ def _flow(main):
                 label.pop(a, None)
             for t in nxt[pc]:
                 if pc < t < n and t != follow and op != OP["TESTSET"]:
-                    incoming.setdefault(t, []).append(dict(st))
+                    incoming.setdefault(t, []).append(narrow(dict(st), split, t == pc + 2))
             falls = follow in nxt[pc]
-            state = st
+            state = narrow(st, split, follow == pc + 2)
 
     walk(main, [])
     verdict = {}
@@ -926,6 +1075,7 @@ class Known:
         self.globals = set(BASE) | set(UI_GLOBALS) | set(LIBS)
         self.ns = {}                          # namespace -> its function names (Enum, Constants: their tables)
         self.events, self.restricted = set(), set()
+        self.payloads = {}                    # an event -> its entry (payload, raw)
         self.protected = set()
         self.functions = {}                   # a global or namespaced function (not an object's method) -> its entry
         self.enums = {n for n, t in getattr(ix, "tables", {}).items() if t.get("type") == "Enumeration"}   # lower case
@@ -942,6 +1092,7 @@ class Known:
                     self.globals.add(short)
             elif e["kind"] == "event":
                 self.events.add(short)
+                self.payloads[short] = item
                 if raw.get("HasRestrictions"):
                     self.restricted.add(short)
             elif e["kind"] == "table":
@@ -1034,6 +1185,26 @@ class Known:
             return None
         t = rets[i].get("t")
         return LUA_TYPES.get(t) or ("number" if str(t).lower() in self.enums else None)
+
+    def payload_secrecy(self, event, i):
+        """(why, the Lua type, the name) when an event's i-th payload value (from 0) may be a secret value in addon code:
+        the manual's SecretPayloads / SecretWhen… / SecretIn… on the event, else SECRET_PAYLOADS and the chat text
+        (CHAT_TEXT_WHY); None otherwise, and for a unit token or a table (no Lua type of LUA_TYPES)"""
+        item = self.payloads.get(event) or {}
+        payload = item.get("payload") or []
+        t = LUA_TYPES.get(payload[i].get("t")) if 0 <= i < len(payload) else None
+        if not t:
+            return None
+        flags = sorted(f for f, v in (item.get("raw") or {}).items()
+                       if v and (f == "SecretPayloads" or f.startswith(("SecretWhen", "SecretIn")))
+                       and f not in INPUT_SECRECY)
+        if flags:
+            why = flags[0]
+        elif event in SECRET_PAYLOADS:
+            why = SECRET_PAYLOADS[event][1] if i in SECRET_PAYLOADS[event][0] else None
+        else:
+            why = CHAT_TEXT_WHY if event.startswith("CHAT_MSG_") and event not in CHAT_PLAIN and i == 0 else None
+        return (why, t, payload[i].get("n")) if why else None
 
     def refuses_secrets(self, name):
         """a function's SecretArguments when it takes no secret values from addon code (AllowedWhenUntainted: only
@@ -1303,12 +1474,36 @@ SECRET_HINT = ("test it first: if canaccessvalue(v) then … end (or issecretval
                "versions run (behind WOW_PROJECT_ID, isClassic and the like), leave it")
 
 
+def _refused(kind, t, extra, k, calls, own, loose):
+    """what the client refuses (SECRET_DOES, CONVERTS) when a secret value of Lua type t is used as a "uses" entry's
+    kind and extra say: (code, the words) or None; loose: == and ~= count also against a value of unknown type"""
+    if kind == "arg":
+        callee, n = extra
+        if not callee or own(callee) or callee in TAKES_SECRETS:
+            return None
+        if callee in CONVERTS and n in CONVERT_ARGS.get(callee, (n,)):
+            return ("secret", f"passing it to {callee} ({CONVERTS[callee]}) fails in addon code")
+        if callee in k.functions and k.refuses_secrets(callee):
+            return ("secret-arg", f"{callee} takes no secret values from addon code ({k.refuses_secrets(callee)})")
+        return None
+    words, types = SECRET_DOES[kind]
+    if t not in types:
+        return None
+    if kind == "eq":                                 # == and ~= fail only against a value of the same type
+        other = (set() if extra is None else {extra[1]} if extra[0] == "k" else
+                 {k.result_type(calls[c][0], j) for c, j in extra[1] if c < len(calls) and calls[c][0]})
+        if not ({t, "number" if t == "curve" else t} & other or loose and (not other or None in other)):
+            return None
+    return ("secret", f"{words} fails in addon code")
+
+
 def _calls_and_secrets(s, rel, k, add, own):
     """one file's calls against the API manual: required arguments left out ("args-missing", an error), and results the
     manual says are always secret values (SecretReturns) used where the client refuses them ("secret", "secret-arg":
-    errors; SECRET_DOES, CONVERTS). Those it says are secret only in a restricted state (SecretWhen… / SecretIn…) are
-    mostly plain (this client's own values out of combat): they come back as [(api, "file:line")] for a note.
-    own(name): the addon (or one it depends on) defines that global or global.field, so it is not the client's"""
+    errors; SECRET_DOES, CONVERTS); those it says are secret only in a restricted state (SecretWhen… / SecretIn…) so
+    used: "secret-unchecked" (a warning), not for the constant unit "player" where the secrecy is the unit's identity
+    (PLAYER_PLAIN). own(name): the addon (or one it depends on) defines that global or global.field, so it is not the
+    client's"""
     calls = s.get("calls", [])
     for name, line, nargs in calls:
         if name and nargs is not None and name in k.functions and not own(name):
@@ -1316,45 +1511,65 @@ def _calls_and_secrets(s, rel, k, add, own):
             if gap:
                 add(rel, line, "args-missing", f"{name} needs {gap[1]} (argument {gap[0] + 1}): the call passes "
                     f"{nargs or 'none'}", k.signature(name), "errors")
-    checked = s.get("checked", set())
-    maybe = []
+    checked, firstarg = s.get("checked", set()), s.get("firstarg", {})
     for kind, call, i, line, extra in s.get("uses", []):
         api = calls[call][0] if call < len(calls) else None
         if call in checked or not api or api not in k.functions or own(api):
             continue
         secret = k.secrecy(api)
         t = k.result_type(api, i) if secret else None
-        if not t:
+        if not t or secret in PLAYER_PLAIN and firstarg.get(call) == "player":
             continue
-        found = None                                 # (code, what the client refuses)
-        if kind == "arg":
-            callee, n = extra
-            if not callee or own(callee) or callee in TAKES_SECRETS:
-                continue
-            if callee in CONVERTS and n in CONVERT_ARGS.get(callee, (n,)):
-                found = ("secret", f"passing it to {callee} ({CONVERTS[callee]}) fails in addon code")
-            elif callee in k.functions and k.refuses_secrets(callee):
-                found = ("secret-arg", f"{callee} takes no secret values from addon code ({k.refuses_secrets(callee)})")
-        else:
-            words, types = SECRET_DOES[kind]
-            if t in types:
-                if kind == "eq":                     # == and ~= fail only against a value of the same type
-                    other = (set() if extra is None else {extra[1]} if extra[0] == "k" else
-                             {k.result_type(calls[c][0], j) for c, j in extra[1] if c < len(calls) and calls[c][0]})
-                    if {t, "number" if t == "curve" else t} & other:
-                        found = ("secret", f"{words} fails in addon code")
-                else:
-                    found = ("secret", f"{words} fails in addon code")
+        found = _refused(kind, t, extra, k, calls, own, secret != "SecretReturns")
         if not found:
             continue
         if secret != "SecretReturns":
-            maybe.append((api, f"{rel}:{line}"))
+            add(rel, line, "secret-unchecked", f"{api}() may return a secret value ({secret}): {found[1]}",
+                SECRET_UNCHECKED_HINT)
             continue
         hint = (SECRET_HINT if found[0] == "secret" else
                 "test it first with canaccessvalue(v); api_get shows which functions take secret values "
                 "(SecretArguments: AllowedWhenTainted)")
         add(rel, line, found[0], f"{api}() returns a secret value (SecretReturns): {found[1]}", hint, "errors")
-    return maybe
+
+
+def _payloads_secret(s, rel, k, add, own):
+    """one file's event handlers: a payload value that may be a secret value (Known.payload_secrecy) used where the
+    client refuses one, not tested first ("secret-unchecked", a warning). The handler's events: the one it is stored
+    under, those an if on the event's name selects, else those the file registers on the frame it is the OnEvent script
+    of (or in all, when it is not one or that frame registers none), but the ones an if left out; every one of them
+    must give a secret value there"""
+    params, checked, calls = s.get("params", []), s.get("pchecked", set()), s.get("calls", [])
+    in_file = {event for _what, event, _line in s.get("events", [])}
+    by_obj, units = {}, {}
+    for obj, event, on in s.get("registers", []):
+        by_obj.setdefault(obj, set()).add(event)
+        units.setdefault(event, set()).add(on)
+    for kind, p, line, extra, may, not_these in s.get("puses", []):
+        if p in checked or p >= len(params):
+            continue
+        info = params[p]
+        registered = by_obj.get(info.get("obj")) if info.get("obj") else None
+        events = ({info["fixed"]} if info["fixed"] else set(may) if may is not None
+                  else (registered or in_file) - set(not_these or ()))
+        got = [(event, k.payload_secrecy(event, info["index"])) for event in sorted(events)]
+        # registered only for the player (RegisterUnitEvent(event, "player")): a unit's restriction does not apply
+        got = [(event, None if g and g[0] in PLAYER_PLAIN and units.get(event) == {("player",)} else g) for event, g in got]
+        if not got or not all(why for _, why in got):
+            continue
+        found = [_refused(kind, t, extra, k, calls, own, True) for _, (_why, t, _n) in got]
+        if not all(found):
+            continue
+        i = info["index"] + 1
+        whys = list(dict.fromkeys(why for _, (why, _t, _n) in got))
+        if len(got) == 1:
+            (event, (why, _t, name)), = got
+            what = f"{event}'s payload {i} ({name})"
+        else:
+            names = " / ".join(dict.fromkeys(n for _, (_w, _t, n) in got))
+            what = f"payload {i} ({names}) of {' / '.join(e for e, _ in got)}"
+        add(rel, line, "secret-unchecked", f"{what} may be a secret value ({' / '.join(whys)}): {found[0][1]}",
+            SECRET_UNCHECKED_HINT)
 
 
 def check(path, addons=None, ix=None, ui=None):
@@ -1440,7 +1655,6 @@ def check(path, addons=None, ix=None, ui=None):
     fields_defined = own["fields"] | deps["fields"]
     env_names = own["env"] | deps["env"] if own["setfenv"] or deps["setfenv"] else set()
     env_read = {}
-    maybe_secret = []
 
     if lupa_missing:
         note("no-lua", "Lua 5.1 (lupa) is not available here: the Lua files were not checked")
@@ -1528,8 +1742,9 @@ def check(path, addons=None, ix=None, ui=None):
             elif k.events and event not in k.events:
                 add(rel, line, "event-unknown", f"{what}(\"{event}\"): not an event of this client (an error in the game)",
                     "api_search the event's name", "errors")
-        maybe_secret += _calls_and_secrets(s, rel, k, add,
-                                           lambda name: name in defined or tuple(name.split(".", 1)) in fields_defined)
+        mine_or_deps = (lambda name: name in defined or tuple(name.split(".", 1)) in fields_defined)
+        _calls_and_secrets(s, rel, k, add, mine_or_deps)
+        _payloads_secret(s, rel, k, add, mine_or_deps)
 
     # an addon that talks with the agent through WoWBridge (WoWBridge.Bind) loads after it only when its .toc says so:
     # addons load in name order, and one before WoWBridge finds no WoWBridge (its handle stays the template's stub)
@@ -1595,18 +1810,6 @@ def check(path, addons=None, ix=None, ui=None):
     if env_read:
         note("setfenv", f"{len(env_read)} names are read from a function environment set with setfenv, not from the "
                         f"globals: {', '.join(sorted(env_read)[:20])}", "not checked")
-    if maybe_secret:
-        first, count = {}, {}
-        for api, where in maybe_secret:
-            first.setdefault(api, where)
-            count[api] = count.get(api, 0) + 1
-        apis = sorted(count, key=lambda a: (-count[a], a))
-        n = len(maybe_secret)
-        note("secret-maybe", f"{n} {'place uses' if n == 1 else 'places use'} results the API manual says are secret "
-             f"values in a restricted state (combat, an encounter, a PvP match …) where the client refuses them: "
-             + ", ".join(f"{a} ×{count[a]} ({first[a]})" for a in apis[:8]) + (", …" if len(apis) > 8 else ""),
-             "plain out of those states; code that runs in them tests the value first: canaccessvalue(v)")
-
     seen = set()
     for level, f in findings:
         key = (f["file"], f["line"], f["code"], f["message"])
@@ -1616,6 +1819,19 @@ def check(path, addons=None, ix=None, ui=None):
         report[level].append(f)
     for level in ("errors", "warnings"):
         report[level].sort(key=lambda f: (f["file"], f["line"]))
+    unchecked = [f for f in report["warnings"] if f["code"] == "secret-unchecked"]
+    if len(unchecked) > SECRET_WARNINGS:      # a big addon: the first ones, then one note by what may be secret
+        rest = unchecked[SECRET_WARNINGS:]
+        report["warnings"] = [f for f in report["warnings"] if f not in rest]
+        first, count = {}, {}
+        for f in rest:
+            what = f["message"].split(" may ", 1)[0]
+            first.setdefault(what, f"{f['file']}:{f['line']}")
+            count[what] = count.get(what, 0) + 1
+        whats = sorted(count, key=lambda w: (-count[w], w))
+        note("secret-unchecked", f"{len(rest)} more places use values that may be secret in a restricted state, not "
+             f"tested first: " + ", ".join(f"{w} ×{count[w]} ({first[w]})" for w in whats[:8])
+             + (", …" if len(whats) > 8 else ""), SECRET_UNCHECKED_HINT)
     if report["unresolved"]:
         report["notes"].append(dict(file="", line=0, code="unresolved",
                                     message=f"{len(report['unresolved'])} globals are neither in the API manual nor "
