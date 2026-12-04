@@ -597,11 +597,11 @@ class Meter(unittest.TestCase):
         self.assertEqual(self.tip(), "696 / 4,096 used")                # too early to say how fast they go
         self.s.run(130)
         self.meter(4096 - 696)
-        self.assertRegex(self.tip(), r"^696 / 4,096 used · about \d+ min left at this pace$")
+        self.assertRegex(self.tip(), r"^696 / 4,096 used · about \d+ min left at the last hour's pace$")
         self.meter(4090)                                                # a slow pace: hours
-        self.assertRegex(self.tip(), r"^6 / 4,096 used · about \d+ h left at this pace$")
+        self.assertRegex(self.tip(), r"^6 / 4,096 used · about \d+ h left at the last hour's pace$")
         self.s.slash("lang zh")
-        self.assertRegex(self.tip(), r"^已用 6 / 4,096 · 按当前速度约 \d+ 小时用完$")
+        self.assertRegex(self.tip(), r"^已用 6 / 4,096 · 按最近一小时的速度约 \d+ 小时用完$")
         self.meter(0)                                                   # none left: nothing to estimate
         self.assertEqual(self.tip(), "已用 4,096 / 4,096")
 

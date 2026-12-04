@@ -1,7 +1,8 @@
 -- WoWBridge dialogs: the button the companion's "reload" command puts up (only a click or key press may reload the UI
 -- on this client: ReloadUI from a timer fails with "interface action failed", so the click has to be the user's own),
 -- and the mailbox slot warnings. Slots are read once per game process, and only a full restart of the game makes them
--- readable again: a chat warning when 400 and when 100 are left, a dialog when none are. The words are Locale.lua's; a
+-- readable again: a chat warning when 400 and when 100 are left, and when they last 4 h and 1 h at the last hour's pace
+-- (over PACE_TRUST s of it at least), a dialog when none are. The words are Locale.lua's; a
 -- dialog takes the language in force when it first shows. The look is Skin.lua's.
 local _, ns = ...
 local L, S = ns.L, ns.Skin
@@ -11,6 +12,9 @@ local U = {}
 ns.UI = U
 
 local SLOT_WARN = { 400, 100 }
+local PACE_WARN = { 4, 1 }     -- hours left at the last hour's pace (the app tells the agent the same: link.py SLOT_HOURS)
+local PACE_TRUST = 600         -- s of that pace at least: a burst after the login is no pace
+U.PACE_WARN, U.PACE_TRUST = PACE_WARN, PACE_TRUST   -- (the panel's meter)
 local slotWarned, slotsGone = {}, nil
 local ask
 
@@ -96,13 +100,19 @@ function U.CheckSlots()
 		end
 		return
 	end
-	if Link.State() ~= "online" or Mailbox.Phase() ~= "poll" then return end   -- online: the heartbeat is known
+	if Mailbox.Phase() ~= "poll" then return end
 	local left = Link.SlotsLeft()
+	local hours, over = Link.SlotsPace()
+	if hours and over < PACE_TRUST then hours = nil end
+	if not hours and Link.State() ~= "online" then return end   -- no pace: the idle estimate wants the session's heartbeat
 	local hit
 	for _, n in ipairs(SLOT_WARN) do
 		if left <= n and not slotWarned[n] then slotWarned[n], hit = true, true end
 	end
+	for _, h in ipairs(hours and PACE_WARN or {}) do
+		if hours <= h and not slotWarned["h" .. h] then slotWarned["h" .. h], hit = true, true end
+	end
 	if hit then
-		ns.Print(L.SLOTS_LEFT:format(left, left * Link.P.hb / 3600))
+		ns.Print(hours and L.SLOTS_PACE:format(left, hours) or L.SLOTS_LEFT:format(left, left * Link.P.hb / 3600))
 	end
 end

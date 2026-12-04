@@ -126,12 +126,14 @@ end
 
 -- the app messages left (the mailbox's slots, read once a game process: Link.SlotsLeft) as what is used of them: how
 -- many, of how many, the per cent to show (a little used shows as 1, 100 only when none is left) and the tier ("sky":
--- plenty, "gold": LOW per cent and more, "bad": none left)
+-- plenty, "gold": LOW per cent and more, or the rest lasting UI.PACE_WARN[1] h at the last hour's pace, "bad": none left)
 local function Usage()
 	local pool, left = ns.Mailbox.POOL, math.max(0, ns.Link.SlotsLeft())
 	local used = math.max(0, pool - left)
 	local pct = left == 0 and 100 or used == 0 and 0 or math.max(1, math.min(99, math.floor(used * 100 / pool + 0.5)))
-	return used, pool, pct, left == 0 and "bad" or pct >= LOW and "gold" or "sky"
+	local hours, over = ns.Link.SlotsPace()
+	local short = hours and over >= ns.UI.PACE_TRUST and hours <= ns.UI.PACE_WARN[1]
+	return used, pool, pct, left == 0 and "bad" or (pct >= LOW or short) and "gold" or "sky"
 end
 P.Usage = Usage
 
@@ -680,7 +682,8 @@ function P.Refresh()
 	local left, hb = ns.Link.SlotsLeft(), n.hb or 15
 	local stateWords = "|cff" .. S.HEX[S.StateColor(n.state)] .. ns.StateName(n.state) .. "|r"
 	panel.kv[1]:SetText(ns.session and L.KV_STATE_VALUE:format(stateWords, ns.session) or stateWords)
-	panel.kv[2]:SetText(L.KV_SLOTS_VALUE:format(left, left * hb / 3600))
+	local hours = ns.Link.SlotsPace()
+	panel.kv[2]:SetText(hours and L.KV_SLOTS_PACE:format(left, hours) or L.KV_SLOTS_VALUE:format(left, left * hb / 3600))
 	panel.kv[3]:SetText(("%d / %d"):format(n.waiting, n.acked))
 	panel.kv[4]:SetText(L.KV_HEARTBEAT_VALUE:format(hb))
 	panel.kv[5]:SetText(L.KV_FRAME_VALUE:format(P_.mode, P_.show))

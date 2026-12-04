@@ -158,7 +158,7 @@ local helloLimit             -- seconds this HELLO shows unanswered before stand
 local probeAt, probeWait     -- when the HELLO shows to say where the addon reads, with no packet till then; the next wait
 local kept                   -- who keeps the session, as the last WELCOME of an app that stands by said: { always, by =
                              -- { titles }, n = how many hold it }; nil: not heard since the UI loaded, or the app is gone
-local slots0                 -- { left, at }: the app messages left when the link started (L.SlotsPace)
+local paceLog = {}           -- { at, left } a minute apart, the oldest the last one an hour old (L.SlotsPace)
 local queue = {}             -- messages not acknowledged yet (see Send)
 local Squeeze                -- a block of a long message into its squeeze (defined with Shape)
 local Pouring                -- the next segments of the pours into the queue (defined with L.Pour)
@@ -1054,17 +1054,28 @@ function L.SlotsLeft()
 	return Mailbox.Phase() == "full" and 0 or Mailbox.POOL - Mailbox.Next() + 1
 end
 
--- the hours the app messages left last at the pace they went since the link started (the panel's meter); nil while that
--- says nothing: less than PACE_AFTER s, or fewer than PACE_SLOTS of them gone
+-- the hours the app messages left last at the pace they went in the last hour (since the link started, when that is
+-- less), and the seconds that pace is over; nil while it says nothing: less than PACE_AFTER s, or fewer than PACE_SLOTS
+-- gone. Since the link started was the pace before 0.10.3: a busy first hour said "a few hours left" all day after
 local PACE_AFTER, PACE_SLOTS = 120, 3
+local PACE_SPAN, PACE_EVERY = 3600, 60
 
 function L.SlotsPace()
-	if not slots0 then return nil end
-	local left = L.SlotsLeft()
-	if left > slots0.left then slots0 = { left = left, at = GetTime() } end   -- a new game process: every slot unread again
-	local seconds, gone = GetTime() - slots0.at, slots0.left - left
+	local now, left = GetTime(), L.SlotsLeft()
+	if paceLog[1] and left > paceLog[1].left then paceLog = {} end   -- a new game process: every slot unread again
+	if not paceLog[1] or now - paceLog[#paceLog].at >= PACE_EVERY then
+		paceLog[#paceLog + 1] = { at = now, left = left }
+	end
+	while paceLog[3] and now - paceLog[2].at >= PACE_SPAN do table.remove(paceLog, 1) end
+	local seconds, gone = now - paceLog[1].at, paceLog[1].left - left
 	if left <= 0 or seconds < PACE_AFTER or gone < PACE_SLOTS then return nil end
-	return left / (gone / seconds) / 3600
+	return left / (gone / seconds) / 3600, seconds
+end
+
+-- the app messages left as the status says them: the count, and how long they last when the pace says so
+function L.SlotsWords()
+	local left, hours = L.SlotsLeft(), L.SlotsPace()
+	return hours and ns.L.SLOTS_PACE_WORDS:format(left, hours) or tostring(left)
 end
 
 -- messages not shown yet
@@ -1078,7 +1089,7 @@ end
 
 function L.Status()
 	local avg = stats.acked > 0 and stats.sum / stats.acked or 0
-	return ns.L.LINK_STATUS:format(ns.StateName(state), L.SlotsLeft(), stats.packets, Unsent(), stats.acked, avg, stats.max,
+	return ns.L.LINK_STATUS:format(ns.StateName(state), L.SlotsWords(), stats.packets, Unsent(), stats.acked, avg, stats.max,
 		stats.resent, stats.drawSum / math.max(stats.draws, 1), stats.drawMax)
 end
 
@@ -1127,7 +1138,7 @@ function L.Start(savedDb, print, on, initial)
 	end
 	probeAt, probeWait = GetTime() + PROBE_AFTER, PROBE_AFTER
 	Mailbox.Start(db, OnPacket)
-	slots0 = slots0 or { left = L.SlotsLeft(), at = GetTime() }
+	L.SlotsPace()                        -- (its first sample)
 	tickers = { C_Timer.NewTicker(math.min(mailEvery, 0.05), MailTick), C_Timer.NewTicker(0.05, L.Step),
 		C_Timer.NewTicker(0.5, L.Tick) }
 	ns.Debug.Start()                     -- what came before the link started
