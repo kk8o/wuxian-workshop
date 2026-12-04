@@ -635,18 +635,57 @@ local function OnPacket(pkt)
 	end
 end
 
+-- the quiet topics in force, compiled once per list the app said: { exact = { topic = true }, lengths = { n }, prefix =
+-- { [n] = { prefix of n bytes = true } } }; nil when none is (none said, or said longer than QUIET_TTL ago). quietGen
+-- changes whenever that does (API.lua decides an event's quiet once, and again only then)
+local quietSrc, quietSet, quietGen, quietLive = nil, nil, 0, false
+
+local function QuietSet()
+	local q = db and db.quiet
+	local live = type(q) == "table" and type(q.list) == "table"
+	if live then
+		local age = time() - (tonumber(q.at) or 0)
+		live = age >= -60 and age < QUIET_TTL
+	end
+	if live and q ~= quietSrc then
+		quietSrc, quietGen = q, quietGen + 1
+		quietSet = { exact = {}, lengths = {}, prefix = {} }
+		for _, p in ipairs(q.list) do
+			if type(p) == "string" and p:sub(-1) == "*" then
+				local n = #p - 1
+				if not quietSet.prefix[n] then
+					quietSet.prefix[n] = {}
+					quietSet.lengths[#quietSet.lengths + 1] = n
+				end
+				quietSet.prefix[n][p:sub(1, n)] = true
+			elseif type(p) == "string" then
+				quietSet.exact[p] = true
+			end
+		end
+	end
+	if live ~= quietLive then quietLive, quietGen = live, quietGen + 1 end
+	return live and quietSet or nil
+end
+
 -- whether an event's topic is one the app said nobody listens to ("quiet"): exact, or a prefix when the pattern ends
 -- in "*". Each session costs a mailbox slot and the frame (12-05: 815 of 1,120 sessions in 60 h were doorbells, most
 -- for guide.* events nobody read), so those wait for the next session instead of opening one
 local function Muted(topic)
-	local q = db and db.quiet
-	if type(topic) ~= "string" or type(q) ~= "table" or type(q.list) ~= "table" then return false end
-	local age = time() - (tonumber(q.at) or 0)
-	if age < -60 or age >= QUIET_TTL then return false end
-	for _, p in ipairs(q.list) do
-		if p == topic or (p:sub(-1) == "*" and topic:sub(1, #p - 1) == p:sub(1, -2)) then return true end
+	if type(topic) ~= "string" then return false end
+	local set = QuietSet()
+	if not set then return false end
+	if set.exact[topic] then return true end
+	for _, n in ipairs(set.lengths) do
+		if set.prefix[n][topic:sub(1, n)] then return true end
 	end
 	return false
+end
+L.Muted = Muted
+
+-- a number that changes whenever the quiet topics in force do (a new list, or the last one too old)
+function L.QuietGen()
+	QuietSet()
+	return quietGen
 end
 
 -- data of the addon's own waits to go up (rings the doorbell): a message not shown yet that is not a print or an
@@ -1049,7 +1088,26 @@ function L.Numbers()
 end
 
 local tickers = {}
-local mailEvery = 0.05         -- s between looks at the mailbox (0.25 before 0.9.14; L.MailEvery)
+local mailEvery = 0.05         -- s between looks at the mailbox in a session (0.25 before 0.9.14; L.MailEvery) ...
+local MAIL_READY = 0.1         -- ... standing by with an app there (a stamped packet in about a second: STAMP_TTL is 8 s)
+local MAIL_AWAY = 0.5          -- ... the link off, or no app there ("bye", nothing heard for REACH s): only "here" and
+                               -- "bye" matter then (12-05: every meter measured 20 times a second whatever the state)
+local mailLast = 0
+
+-- s between looks at the mailbox now: a session's packets come quick, standing by the app's stamped packet opens one
+-- within STAMP_TTL s (a look every MAIL_READY s, the font then in about LAND s: Mailbox.lua, FontProbe.lua)
+local function MailGap()
+	if state == "hello" or state == "online" or state == "leaving" then return mailEvery end
+	if state == "standby" and L.Reachable() then return math.max(mailEvery, MAIL_READY) end
+	return math.max(mailEvery, MAIL_AWAY)
+end
+
+local function MailTick()
+	local now = GetTime()
+	if now - mailLast < MailGap() - 0.001 then return end
+	mailLast = now
+	Mailbox.Tick()
+end
 
 -- on: false starts the link off (autoLink off: the mailbox read, nothing heard but "here" and "bye"). Stands by when an
 -- app that wakes the addon was heard and no session was going on before the /reload; else HELLO, as ever. initial: the
@@ -1070,19 +1128,24 @@ function L.Start(savedDb, print, on, initial)
 	probeAt, probeWait = GetTime() + PROBE_AFTER, PROBE_AFTER
 	Mailbox.Start(db, OnPacket)
 	slots0 = slots0 or { left = L.SlotsLeft(), at = GetTime() }
-	tickers = { C_Timer.NewTicker(mailEvery, Mailbox.Tick), C_Timer.NewTicker(0.05, L.Step), C_Timer.NewTicker(0.5, L.Tick) }
+	tickers = { C_Timer.NewTicker(math.min(mailEvery, 0.05), MailTick), C_Timer.NewTicker(0.05, L.Step),
+		C_Timer.NewTicker(0.5, L.Tick) }
 	ns.Debug.Start()                     -- what came before the link started
 end
 
--- how often the mailbox is looked at (s; 0.25 from L.Start): the ticker made again. Gives the interval in use
+-- how often the mailbox is looked at in a session (s; 0.05 from L.Start; standing by MailGap reads less often): the
+-- ticker made again. Gives the interval in use
 function L.MailEvery(seconds)
 	mailEvery = math.max(0.02, math.min(tonumber(seconds) or mailEvery, 2))
 	if tickers[1] then
 		tickers[1]:Cancel()
-		tickers[1] = C_Timer.NewTicker(mailEvery, Mailbox.Tick)
+		tickers[1] = C_Timer.NewTicker(math.min(mailEvery, 0.05), MailTick)
 	end
 	return mailEvery
 end
+
+-- s between looks at the mailbox now (the panel's diagnostics, tests)
+function L.MailGap() return MailGap() end
 
 -- the link stopped altogether: no frame, no mailbox reading (L.Start picks it up again: the panel's 重新连接)
 function L.Stop()

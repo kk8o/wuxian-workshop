@@ -339,9 +339,9 @@ class StandBy(unittest.TestCase):
         try:
             said = s.chat()
             t0 = s.now()
-            self.call(s, comp, "return 1", seconds=2)
+            self.call(s, comp, "return 1", seconds=2.5)     # (standing by the mailbox is looked at every 0.1 s)
             self.assertEqual(self.state(s), "online")
-            s.run(5)
+            s.run(4.5)
             self.assertEqual(self.state(s), "standby")
             bye = [t for t, kind, _ in controls(s, t0) if kind == "BYE"]
             self.assertLess(bye[0] - t0, 6)

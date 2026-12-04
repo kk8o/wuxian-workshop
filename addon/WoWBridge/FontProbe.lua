@@ -14,6 +14,10 @@ ns.Font = Font
 Font.SIZE = 64
 Font.MAX_PACKET = 4096
 
+local LAND = 0.8          -- s after a SetFont that said "not loaded yet" that the font is surely in (the mock's; 0.9.14
+                          -- measured round trips of 0.37 s: one that comes sooner is seen LAND s on at the latest)
+local LAND_AGAIN = 0.2    -- ... and, should it be later, how often Font.Peek looks again after that
+
 local holder
 local calGen = 0         -- bumped when the holder's scale is set: every kept calibration (Font.Peek) is measured again
 
@@ -65,6 +69,7 @@ function Font.Load(fs, path, size)
 	local t0 = debugprofilestop()
 	local ok, res = pcall(fs.SetFont, fs, path, size or Font.SIZE, "")
 	local ms = debugprofilestop() - t0
+	fs.wbLand = not (ok and res) and GetTime() + LAND or nil   -- not in yet (or no font there): when it would be
 	local cur = fs:GetFont()
 	local match = type(cur) == "string" and cur:gsub("/", "\\"):lower() == path:lower()
 	return ok, (ok and res) and true or false, match, ms
@@ -112,21 +117,29 @@ function Font.Bytes(fs, step, w0, first, n, out)
 end
 
 -- data byte k (0-based) by the FontString's kept calibration, or nil: the cheapest look whether a new font is in. The
--- calibration is measured when there is none (and kept only when it is one of our fonts), and goes when the FontString
+-- calibration is measured when there is none, and goes when the FontString
 -- gets SetFont again (Font.Load) or the scale changes (Rescale). All our fonts calibrate alike at one scale, so the byte
--- is what Font.Head would read with a fresh calibration whichever of them the FontString shows.
+-- is what Font.Head would read with a fresh calibration whichever of them the FontString shows. One that is not ours
+-- (the stock font: new meters after a /reload, the next slot still empty) is kept as such too, until the next Load or
+-- the font it asked for is surely in (LAND, then every LAND_AGAIN s). The ten meters measured the stock font 20 times a
+-- second each while no app wrote, after every /reload until it did
 function Font.Peek(fs, k)
+	local now = GetTime()
 	local cal = fs.wbCal
 	local step, w0
-	if cal and cal[1] == calGen then
+	if cal and cal[1] == calGen and (cal[2] or not fs.wbLand or now < fs.wbLand) then
 		step, w0 = cal[2], cal[3]
+		if not step then return nil end
 	else
 		step, w0 = Font.Calibrate(fs)
-		if not step then return nil end
 		if cal then
 			cal[1], cal[2], cal[3] = calGen, step, w0
 		else
 			fs.wbCal = { calGen, step, w0 }
+		end
+		if not step then
+			if fs.wbLand then fs.wbLand = now + LAND_AGAIN end
+			return nil
 		end
 	end
 	local w = Width(fs, 2 + k)

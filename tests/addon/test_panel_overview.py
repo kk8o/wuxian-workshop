@@ -117,7 +117,7 @@ class Conclusion(unittest.TestCase):
         self.assertEqual(colour(card[b"dot"], b"vertex"), rgb(MUTED))
         self.assertEqual((card[b"what"], card[b"act"][b"shown"], card[b"h"]), (b"away", False, 42))
         comp.present()                                                # and is back
-        s.run(2)
+        s.run(3)                                                      # (no app: the mailbox every 0.5 s)
         self.assertEqual(panel.card(), "已连接 · 自动")
         s.slash("lang en")
         self.assertEqual((panel.card(), tooltip(s)[1]), ("Connected · auto",) * 2)
