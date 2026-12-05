@@ -257,6 +257,8 @@ def setup():
   a lock.
 - An extension hears at most 600 items a minute; more are dropped and counted. Its row in `local_extensions` shows
   `hears` (the entries) and `heard: {count, dropped}`.
+- It hears while its process runs. With `"start": "use"` that begins at the first call of one of its capabilities:
+  write `"start": "workshop"` to hear from the start (`extension_check` warns of `use` beside `@ext.on`).
 - Nothing is delivered later: what came while the process did not run is gone. So read the state once at the start
   (`ext.call` in a thread, never in `setup` itself), then follow the events.
 - The game half emits on change only, and only what changed: not a heartbeat, not the whole state every frame.
