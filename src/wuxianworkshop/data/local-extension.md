@@ -885,7 +885,7 @@ A minimal exchange:
 3. `extension_load {"id": "<id>"}`: checks, then starts it again with the new code. Fix every error in its `check`,
    and read its warnings (an `ext.call` that does not fit the capability, a loop that polls the game). `changed`
    says what this load changed since the last: `{files: {added, removed, modified}, capabilities: {added, removed,
-   changed}}` (`null` the first time).
+   changed}}`. The first load compares with when it was added, and `capabilities` is `null` then.
    `needs_approval`: tell the player the sentence the error ends with (`Tell the player: ...`; they approve it in
    the App, see Who lets it run),
    call `extension_wait {"id": "<id>"}`, then load again. A game half

@@ -1289,7 +1289,7 @@ class Host:
                           + (": the player approves it on the Extensions page before anything of it runs" if ask else ""))
                 new = True
         if new:                                        # what its first extension_load compares with (changed)
-            CT.remember(self.root, e["id"], folder, m)
+            CT.remember(self.root, e["id"], folder, m, added=True)
         self.changed()
         return self.entry(e["id"])
 
@@ -1341,6 +1341,7 @@ class Host:
             left.kill()
         if out is not None:
             out.close()
+        CT.forget(self.root, e["id"])                  # (what its next load compares with: another one's later)
         self.note(f"local extension {e['id']}: no longer registered ({e['path']}{why})")
         self.changed()
 
@@ -2279,7 +2280,8 @@ class Host:
         them) and hint (what to do, or None). ApiError needs_approval before the player allowed its command,
         requires_unmet when it needs a newer workshop than this one. Its calls are checked against the capabilities
         known (check.contract_problems: warnings). changed: what changed since its last load or its registration
-        (contract.changed: its files, its capabilities; None the first time, and when its manifest cannot be used)"""
+        (contract.changed: its files, its capabilities, None at the first load after it was added; changed None when
+        nothing was kept of it, and when its manifest cannot be used)"""
         e = self.entry(eid)
         eid = e["id"]
         before_caps = CT.capabilities_of(e.get("described"))

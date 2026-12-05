@@ -26,6 +26,7 @@ in <state>\extensions\<id>\SNAPSHOT. Standard library only.
 import ast
 import hashlib
 import json
+import math
 import os
 import re
 import time
@@ -42,6 +43,9 @@ POLL_MOST = 200                    # calls to the game in all of a for loop whos
 MAILBOX = 4096                     # mailbox slots of one game process: one call to the game takes one
 SOURCE_MOST = 1 << 20              # bytes of a Python or Lua file read at most
 SOURCES_MOST = 400                 # files of each kind read at most
+NUMBER_DEPTH = 50                  # levels of an expression number() reads at most
+ROUNDS_MOST = 1 << 31              # rounds of a for loop counted at most (more: not known)
+CHECK_SECONDS = 3.0                # seconds the checks of one extension may take
 ENUM_NAMES = ("cmd", "command", "mode", "action", "op")
 LUA_KINDS = {"See": "see", "Keep": "keep", "Point": "point", "Say": "say", "Do": "do"}
 UNKNOWN = object()                 # a value the source does not give as a literal
@@ -75,6 +79,8 @@ class Known:
 
     def __init__(self, eid, where, caps=None, topics=None):
         self.eid, self.where, self.caps, self.topics = eid, where, caps, topics
+        self.dynamic = False                                # (addons) it declares capabilities by names not written
+        self.dynamic_topics = False                         # out, or events: it has more than could be read
 
 
 def game_known(manifest):
@@ -113,86 +119,124 @@ def own_known(eid, described):
 
 # --- the game half's Lua ---------------------------------------------------------------------------------------------
 
-LUA_TOKEN = re.compile(r"""
-    (?P<comment>--\[(?P<ceq>=*)\[.*?\](?P=ceq)\]|--[^\n]*)
-  | (?P<long>\[(?P<leq>=*)\[.*?\](?P=leq)\])
-  | (?P<str>"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')
+LUA_OPEN = re.compile(r"\[(=*)\[")
+LUA_AT = re.compile(r"""
+    (?P<str>"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')
   | (?P<name>[A-Za-z_][A-Za-z0-9_]*)
   | (?P<num>\d+(?:\.\d+)?)
   | (?P<punct>\.\.\.|\.\.|==|~=|<=|>=|[^\s])
-""", re.S | re.X)
+""", re.X)
+BLANK = re.compile(r"\s+")
+CLOSES = {"{": "}", "(": ")", "[": "]"}
 
 
-def lua_tokens(text):
+class TimeUp(Exception):
+    """the checks took longer than they may (problems' seconds)"""
+
+
+def due(deadline):
+    if deadline is not None and time.monotonic() > deadline:
+        raise TimeUp()
+
+
+def lua_tokens(text, deadline=None):
     """[(kind, value, line)] of a Lua source: names, strings (their text, escapes kept as written), numbers and
-    punctuation; comments left out"""
-    out, line, at = [], 1, 0
-    for m in LUA_TOKEN.finditer(text):
-        line += text.count("\n", at, m.start())
-        at = m.start()
-        kind = next(k for k in ("comment", "long", "str", "name", "num", "punct") if m.group(k) is not None)
-        if kind == "comment":
+    punctuation; comments left out. A long bracket ([[ or --[[, with or without =) that is never closed is read as
+    one character of punctuation (a comment: to the end of its line), and one of its level is not looked for again:
+    the time is linear in the text"""
+    out, line, at, i, n = [], 1, 0, 0, len(text)
+    unclosed = set()                                        # levels of a long bracket with no end after some point
+    while i < n:
+        if len(out) % 4096 == 0:
+            due(deadline)
+        blank = BLANK.match(text, i)
+        if blank:
+            i = blank.end()
             continue
-        value = m.group()
-        if kind == "str":
-            value = value[1:-1]
-        elif kind == "long":
-            kind, value = "str", re.sub(r"^\[=*\[\n?|\]=*\]$", "", value)
+        line += text.count("\n", at, i)
+        at = i
+        comment = text.startswith("--", i)
+        start = i + 2 if comment else i
+        opened = LUA_OPEN.match(text, start) if start < n and text[start] == "[" else None
+        if opened is not None:
+            level = len(opened.group(1))
+            end = -1 if level in unclosed else text.find("]" + "=" * level + "]", opened.end())
+            if end < 0:
+                unclosed.add(level)
+            else:
+                if not comment:
+                    body = text[opened.end():end]
+                    out.append(("str", body[1:] if body.startswith("\n") else body, line))
+                i = end + level + 2
+                continue
+        if comment:
+            stop = text.find("\n", i)
+            i = n if stop < 0 else stop
+            continue
+        m = LUA_AT.match(text, i)
+        kind = m.lastgroup
+        value = m.group()[1:-1] if kind == "str" else m.group()
         out.append((kind, value, line))
+        i = m.end()
     return out
 
 
-def lua_close(toks, i):
-    """the index of the } that closes the { at toks[i]"""
-    depth = 0
-    for j in range(i, len(toks)):
-        if toks[j][0] == "punct" and toks[j][1] == "{":
-            depth += 1
-        elif toks[j][0] == "punct" and toks[j][1] == "}":
-            depth -= 1
-            if depth == 0:
-                return j
-    return len(toks) - 1
+def lua_matches(toks):
+    """{index of an opening { ( [: index of the one that closes it}; one never closed: the last token's"""
+    out, stacks = {}, {o: [] for o in CLOSES}
+    shut = {c: o for o, c in CLOSES.items()}
+    for j, (kind, value, _) in enumerate(toks):
+        if kind != "punct":
+            continue
+        if value in CLOSES:
+            stacks[value].append(j)
+        elif value in shut and stacks[shut[value]]:
+            out[stacks[shut[value]].pop()] = j
+    for stack in stacks.values():
+        for j in stack:
+            out[j] = len(toks) - 1
+    return out
 
 
-def lua_fields(toks, i, j):
-    """{key: (index of its value's first token)} of the fields at the top of the table toks[i..j] ({ ... })"""
-    out, depth, k = {}, 0, i + 1
+def lua_fields(toks, i, j, matches):
+    """{key: (index of its value's first token)} of the fields at the top of the table toks[i..j] ({ ... }); a
+    bracket inside is passed over whole"""
+    out, k = {}, i + 1
     while k < j:
         kind, value, _ = toks[k]
-        if kind == "punct" and value in "{([":
-            if depth == 0 and value == "[" and k + 3 < j and toks[k + 1][0] == "str" and toks[k + 2][1] == "]" \
+        if kind == "punct" and value in CLOSES:
+            if value == "[" and k + 3 < j and toks[k + 1][0] == "str" and toks[k + 2][1] == "]" \
                     and toks[k + 3][1] == "=":
                 out[toks[k + 1][1]] = k + 4
                 k += 4
                 continue
-            depth += 1
-        elif kind == "punct" and value in "})]":
-            depth -= 1
-        elif depth == 0 and kind == "name" and k + 1 < j and toks[k + 1][1] == "=" and \
-                (k == i + 1 or toks[k - 1][1] in (",", ";")):
+            k = max(matches.get(k, k), k) + 1
+            continue
+        if kind == "name" and k + 1 < j and toks[k + 1][1] == "=" and (k == i + 1 or toks[k - 1][1] in (",", ";")):
             out[value] = k + 2
         k += 1
     return out
 
 
-def lua_args(toks, k, j):
+def lua_args(toks, k, j, matches):
     """{name: spec} of an args table at toks[k], None when it is no table of strings written out"""
     if k >= j or toks[k][1] != "{":
         return None
-    end = lua_close(toks, k)
+    end = matches.get(k, len(toks) - 1)
     out = {}
-    for name, v in lua_fields(toks, k, end).items():
+    for name, v in lua_fields(toks, k, end, matches).items():
         if toks[v][0] != "str":
             return None
         out[name] = toks[v][1]
     return out
 
 
-def lua_known(folder, addons):
+def lua_known(folder, addons, deadline=None, failed=None):
     """({id: Known} of the WuxianKit extensions the addons in addons/ declare, [(where, cap id, arg name, spec)] of
     their declared args) as read from their Lua; where: the file's path relative to the extension's folder and the
-    line"""
+    line. A Known's dynamic (dynamic_topics): it declares a capability (an event) under a name that is not written out
+    (a variable, a loop), so what it has is more than what was read. A file that cannot be read is left out, and
+    appended to failed as (its path, the exception) when given"""
     out, decls, files = {}, [], []
     for name in addons or []:
         base = Path(folder) / M.ADDONS_DIR / name
@@ -200,17 +244,25 @@ def lua_known(folder, addons):
             files += sorted(p for p in base.rglob("*.lua") if p.is_file())
     parsed = []
     for path in files[:SOURCES_MOST]:
+        due(deadline)
+        rel = path.relative_to(folder).as_posix()
         try:
             if path.stat().st_size > SOURCE_MOST:
                 continue
-            text = path.read_text(encoding="utf-8-sig", errors="replace")
+            parsed.append((rel, lua_tokens(path.read_text(encoding="utf-8-sig", errors="replace"), deadline)))
         except OSError:
             continue
-        parsed.append((path.relative_to(folder).as_posix(), lua_tokens(text)))
+        except TimeUp:
+            raise
+        except Exception as e:
+            if failed is not None:
+                failed.append((rel, e))
     binds, all_ids = [], []
     for rel, toks in parsed:                                # every Kit:Extension("id"), and what it is bound to
         bound = {}
         for i in range(len(toks) - 3):
+            if i % 4096 == 0:
+                due(deadline)
             if not (toks[i][:2] == ("punct", ":") and toks[i + 1][:2] == ("name", "Extension") and
                     toks[i + 2][1] == "(" and toks[i + 3][0] == "str"):
                 continue
@@ -227,27 +279,36 @@ def lua_known(folder, addons):
         for var, eid in bound.items():
             anywhere.setdefault(var, eid)
     for (rel, toks), own in zip(parsed, binds):
+        due(deadline)
+        matches = lua_matches(toks)
         bound = dict(anywhere, **own)
         ids = set(own.values()) or (set(all_ids) if len(all_ids) == 1 else set())
         if len(ids) == 1:                                   # self in its functions is that extension
             bound.setdefault("self", next(iter(ids)))
         for i in range(1, len(toks) - 3):
-            if not (toks[i][:2] == ("punct", ":") and toks[i - 1][0] == "name" and toks[i + 2][1] == "("
-                    and toks[i + 3][0] == "str"):
+            if i % 4096 == 0:
+                due(deadline)
+            if not (toks[i][:2] == ("punct", ":") and toks[i - 1][0] == "name" and toks[i + 2][1] == "("):
                 continue
             var, method, word, line = toks[i - 1][1], toks[i + 1][1], toks[i + 3][1], toks[i + 3][2]
             eid = bound.get(var)
             if eid is None or method not in LUA_KINDS and method not in ("Event", "Emit"):
                 continue
             known = out.setdefault(eid, Known(eid, "addons", {}, set()))
+            if toks[i + 3][0] != "str":                     # a name not written out: more than can be read here
+                if method in LUA_KINDS:
+                    known.dynamic = True
+                else:
+                    known.dynamic_topics = True
+                continue
             if method in ("Event", "Emit"):
                 known.topics.add(f"{eid}.{word}")
                 continue
             cap, args = f"{eid}.{word}", {}
             if i + 5 < len(toks) and toks[i + 4][1] == "," and toks[i + 5][1] == "{":
-                end = lua_close(toks, i + 5)
-                fields = lua_fields(toks, i + 5, end)
-                args = lua_args(toks, fields["args"], end) if "args" in fields else {}
+                end = matches.get(i + 5, len(toks) - 1)
+                fields = lua_fields(toks, i + 5, end, matches)
+                args = lua_args(toks, fields["args"], end, matches) if "args" in fields else {}
             elif i + 4 < len(toks) and toks[i + 4][1] != ")":
                 args = None                                 # a spec made elsewhere: its args are not known here
             known.caps[cap] = dict(kind=LUA_KINDS[method], args=args, at=f"{rel}:{line}")
@@ -370,23 +431,32 @@ def arg_of(call, i, name):
     return next((k.value for k in call.keywords if k.arg == name), None)
 
 
-def number(node, names):
-    """the smallest number of seconds an expression can be, when the source writes it out: a number, a module
-    constant, + - * / of those, either branch of `a if c else b`; None otherwise"""
+def number(node, names, depth=0):
+    """the smallest number of seconds an expression can be, when the source writes it out: a finite number, a module
+    constant, + - * / of those, either branch of `a if c else b`; None otherwise (also past NUMBER_DEPTH levels)"""
+    if depth > NUMBER_DEPTH:
+        return None
     if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
-        return float(node.value)
+        try:
+            value = float(node.value)
+        except OverflowError:                               # an integer no float holds
+            return None
+        return value if math.isfinite(value) else None
     if isinstance(node, ast.Name):
         return names.get(node.id)
     if isinstance(node, ast.IfExp):
-        both = [v for v in (number(node.body, names), number(node.orelse, names)) if v is not None]
+        both = [v for v in (number(node.body, names, depth + 1), number(node.orelse, names, depth + 1))
+                if v is not None]
         return min(both) if both else None
     if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div)):
-        a, b = number(node.left, names), number(node.right, names)
+        a, b = number(node.left, names, depth + 1), number(node.right, names, depth + 1)
         if a is None or b is None:
             return None
         if isinstance(node.op, ast.Div):
-            return a / b if b else None
-        return a + b if isinstance(node.op, ast.Add) else a - b if isinstance(node.op, ast.Sub) else a * b
+            value = a / b if b else None
+        else:
+            value = a + b if isinstance(node.op, ast.Add) else a - b if isinstance(node.op, ast.Sub) else a * b
+        return value if value is not None and math.isfinite(value) else None
     return None
 
 
@@ -509,56 +579,75 @@ def call_problems(src, node, cap, args, table, game=None):
     return out
 
 
-def problems(m, described=None, *, kit=None, online=False, entries=()):
+def problems(m, described=None, *, kit=None, online=False, entries=(), seconds=CHECK_SECONDS):
     """the warnings of the extension's calls, polls and hears (see the module's text), and of its own Lua's command
     arguments. m: its manifest (check_manifest); described: its own description when known; kit: the game's WuxianKit
     manifest known now (None: none), online: whether the game is online now (else kit is the one saved when it was);
-    entries: the registry's entries (the other local extensions)"""
+    entries: the registry's entries (the other local extensions). A file that cannot be read for them is one warning,
+    the others are checked; checks that take more than `seconds` stop there, with a warning that says so"""
+    out = []
+    try:
+        checked(m, described, kit, online, entries, time.monotonic() + seconds if seconds else None, out)
+    except TimeUp:
+        out.append(problem("warning", "calls", f"not finished: the checks of the calls took more than {seconds:g} s, "
+                                               f"the warnings before this one are what they found until then",
+                           "keep big or generated files out of the extension folder (the manifest's pack.exclude "
+                           "leaves them out), and only the game half's own files in addons/"))
+    return out
+
+
+def merged(x, lua, game, online):
+    """the Known of an extension in the game, of its table and of this extension's addons/ Lua together: their
+    capabilities (where both have one, the game's while it is online, else the Lua's, which is the newer) and their
+    topics; where "game" while the game's table is in force, else "addons" (or "game" for a saved table alone)"""
+    lk, gk = lua.get(x), game.get(x)
+    if lk is None or gk is None:
+        return lk or gk
+    caps = {}
+    for k in ((lk, gk) if online else (gk, lk)):
+        caps.update({c: dict(t, origin=k.where) for c, t in (k.caps or {}).items()})
+    out = Known(x, "game" if online else "addons", caps, set(lk.topics or ()) | set(gk.topics or ()))
+    out.dynamic, out.dynamic_topics = lk.dynamic, lk.dynamic_topics
+    return out
+
+
+def unreadable(rel, e):
+    return problem("warning", rel, f"not checked for its calls: reading it failed ({type(e).__name__}); the other "
+                                   f"files were checked", "")
+
+
+def checked(m, described, kit, online, entries, deadline, out):
+    """problems()' work: the warnings appended to out as they are found"""
     folder, eid = Path(m["folder"]), m["id"]
-    lua, decls = lua_known(folder, m.get("addons"))
-    out = enum_problems(decls)
+    failed = []
+    lua, decls = lua_known(folder, m.get("addons"), deadline, failed)
+    out += [unreadable(rel, e) for rel, e in failed]
+    out += enum_problems(decls)
     if not m.get("run"):
-        return out
+        return
     game = game_known(kit) if isinstance(kit, dict) else {}
     local = local_known(entries, eid)
     own = own_known(eid, described)
     sources = []
     for rel, path in python_files(folder, m):
+        due(deadline)
         try:
             if path.stat().st_size > SOURCE_MOST:
                 continue
             sources.append(Source(rel, ast.parse(path.read_bytes(), filename=rel)))
-        except (OSError, SyntaxError, ValueError, RecursionError):
+        except (OSError, SyntaxError, ValueError):
             continue                                        # (a syntax error: its start says so)
-    unchecked = {}                                          # why -> [cap]
+        except Exception as e:                              # (a nesting too deep for the parser, ...)
+            out.append(unreadable(rel, e))
+    unchecked = {}                                          # (why, hint) -> [cap]
     bare = set()                                            # the game's capabilities whose bare commands were said
     for src in sources:
-        for node, cap, args in src.calls:
-            if cap is None:
-                continue
-            x = cap.split(".", 1)[0]
-            if x == eid:
-                found, why = own, None if own.caps is not None else NOT_DESCRIBED
-            elif x in local:
-                found = local[x]
-                why = None if found.caps is not None else (
-                    f"the local extension {x} has not run yet, so its capabilities are not known",
-                    f"extension_load {x} once, then check this one again")
-            elif x in lua:
-                found, why = lua[x], None
-            elif x in game:
-                found = game[x]
-                why = None if online else OFFLINE
-            else:
-                found = None
-                why = None if online and isinstance(kit, dict) else OFFLINE if not online else NO_TABLE
-            table = (found.caps or {}).get(cap) if found is not None else None
-            if table is not None:
-                out += call_problems(src, node, cap, args, table, bare if found.where == "game" else None)
-            elif why is not None:
-                unchecked.setdefault(why, []).append(cap)
-            else:
-                out.append(missing(src, node, cap, x, found))
+        try:
+            out += source_calls(src, eid, own, local, lua, game, kit, online, bare, unchecked, deadline)
+        except TimeUp:
+            raise
+        except Exception as e:
+            out.append(unreadable(src.rel, e))
     for (why, hint), caps in unchecked.items():
         names = sorted(set(caps))
         against = ["this extension's addons/ Lua" if lua else None, "the local extensions" if local else None,
@@ -572,8 +661,47 @@ def problems(m, described=None, *, kit=None, online=False, entries=()):
                            hint))
     local_ids = set(local) | {eid}
     for src in sources:
-        out += poll_problems(src, local_ids)
+        due(deadline)
+        try:
+            out += poll_problems(src, local_ids, deadline)
+        except TimeUp:
+            raise
+        except Exception as e:
+            out.append(unreadable(src.rel, e))
     out += hear_problems(sources, described, game, lua, online)
+
+
+def source_calls(src, eid, own, local, lua, game, kit, online, bare, unchecked, deadline):
+    """the warnings of one file's calls; what cannot be checked goes into unchecked"""
+    out = []
+    for node, cap, args in src.calls:
+        due(deadline)
+        if cap is None:
+            continue
+        x = cap.split(".", 1)[0]
+        if x == eid:
+            found, why = own, None if own.caps is not None else NOT_DESCRIBED
+        elif x in local:
+            found = local[x]
+            why = None if found.caps is not None else (
+                f"the local extension {x} has not run yet, so its capabilities are not known",
+                f"extension_load {x} once, then check this one again")
+        elif x in lua or x in game:
+            found = merged(x, lua, game, online)
+            why = None if x in lua or online else OFFLINE
+        else:
+            found = None
+            why = None if online and isinstance(kit, dict) else OFFLINE if not online else NO_TABLE
+        table = (found.caps or {}).get(cap) if found is not None else None
+        if table is not None:
+            out += call_problems(src, node, cap, args, table,
+                                 bare if table.get("origin", found.where) == "game" else None)
+        elif found is not None and found.dynamic:
+            continue                                        # its Lua declares names not written out: not said
+        elif why is not None:
+            unchecked.setdefault(why, []).append(cap)
+        else:
+            out.append(missing(src, node, cap, x, found))
     return out
 
 
@@ -596,26 +724,28 @@ def missing(src, node, cap, x, found):
 
 def game_calls(src, nodes, local_ids):
     """the capabilities of the game (not of this extension, not of a local one) the calls among these nodes name"""
-    calls = {id(n): cap for n, cap, _ in src.calls if cap}
+    calls = src.__dict__.get("named")
+    if calls is None:
+        calls = src.named = {id(n): cap for n, cap, _ in src.calls if cap}
     return [calls[id(n)] for n in nodes if isinstance(n, ast.Call) and id(n) in calls
             and calls[id(n)].split(".", 1)[0] not in local_ids]
 
 
 def scopes(tree):
-    """{id(loop): (its class or None, the functions it is in)}: where each loop is written"""
-    out = {}
-
-    def visit(node, cls, funcs):
+    """{id(loop): (its class or None, the functions it is in)}: where each loop is written (no recursion: a deep
+    expression is no deeper a stack)"""
+    out, stack = {}, [(tree, None, [])]
+    while stack:
+        node, cls, funcs = stack.pop()
         for child in ast.iter_child_nodes(node):
             if isinstance(child, ast.ClassDef):
-                visit(child, child, funcs)
+                stack.append((child, child, funcs))
             elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                visit(child, cls, funcs + [child])
+                stack.append((child, cls, funcs + [child]))
             else:
                 if isinstance(child, (ast.While, ast.For, ast.AsyncFor)):
                     out[id(child)] = (cls, funcs)
-                visit(child, cls, funcs)
-    visit(tree, None, [])
+                stack.append((child, cls, funcs))
     return out
 
 
@@ -658,12 +788,13 @@ def rounds_of(loop, src):
     if isinstance(it, ast.Call) and isinstance(it.func, ast.Name) and it.func.id == "range" and 1 <= len(it.args) <= 3 \
             and not it.keywords:
         bounds = [number(a, src.numbers) for a in it.args]
-        if all(b is not None and b == int(b) for b in bounds) and (len(bounds) < 3 or bounds[2]):
+        if all(b is not None and abs(b) <= ROUNDS_MOST and b == int(b) for b in bounds) \
+                and (len(bounds) < 3 or bounds[2]):
             return len(range(*(int(b) for b in bounds)))
     return None
 
 
-def poll_problems(src, local_ids):
+def poll_problems(src, local_ids, deadline=None):
     """the loops that call the game and wait less than POLL_UNDER seconds a round: the calls written in the loop, and
     those of a function it calls directly (one of the file's module-level functions, or a method of its class through
     self.), one level deep; a round lasts the shortest sleep written in the loop plus, for each such function it calls,
@@ -675,6 +806,7 @@ def poll_problems(src, local_ids):
     for loop in ast.walk(src.tree):
         if not isinstance(loop, (ast.While, ast.For, ast.AsyncFor)):
             continue
+        due(deadline)
         cls, around = where.get(id(loop), (None, []))
         nodes = list(lexical(loop.body))
         direct, via = game_calls(src, nodes, local_ids), []
@@ -752,8 +884,8 @@ def hear_problems(sources, described, game, lua, online):
         topic = entry[4:]
         x = topic.split(".", 1)[0]
         tables = [k for k in (lua.get(x), game.get(x)) if k is not None and k.topics is not None]
-        if not tables:
-            continue
+        if not tables or lua.get(x) is not None and lua[x].dynamic_topics:
+            continue                                        # (its Lua declares events by names not written out)
         topics = set().union(*(k.topics for k in tables))
         if topic in topics:
             continue
@@ -843,14 +975,24 @@ def write_snapshot(root, eid, files, caps):
         pass
 
 
-def remember(root, eid, folder, m, caps=None):
-    """the extension's files (and its capabilities, when known; else the ones remembered) kept as what the next load
-    compares with (a registration, a first load); never raises"""
+def remember(root, eid, folder, m, caps=None, added=False):
+    """the extension's files and its capabilities kept as what the next load compares with: at its first load caps
+    (when known; else the ones remembered); when it is added (added), its files and no capabilities (none is known
+    before it ran). Never raises"""
     try:
-        old = read_snapshot(root, eid) or {}
+        old = {} if added else read_snapshot(root, eid) or {}
         write_snapshot(root, eid, file_hashes(folder, m, old.get("files")),
-                       caps if caps is not None else old.get("capabilities"))
+                       None if added else caps if caps is not None else old.get("capabilities"))
     except Exception:
+        pass
+
+
+def forget(root, eid):
+    """(extension_remove) what the next load would compare with, gone: another extension added under the id later
+    is compared with itself, from when it is added. Never raises"""
+    try:
+        snapshot_path(root, eid).unlink(missing_ok=True)
+    except OSError:
         pass
 
 

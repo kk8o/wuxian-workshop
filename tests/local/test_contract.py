@@ -522,7 +522,9 @@ class Changed(Folder):
         self.assertIsNone(out["capabilities"])               # none known either time
 
     def test_registered_then_loaded(self):
-        CT.remember(self.root, "pmini", self.folder, self.m)        # (registration: no description yet)
+        CT.changed(self.root, "pmini", self.folder, self.m, self.caps(old="O"))   # (another one of the id, before)
+        CT.remember(self.root, "pmini", self.folder, self.m, added=True)         # (added: no description yet)
+        self.assertIsNone(CT.read_snapshot(self.root, "pmini")["capabilities"])
         out = CT.changed(self.root, "pmini", self.folder, self.m, self.caps(a="A"))
         self.assertIsNone(out["capabilities"])                        # nothing to compare with
         out = CT.changed(self.root, "pmini", self.folder, self.m, self.caps(a="A"), before_caps=None)
@@ -576,9 +578,135 @@ class OnTheHost(HostCase):
         self.assertIn("path.state: n is missing (number): the call is refused (bad_args)",
                       [p["message"] for p in found])
 
+    def test_removed_and_added_again_is_compared_with_itself(self):
+        row, folder = self.add()
+        self.host.load_("fx")
+        snapshot = self.host.root / "extensions" / "fx" / CT.SNAPSHOT
+        self.assertIsNotNone(CT.read_snapshot(self.host.root, "fx")["capabilities"])
+        self.host.remove("fx")
+        self.assertFalse(snapshot.exists())
+        other = self.root / "ext" / "fx2"
+        from .util import make_extension
+        make_extension(other, "fx")
+        (other / "more.py").write_text("print(1)\n", encoding="utf-8")
+        self.host.add(str(other))
+        self.assertIsNone(CT.read_snapshot(self.host.root, "fx")["capabilities"])
+        first = self.host.load_("fx")
+        self.assertEqual(first["changed"]["files"], dict(added=[], removed=[], modified=[]))   # itself when added
+        self.assertIsNone(first["changed"]["capabilities"])
+
     @staticmethod
     def at(problems, where):
         return next(p["message"] for p in problems if p["where"] == where)
+
+
+class Robust(Folder):
+    """what an odd source does: never all the checks gone, never a check that hangs"""
+
+    def test_a_deep_expression_and_numbers_too_big(self):
+        terms = " + ".join(["1"] * 3000)
+        self.write("main.py", "import time\nfrom wuxiankit import Extension\next = Extension()\n\n\n"
+                              f"def big():\n    return {terms}\n\n\n"
+                              "def run():\n    while True:\n        ext.call('path.state')\n"
+                              f"        time.sleep({terms} * 0)\n"
+                              "        time.sleep(0.2)\n\n\n"
+                              "def bounded():\n    for i in range(1e400):\n        ext.call('path.a')\n"
+                              "        time.sleep(0.1)\n"
+                              "    for i in range(10 ** 400):\n        ext.call('path.b')\n        time.sleep(0.1)\n"
+                              f"    for i in range({10 ** 400}):\n        ext.call('path.c')\n"
+                              "        time.sleep(0.1)\n")
+        found = CT.problems(self.manifest())
+        polls = [p["where"] for p in found if p["where"].endswith(": poll")]
+        self.assertEqual(polls, ["main.py:11: poll", "main.py:18: poll", "main.py:21: poll", "main.py:24: poll"],
+                         found)                            # rounds not known: polls, as a while loop is
+        self.assertFalse([p for p in found if "reading it failed" in p["message"]], found)
+
+    def test_one_file_that_fails_leaves_the_others(self):
+        body = ("import time\nfrom wuxiankit import Extension\next = Extension()\n\n\n"
+                "def run():\n    while True:\n        ext.call('path.state')\n        time.sleep(0.2)\n")
+        self.write("a.py", body)
+        self.write("b.py", body)
+        real = CT.poll_problems
+
+        def broken(src, *args):
+            if src.rel == "a.py":
+                raise RecursionError("maximum recursion depth exceeded")
+            return real(src, *args)
+        from unittest import mock
+        with mock.patch.object(CT, "poll_problems", broken):
+            found = CT.problems(self.manifest())
+        self.assertEqual([p["where"] for p in found], ["calls", "a.py", "b.py:7: poll"], found)
+        self.assertEqual(found[1]["message"], "not checked for its calls: reading it failed (RecursionError); the "
+                                              "other files were checked")
+
+    def test_unclosed_long_brackets_are_quick(self):
+        for opener in ("[[", "--[[", "[==[", "--[=["):
+            with self.subTest(opener):
+                text = (opener + "\n") * (256 * 1024 // (len(opener) + 1))
+                started = time.monotonic()
+                toks = CT.lua_tokens(text)
+                self.assertLess(time.monotonic() - started, 3.0)
+                self.assertEqual(bool(toks), not opener.startswith("--"))    # (a comment: no tokens)
+        toks = CT.lua_tokens('local s = [[ never closed\next:See("a", {})\nlocal t = [==[ok]==] --[[ c\n'
+                             'x = "y"\n')
+        self.assertIn(("str", "a", 2), toks)
+        self.assertIn(("str", "ok", 3), toks)
+        self.assertIn(("name", "x", 4), toks)                # an unclosed --[[ is a comment to the end of its line
+
+    def test_a_check_that_takes_too_long_stops_and_says_so(self):
+        self.write("main.py", PATH_MAIN)
+        self.write("addons/WuxianPmini/Path.lua", PATH_LUA)
+        self.write("addons/WuxianPmini/WuxianPmini.toc", TOC.format(name="WuxianPmini", eid="pmini_game"))
+        m = self.manifest(addons=["WuxianPmini"])
+        found = CT.problems(m, seconds=1e-9)
+        self.assertEqual(found[-1]["where"], "calls")
+        self.assertTrue(found[-1]["message"].startswith("not finished: the checks of the calls took more than 1e-09 "
+                                                        "s"), found)
+        self.assertEqual(len(CT.problems(m)), 2)               # with time enough: resume and the poll
+
+
+class GameAndLua(Folder):
+    """the game's table and the extension's own Lua together: the game's while it is online, and one never says a
+    capability is not there when its Lua declares names that are not written out"""
+
+    LUA = ('local ext = WuxianKit:Extension("pmini_game", {})\n'
+           'ext:Keep("local_only", { args = { n = "string" } })\n'
+           'ext:Keep("both", { args = { n = "string" } })\n')
+
+    def setUp(self):
+        super().setUp()
+        self.write("addons/WuxianPmini/WuxianPmini.toc", TOC.format(name="WuxianPmini", eid="pmini_game"))
+
+    def found(self, lua, calls, **kw):
+        self.write("addons/WuxianPmini/Path.lua", lua)
+        self.write("main.py", "from wuxiankit import Extension\next = Extension()\n" + calls)
+        return CT.problems(self.manifest(addons=["WuxianPmini"]), **kw)
+
+    def test_both_tables(self):
+        table = kit(("pmini_game", {"game_only": {}, "both": {"n": "number"}}))
+        calls = ('ext.call("pmini_game.game_only")\next.call("pmini_game.local_only", {"n": "a"})\n'
+                 'ext.call("pmini_game.both", {"n": "a"})\next.call("pmini_game.none")\n')
+        online = self.found(self.LUA, calls, kit=table, online=True)
+        self.assertEqual(len(online), 2, online)
+        self.assertTrue(online[0]["message"].startswith("pmini_game.both: n is a number, not a string: "), online)
+        self.assertIn("pmini_game has no capability none (the game's WuxianKit (online now); it has: both, "
+                      "game_only, local_only)", online[1]["message"])
+        offline = self.found(self.LUA, calls, kit=table, online=False)
+        self.assertEqual(len(offline), 1, offline)          # the Lua is the newer: n a string, as it is passed
+        self.assertIn("pmini_game has no capability none (this extension's addons/ Lua", offline[0]["message"])
+
+    def test_names_not_written_out(self):
+        lua = self.LUA + 'for _, name in ipairs({ "a", "b" }) do\n  ext:See(name, {})\nend\nlocal T = "t"\n' \
+                         'ext:Event(T, {})\n'
+        found = self.found(lua, 'ext.call("pmini_game.a")\next.call("pmini_game.both", {"n": 1})\n'
+                                '@ext.on("bus:pmini_game.t")\ndef heard(item):\n    pass\n')
+        self.assertEqual([p["message"] for p in found], ["pmini_game.both: n is a string, not a number (addons/"
+                                                         "WuxianPmini/Path.lua:3): the call is refused (bad_args)"])
+        found = self.found(self.LUA, 'ext.call("pmini_game.a")\n@ext.on("bus:pmini_game.t")\ndef heard(item):\n'
+                                     '    pass\n')
+        self.assertEqual(len(found), 2, found)              # all written out: both said
+        known, _ = CT.lua_known(self.folder, ["WuxianPmini"])
+        self.assertFalse(known["pmini_game"].dynamic)
 
 
 if __name__ == "__main__":
