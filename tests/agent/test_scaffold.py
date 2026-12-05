@@ -198,7 +198,8 @@ class Extensions(unittest.TestCase):
         compile(texts["main.py"], "main.py", "exec")
         compile(texts["tests/test_main.py"], "test_main.py", "exec")
         self.assertIn('ext.call("zones_game.where")', texts["main.py"])
-        self.assertIn('@ext.keep("moved"', texts["main.py"])
+        self.assertIn('@ext.on("bus:zones_game.moved")', texts["main.py"])     # it hears the game half while it runs
+        self.assertNotIn("reaction_set", texts["main.py"] + texts["AGENT.md"])
         toc = texts["addons/ZoneTrail/ZoneTrail.toc"].splitlines()
         for line in ("## Interface: 16001", '## Title: 地区 "Z" \\', "## Version: 0.1.0", "## Dependencies: WuxianKit",
                      "## OptionalDeps: WoWBridge", "## LoadOnDemand: 1", "## X-WuxianKit-Extension: zones_game",
@@ -211,8 +212,8 @@ class Extensions(unittest.TestCase):
         agent = texts["AGENT.md"]
         for said in ("## The game half", "`addons/ZoneTrail`", "`wk_zones_where`", "`wk_zones_game_where`",
                      'extension_install {"id": "zones"}', 'load {"target": "ZoneTrail"}', "restarts the game",
-                     'reaction_set {"spec": {"hear": "bus:zones_game.moved", "call": "zones.moved", "item": "event", '
-                     '"cooldown": 0}}', "`wk_kit_extensions`", "`gate`", "`versions.next.text`",
+                     '`@ext.on("bus:zones_game.moved")`', "Do not poll", "`\"start\": \"workshop\"`",
+                     "`wk_kit_extensions`", "`gate`", "`versions.next.text`",
                      "`game.state` outdated", 'Kit:Requires("0.10.0")', "`requires.kit`"):
             self.assertIn(said, agent)
         self.assertIn("-- the same version as the .toc's X-Wuxian-Requires", lua)     # the guard stays at its version
@@ -339,7 +340,29 @@ class Extensions(unittest.TestCase):
         run = subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", "tests"], cwd=folder, env=env,
                              capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-        self.assertIn("Ran 6 tests", run.stderr)
+        self.assertIn("Ran 7 tests", run.stderr)
+
+    def test_it_runs_with_a_game_half(self):
+        """the made extension with a game half tells the workshop what it hears, and takes what it heard"""
+        folder = self.root / "zones"
+        scaffold.new_extension_files(folder, "zones", "地区", addon="ZoneTrail")
+        env = dict(os.environ, PYTHONPATH=str(scaffold.sdk_file().parent), WUXIAN_EXTENSION="zones",
+                   PYTHONIOENCODING="utf-8")
+        item = {"source": "bus", "topic": "zones_game.moved", "data": {"zone": "Westfall", "subzone": ""}, "time": 1}
+        lines = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+                     "protocol": {"min": 2, "max": 2}, "workshop": "test", "id": "zones", "options": {}}},
+                 {"jsonrpc": "2.0", "method": "heard", "params": {"entry": "bus:zones_game.moved", "item": item}},
+                 {"jsonrpc": "2.0", "method": "heard", "params": {"entry": "bus:zones_game.moved", "item": "junk"}},
+                 {"jsonrpc": "2.0", "id": 2, "method": "ping", "params": {}},
+                 {"jsonrpc": "2.0", "id": 3, "method": "shutdown", "params": {}}]
+        run = subprocess.run([sys.executable, "main.py"], cwd=folder, env=env, timeout=60, capture_output=True,
+                             input="".join(json.dumps(m) + "\n" for m in lines).encode("utf-8"))
+        self.assertEqual(run.returncode, 0, run.stderr)
+        answers = {m["id"]: m for m in map(json.loads, run.stdout.decode("utf-8").splitlines()) if "id" in m}
+        self.assertEqual(answers[1]["result"]["hears"], [{"entry": "bus:zones_game.moved"}])
+        self.assertEqual([c["name"] for c in answers[1]["result"]["capabilities"]], ["hello", "where"])
+        self.assertEqual((answers[2]["result"], answers[3]["result"]), ({}, {}))
+        self.assertIn(b"without an item: dropped", run.stderr)                  # (a notification is never answered)
 
     def test_it_runs(self):
         """the made extension answers the workshop: initialize, hello, shutdown"""

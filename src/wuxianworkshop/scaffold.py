@@ -611,7 +611,7 @@ if __name__ == "__main__":
     ext.run(setup)
 '''
 
-# main.py's part for the game half (new_extension with addon): a capability in the game called, an event of it heard
+# main.py's part for the game half (new_extension with addon): a capability in the game called, its events heard
 EXT_MAIN_GAME = '''
 
 # --- the game half: addons/{{addon}}, the WuxianKit extension {{gid}} in the game (AGENT.md: The game half) ---
@@ -621,7 +621,7 @@ trail = []                                            # the zones the game half 
 
 @ext.see("where", title="{{where_title}}",
          doc="Returns where the player is in the game, asked of the game half ({{gid}}.where), as {zone, subzone, "
-             "trail}; trail: the zones {{id}}.moved was told of, oldest first.")
+             "trail}; trail: the zones it heard the game half enter (bus:{{gid}}.moved), oldest first.")
 def where():
     try:
         now = ext.call("{{gid}}.where")                # a capability in the game, through the workshop
@@ -633,18 +633,17 @@ def where():
     return {"zone": now.get("zone") or "", "subzone": now.get("subzone") or "", "trail": list(trail)}
 
 
-# the game half emits {{gid}}.moved; a reaction hears it and calls this with the item (AGENT.md has the reaction)
-@ext.keep("moved", title="{{moved_title}}", args={"event": "table"},
-          doc="Notes the zone the player entered. For the reaction that hears bus:{{gid}}.moved and passes the item "
-              "as event ({topic, data: {zone, subzone}}). Returns {trail}, how many zones it holds.")
-def moved(event):
-    data = event.get("data") if isinstance(event, dict) else None
-    if not isinstance(data, dict) or not isinstance(data.get("zone"), str):
-        raise ExtensionError("event is an item of bus:{{gid}}.moved: {topic, data: {zone, subzone}}")
-    if data["zone"] and data["zone"] not in trail[-1:]:
-        trail.append(data["zone"])
+# the game half emits {{gid}}.moved: while this process runs, 无限工坊 hands each one to moved, in a thread of its own,
+# one after another (no reaction to set, nothing to poll: every call into the game takes one of its mailbox slots)
+@ext.on("bus:{{gid}}.moved")
+def moved(item):
+    """notes the zone the player entered; item: {source: "bus", topic: "{{gid}}.moved", data: {zone, subzone}, time}.
+    What it returns only the tests see; what it raises goes to the log (extension_logs)"""
+    zone = (item.get("data") or {}).get("zone")
+    if isinstance(zone, str) and zone and zone not in trail[-1:]:
+        trail.append(zone)
         del trail[:-20]
-    return {"trail": len(trail)}
+    return len(trail)
 '''
 
 EXT_TEST = '''"""{{id}}'s tests: ExtensionTest runs the extension in memory the way 无限工坊 runs it. extension_check
@@ -714,13 +713,15 @@ class GameHalf(unittest.TestCase):
             self.t.call("where")
         self.assertIn("extension_install", cm.exception.message)
 
+    def test_it_hears_the_game_half(self):
+        self.assertEqual(self.t.initialize()["hears"], [{"entry": "bus:{{gid}}.moved"}])   # what it tells the workshop
+
     def test_moved(self):
-        item = {"source": "bus", "topic": "{{gid}}.moved", "data": {"zone": "Westfall", "subzone": ""}}
-        for _ in range(2):                                         # as the reaction calls it; the same zone once
-            self.assertEqual(self.t.call("moved", {"event": item}, caller={"by": "workshop"}), {"trail": 1})
+        """t.hear hands moved an item as the workshop does while the extension runs: what moved returned"""
+        for _ in range(2):                                         # the same zone is noted once
+            self.assertEqual(self.t.hear("bus:{{gid}}.moved", {"zone": "Westfall", "subzone": ""}), [1])
         self.assertEqual(self.t.call("where")["trail"], ["Westfall"])
-        with self.assertRaises(ExtensionError):
-            self.t.call("moved", {"event": {"data": {}}})
+        self.assertEqual(self.t.hear("bus:{{gid}}.moved", {}), [1])               # no zone: nothing noted
 '''
 
 EXT_AGENT = """# {{title}} ({{id}})
@@ -746,8 +747,7 @@ extension changes. How to write and debug a local extension: the workshop's tool
 {{game_section}}"""
 
 EXT_AGENT_TOOLS = """- `wk_{{id}}_where`: returns `{zone, subzone, trail}`: where the player is, asked of the game half, and the zones
-  `moved` was told of (oldest first). Needs the game and the game half in it.
-- `wk_{{id}}_moved` `{event}`: notes the zone of an item of `bus:{{gid}}.moved`; for the reaction below, not for you.
+  it heard the game half enter (`bus:{{gid}}.moved`, oldest first). Needs the game and the game half in it.
 """
 
 EXT_AGENT_GAME = """
@@ -768,18 +768,18 @@ version, raise both, and the manifest's `requires.kit` with them.
 
 - `wk_{{gid}}_where`: returns `{zone, subzone}`, where the player is (a Read capability in the game).
 - the event `{{gid}}.moved` `{zone, subzone}`: the player entered another zone or subzone. The tool `events`
-  shows it (`{"topic": "{{gid}}.*"}`); reactions hear it as `bus:{{gid}}.moved`.
+  shows it (`{"topic": "{{gid}}.*"}`); `main.py` hears it as `bus:{{gid}}.moved` (reactions and apps too).
 
 The two halves work through the workshop:
 
 - the local half calls the game half: `ext.call("{{gid}}.where")` in `main.py` (`wk_{{id}}_where`). The reason
   `no_capability` means the addon is not loaded in the game, `down` that the game is not running.
-- the local half hears the game half through a reaction, which calls `{{id}}.moved` with each item:
-
-      reaction_set {"spec": {"hear": "bus:{{gid}}.moved", "call": "{{id}}.moved", "item": "event", "cooldown": 0}}
-
-  A reaction set this way lasts until the workshop exits: set it again in a new session, or declare it in an app of
-  the manifest (`apps[].reactions`), which sets it while that app runs.
+- the local half hears the game half's events: `main.py` uses `@ext.on("bus:{{gid}}.moved")`, and while its process
+  runs it hears them all along (`moved` gets each one; `local_extensions` shows its `hears` and `heard`). Do not poll
+  the game for what an event can tell: every call into the game takes one of its mailbox slots, which last until the
+  game restarts. Read the state once when the process starts (`ext.call`), then follow the events; nothing is kept
+  while the process does not run. It starts with the first call of one of its tools (`"start": "use"`); write
+  `"start": "workshop"` in the manifest to have it run whenever 无限工坊 does.
 """
 
 EXT_TOC = """## Interface: {{interface}}
@@ -798,7 +798,7 @@ EXT_TOC = """## Interface: {{interface}}
 
 EXT_LUA_HEAD = """-- {{title}}: the game half of the local extension {{id}} (无限工坊), a WuxianKit extension ({{gid}}). The agent sees
 -- each capability as the tool wk_{{gid}}_<name>; the local half (main.py) calls them with ext.call("{{gid}}.<name>") and
--- hears the events through a reaction (bus:{{gid}}.<topic>). 无限工坊 installs this folder into the game's AddOns
+-- hears the events with @ext.on("bus:{{gid}}.<topic>"). 无限工坊 installs this folder into the game's AddOns
 -- (extension_load, extension_install); WuxianKit loads it at login (## LoadOnDemand, ## X-WuxianKit-Extension). How to
 -- write one: WuxianKit's skill kit-extension and its ARCHITECTURE.md."""
 
@@ -834,7 +834,7 @@ end
 ext:See("where", { title = L"WHERE", doc = "Returns where the player is: {zone, subzone}",
 \trun = function() return Where() end })
 
--- an event: Emit hands {{gid}}.moved to the agent (events) and to the reactions that hear bus:{{gid}}.moved
+-- an event: Emit hands {{gid}}.moved to the agent (events) and to what hears bus:{{gid}}.moved (@ext.on, reactions)
 ext:Event("moved", { doc = "The player entered another zone or subzone: {zone, subzone}",
 \tdata = { zone = "string", subzone = "string" } })
 
@@ -951,8 +951,8 @@ def new_extension_files(folder, eid, title=None, addon=None, taken=(), where=Non
 
     addon (a folder name, such as WuxianVoice): the extension brings a game half too, addons/<addon>/<addon>.toc and
     <addon>.lua, a WuxianKit extension <id>_game (game_extension_id) with a Read capability (where) and an event
-    (moved); the manifest names it in addons and requires WuxianKit, main.py calls the capability and takes the event
-    from a reaction, AGENT.md says how the two halves work together.
+    (moved); the manifest names it in addons and requires WuxianKit, main.py calls the capability and hears the event
+    (@ext.on), AGENT.md says how the two halves work together.
 
     where (extension_where): local, both (as with addon; without one the addon is the id in camel case) or game: an
     extension in the game only. That one has no process: wuxian-extension.json (addons and no run), addons/<addon>/
@@ -1001,13 +1001,12 @@ def new_extension_files(folder, eid, title=None, addon=None, taken=(), where=Non
     en = language() == "en"                       # the player's words: the option's, the source's, the capabilities' titles
     words = {"{{id}}": eid, "{{option_title}}": "Greeting" if en else "问候语",
              "{{source_title}}": "Greeted" if en else "打了招呼", "{{cap_title}}": "Say hello" if en else "打招呼",
-             "{{caps}}": '["hello", "where", "moved"]' if addon else '["hello"]',
+             "{{caps}}": '["hello", "where"]' if addon else '["hello"]',
              "{{needs_game}}": "Its tools work without the game, but for `where`, which asks its game half."
                                if addon else "Its tools work without the game."}
     if addon:
         words.update({"{{gid}}": gid, "{{addon}}": addon, "{{kit}}": EXT_KIT, "{{interface}}": str(INTERFACE),
                       "{{where_title}}": "Where the player is" if en else "所在地区",
-                      "{{moved_title}}": "Note a zone entered" if en else "记下到过的地区",
                       "{{lua_title}}": title.replace("\\", "\\\\").replace('"', '\\"'),
                       "{{notes}}": f"The game half of the local extension {eid} (the WuxianKit extension {gid})" if en
                                    else f"本机扩展 {eid} 在游戏里的那一半（WuxianKit 扩展 {gid}）",
