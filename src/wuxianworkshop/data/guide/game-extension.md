@@ -57,15 +57,14 @@ command. A call with another value is then refused with the reason, instead of d
 5. When something fails: `logs {"kinds": "OUT,ERR"}` (its prints and Lua errors in this session; an extension in the
    game has no output of its own in `extension_logs`), `errors {"addon": "LootPeek"}` (kept across sessions), `snap`
    (the screen). A local half, if any: `extension_logs`.
-6. Change and repeat 3–5. The files run again at every load. With WuxianKit 0.10.5 or later (`Kit:Requires`, the
-   `.toc`'s `X-Wuxian-Requires` and `requires.kit` raised to 0.10.5 together), WuxianKit makes that safe: each run
-   takes away what the run before registered with `ext:On`, `ext:Every`, `ext:Button` and `ext:Command`; `ext.loads`
-   counts the runs; `ext:Hook(target, method, fn)` and `ext:HookScript(frame, script, fn)` hook once, call the newest
-   `fn`, and stay quiet while the extension is off (use them in place of `hooksecurefunc` and `frame:HookScript`,
-   which no load can take back). Register plainly at the top of the file, and write no guard and no generation
-   counter of your own: a guard keeps the next run from registering again what WuxianKit took away. Made for an older
-   WuxianKit: keep the template's guard (`ns.hooked`), so that a handler is registered once and calls what the latest
-   run left.
+6. Change and repeat 3–5. The files run again at every load. WuxianKit 0.10.5 and later makes that safe: what a run
+   registers with `ext:On`, `ext:Every`, `ext:Button` or `ext:Command` takes the place of what the run before
+   registered for the same thing; `ext.loads` counts the runs; `ext:Hook(target, method, fn)` and
+   `ext:HookScript(frame, script, fn)` hook once, call the newest `fn`, and stay quiet while the extension is off (use
+   them in place of `hooksecurefunc` and `frame:HookScript`, which no load can take back). So register plainly at the
+   top of the file: a guard is not needed, and no generation counter is. The template's guard (`ns.hooked`) does no
+   harm and still works after a hot load; with an older WuxianKit it is what keeps a handler from being registered
+   twice.
 7. `extension_check {"id": "loot_peek"}` before you finish, and keep `AGENT.md` true: it is what the next agent reads
    (`wk_docs {"extension": "loot_peek"}`).
 

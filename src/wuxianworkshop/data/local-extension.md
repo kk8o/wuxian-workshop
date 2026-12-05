@@ -27,8 +27,9 @@ Five things agents get wrong. Each has its section below.
   `extension_check` compares each `ext.call` it can read with the capability's `args`. See Capabilities.
 - **Test without the game.** `ExtensionTest(ext, answers={"<id>_game.state": {...}})` answers `ext.call` as the game
   would; `t.hear("bus:<id>_game.moved", {...})` hands an event to the `@ext.on` functions. See Testing.
-- **Let WuxianKit undo the last load.** The game half's files run again at every load. With WuxianKit 0.10.5 or later
-  that is safe as written: write no guard and no generation counter of your own. See The game half.
+- **Let WuxianKit handle the reload.** The game half's files run again at every load. With WuxianKit 0.10.5 or later
+  that is safe as written: no guard and no generation counter are needed (the template's guard does no harm). See
+  The game half.
 - **Look in the right place.** The process: `extension_logs`. The game half: `logs {"kinds": "OUT,ERR"}` and `errors`.
   The screen: `snap`. What a load changed: `changed` in the answer of `extension_load`.
 
@@ -214,9 +215,9 @@ sets with `reaction_set`); the agent reads a source's items with `events` (addon
 
 ## Hearing
 
-The game tells the process what changed; the process does not ask. `@ext.on(*entries, when=None)` makes a function
-hear items for as long as the process runs: no app, no reaction, no cooldown. An entry is what a reaction's `hear`
-takes:
+The game tells the process what changed; the process does not ask. `@ext.on(*entries, when=None)` (无限工坊 0.10.4 and
+later) makes a function hear items for as long as the process runs: no app, no reaction, no cooldown. An extension
+declares at most 16 entries. An entry is what a reaction's `hear` takes:
 
 - `bus:<id>_game.<topic>`: an event of the game half (`ext:Event` and `self:Emit` in its Lua); `bus:<id>_game.*`: all
   of them;
@@ -541,11 +542,12 @@ remember of the retail game or of Classic.
   game, new files too: they work at once. A UI reload drops a new file again: the game reads a new addon, a new file
   and a changed `.toc` for good only when it starts (`restart: true` in the answer, `restart_game`
   in `row.player`: tell the player once the idea is worth keeping). That is the game's rule; nothing works around it.
-- Each load runs the Lua again. With WuxianKit 0.10.5 or later, WuxianKit takes away what the run before registered
-  with `ext:On`, `ext:Every`, `ext:Button` and `ext:Command`, counts the runs in `ext.loads`, and hooks once with
-  `ext:Hook(target, method, fn)` and `ext:HookScript(frame, script, fn)` (the hook calls the newest `fn`, and not while
-  the extension is off). So register plainly at the top of the file: no guard and no generation counter of your own.
-  Made for an older WuxianKit: keep the template's guard (`ns.hooked`). `guide {"topic": "game-extension"}`, step 6.
+- Each load runs the Lua again. With WuxianKit 0.10.5 or later, what a run registers with `ext:On`, `ext:Every`,
+  `ext:Button` or `ext:Command` takes the place of what the run before registered for the same thing; `ext.loads`
+  counts the runs; `ext:Hook(target, method, fn)` and `ext:HookScript(frame, script, fn)` hook once (the hook calls
+  the newest `fn`, and not while the extension is off). So register plainly at the top of the file: no guard and no
+  generation counter are needed. The template's guard (`ns.hooked`) does no harm and still works; an older WuxianKit
+  needs it. `guide {"topic": "game-extension"}`, step 6.
 - A row's `addons`: `[{folder, version, state}]`, `state` one of `current`, `missing` and `differs` (installing puts
   it right), `foreign`, `listed`, `broken` (no folder, no `.toc`, or a file that is no addon's) and `unknown` (the
   workshop does not know the game's folder).
@@ -803,8 +805,8 @@ Answer requests in any order: several calls may be open at once.
 Workshop to extension:
 
 - `initialize {protocol: {min: 2, max: 2}, workshop: "<version>", id: "<id>", options: {name: value}}` ->
-  `{protocol: 2, capabilities: [cap], sources: [src], options: [opt], apps: ["<app id>"]}`, within 180 seconds (load
-  models before answering). `protocol` in the answer is the one version within `min`..`max` the extension speaks;
+  `{protocol: 2, capabilities: [cap], sources: [src], options: [opt], apps: ["<app id>"], hears: [hear]}`, within 180
+  seconds (load models before answering). `protocol` in the answer is the one version within `min`..`max` the extension speaks;
   when it speaks none, answer an error and exit. `apps`: the apps this program drives, the very ones the manifest
   declares with `"driver": "local"` (none: leave it out); with others on either side the extension does not start.
   - cap: `{name, kind: "see" | "keep" | "point", title, doc, args: {name: spec}, timeout?}`; `name` as described in
@@ -812,6 +814,11 @@ Workshop to extension:
   - src: `{name, title, doc}`; `name` matches `^[a-z][a-z0-9_]{0,23}$`.
   - opt: `{name, kind: "boolean" | "text" | "number" | "choice", title, default, hint?, choices?: [{value, label}],
     min?, max?, step?, unit?}`.
+  - hear: `{entry, when?}`, at most 16: what the extension hears (see Hearing). `entry` as a reaction's `hear`
+    (`bus:<id>_game.<topic>`, `game:combat.start`, `voice:said`), `when` as a reaction's. None: leave `hears` out.
+- notification `heard {entry, item}`: an item the extension hears, while it runs. `entry` is the one it declared;
+  `item` is what a reaction gets (`{source, kind, topic?, data, time}`). At most 600 a minute; more are dropped and
+  counted. No answer.
 - `call {name, args, caller, deadline_ms}` -> the result (any JSON), or an error. Check the arguments against `args`
   as described in Capabilities.
   - `caller`: `{by: "agent" | "extension" | "workshop" | "player", id?, app?, chain?}`. `agent`: a tool call.

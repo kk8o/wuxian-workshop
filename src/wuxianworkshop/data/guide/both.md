@@ -61,7 +61,8 @@ capability's `args`.
 Keep the game half small: read, emit, show. Thinking, memory, files, models and the network belong to the process.
 A game half that grows logic is slow to change (new files need a restart) and cannot be tested without the game;
 the local half has `ExtensionTest` and runs at every load. With WuxianKit 0.10.5 or later the game half's Lua may
-run again at every load as written: no guard and no generation counter (`guide {"topic": "game-extension"}`, step 6).
+run again at every load as written: no guard and no generation counter are needed
+(`guide {"topic": "game-extension"}`, step 6).
 
 ## The verdict
 
