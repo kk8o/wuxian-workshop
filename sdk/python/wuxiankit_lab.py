@@ -2370,24 +2370,12 @@ class Executor:
 
 # ---- wiring: an extension or a client feeds a mirror -----------------------------------------------------------------
 
-HEAR_PART = re.compile(r"[a-z0-9_]+\Z")
-
-
 def hear_entries(prefixes: Iterable[str]) -> list:
-    """the hear entries that bring the records of these prefixes: state:<prefix>, each once. A hear entry is written
-    in lowercase, so a prefix is cut before its first part that is not (ui.window.MailFrame: state:ui.window; the
-    mirror leaves the rest out)"""
+    """the hear entries that bring the records of these prefixes: state:<prefix>, each once, written as the tree
+    writes the path (a frame's name keeps its capitals: state:ui.window.MailFrame)"""
     out = []
     for prefix in prefixes:
-        kept = []
-        for part in parts_of(prefix, "prefix"):
-            if not HEAR_PART.match(part):
-                break
-            kept.append(part)
-        if not kept:
-            raise ValueError(f"prefix {prefix!r}: its first part must be lowercase to be heard (ui, sm, an "
-                             f"extension's id)")
-        entry = f"{STATE_SOURCE}:{'.'.join(kept)}"
+        entry = f"{STATE_SOURCE}:{'.'.join(parts_of(prefix, 'prefix'))}"
         if entry not in out:
             out.append(entry)
     return out

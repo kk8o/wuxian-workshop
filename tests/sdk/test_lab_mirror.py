@@ -928,13 +928,14 @@ class FollowingAnExtension(unittest.TestCase):
         self.game = lab.FakeGame(self.t, clock=self.clock)
 
     def test_what_it_declares(self):
-        self.assertEqual(self.ext.describe()["hears"], [{"entry": "state:sm.act.drive"}, {"entry": "state:ui.window"}])
+        self.assertEqual(self.ext.describe()["hears"], [{"entry": "state:sm.act.drive"}, {"entry": "state:ui.window.MailFrame"}])
         self.assertEqual(self.t.check_description(), [])
         self.assertEqual(lab.hear_entries(["sm.act.drive", "sm.act", "ui.window.MailFrame", "ui.window.BankFrame",
                                            "act_game"]),
-                         ["state:sm.act.drive", "state:sm.act", "state:ui.window", "state:act_game"])
+                         ["state:sm.act.drive", "state:sm.act", "state:ui.window.MailFrame",
+                          "state:ui.window.BankFrame", "state:act_game"])
         with self.assertRaises(ValueError):
-            lab.hear_entries(["UI.window"])
+            lab.hear_entries(["ui..window"])
 
     def test_before_initialize_then_the_first_read(self):
         self.m.tick()                                                               # ext.call cannot work yet:
