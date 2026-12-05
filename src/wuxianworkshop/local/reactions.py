@@ -30,8 +30,8 @@ mailbox slot each: the App acknowledges them together (transport/link.py: a pack
 first one not acknowledged, while they flow), and while the link stands by an event that finds no session opens one
 (a few slots; bursts within REOPEN share one). The app has no lease, so no heartbeat: it takes one call into the game
 (one slot) each time the union changes, after each UI reload and when it expired (12 hours). A union over the
-kit's limit of one app's hear (app.hear.max, 16) is not refused: plan_hears merges it (bus entries by prefix, game kinds
-into their topic) and, still over, shares it out among several such apps (HEAR_APPS: one more call each, no more per
+kit's limit of one app's hear (app.hear.max, 16) is not refused: plan_hears merges it (bus entries by prefix, a source's
+kinds into their topic: the manifest's kinds, GAME_KINDS for an older WuxianKit's game) and, still over, shares it out among several such apps (HEAR_APPS: one more call each, no more per
 event). WuxianKit refuses an app's whole hear for one entry it does not take: what its manifest says the game takes
 (catalog_of, entry_refused) is checked first, and an entry it would refuse stays out, told to whose it is; a refusal all
 the same is narrowed down one listener at a time (_tell_game).
@@ -131,10 +131,12 @@ def message_of(error):
 
 
 # What the game's sources take, as far as the workshop can tell before the game says so. WuxianKit's manifest lists each
-# source of an extension that is on with its known values (kit.manifest: extensions[].sources [{name, values?}]); for
-# game those are its topics only, so the kinds and the topic of each are copied here from WuxianKit's
-# Extensions/Game/Game.lua (KINDS). A kind WuxianKit adds later is left out until this copy has it (an extension is
-# told why), and a source's values are taken as all it takes only for the sources whose check WuxianKit says so.
+# source of an extension that is on with its known values (kit.manifest: extensions[].sources [{name, values?,
+# kinds?}]): values the topics, a channel and the like; kinds, from WuxianKit 0.10.5, {topic: [kind, ...]}, the kinds
+# each topic hears (game's: combat.start, kill, ... under combat). Where a source gives kinds, they are what it takes
+# besides its values. GAME_KINDS is the fallback for an older WuxianKit, whose game source gives its topics only: the
+# kinds and the topic of each copied from its Extensions/Game/Game.lua (KINDS). A name neither knows is not left out:
+# the game says (and a refusal is narrowed down to the listener whose it is, Reactions._tell_game).
 GAME_KINDS = {
     "combat.start": "combat", "combat.end": "combat", "danger": "combat", "cast.at_me": "combat", "kill": "combat",
     "death": "combat", "alive": "combat", "spell.big": "combat", "target": "combat",
@@ -147,9 +149,21 @@ GAME_KINDS = {
 ALL_VALUES = ("chat", "route", "ui")            # sources whose values (and *) are all they take (their check)
 
 
+def _kinds_given(raw):
+    """a source's kinds as the manifest gives them ({topic: [kind]}) as {kind: topic}, or None (none given)"""
+    if not isinstance(raw, dict):
+        return None
+    out = {}
+    for topic, kinds in raw.items():
+        if isinstance(topic, str) and isinstance(kinds, list):
+            out.update({k: topic for k in kinds if isinstance(k, str)})
+    return out
+
+
 def catalog_of(manifest):
-    """{source: [its values] or None} of the sources WuxianKit's manifest lists (those of the extensions that are on),
-    or None when it lists none (no manifest known: nothing can be told before the game says so)"""
+    """{source: {values: [str] | None, kinds: {kind: topic} | None}} of the sources WuxianKit's manifest lists (those of
+    the extensions that are on), or None when it lists none (no manifest known: nothing can be told before the game
+    says so)"""
     exts = manifest.get("extensions") if isinstance(manifest, dict) else None
     if not isinstance(exts, list):
         return None
@@ -160,14 +174,36 @@ def catalog_of(manifest):
         for s in ext.get("sources") or []:
             if isinstance(s, dict) and isinstance(s.get("name"), str):
                 values = s.get("values")
-                out[s["name"]] = [v for v in values if isinstance(v, str)] if isinstance(values, list) else None
+                out[s["name"]] = dict(values=[v for v in values if isinstance(v, str)] if isinstance(values, list)
+                                      else None, kinds=_kinds_given(s.get("kinds")))
     return out or None
+
+
+def _source_of(catalog, source):
+    """(values, kinds {kind: topic} or None) of a source in the catalog (a bare list: its values only)"""
+    known = catalog.get(source)
+    if isinstance(known, dict):
+        return known.get("values"), known.get("kinds")
+    return known, None
+
+
+def kinds_of(catalog):
+    """{source: {kind: topic}} as the catalog gives them, game's from GAME_KINDS where it gives none (an older
+    WuxianKit, or no manifest known)"""
+    out = {}
+    for source in catalog or {}:
+        kinds = _source_of(catalog, source)[1]
+        if kinds:
+            out[source] = kinds
+    out.setdefault("game", GAME_KINDS)
+    return out
 
 
 def entry_refused(entry, catalog):
     """why the game would refuse a game hear entry, or None: the shape and the bus's rules (validate.hear_problem),
-    then by the catalog (catalog_of; None: not known, nothing more): a source it lists, a game topic, kind or *, one of
-    the values of a source in ALL_VALUES or *"""
+    then by the catalog (catalog_of; None: not known, nothing more): a source it lists; of one that gives kinds a
+    value, one of its kinds or * (nothing else); of game without them a topic, a kind GAME_KINDS knows of a topic it
+    lists, or * (another name: not left out, the game says); of a source in ALL_VALUES one of its values or *"""
     why = V.hear_problem(entry)
     if why or catalog is None:
         return why
@@ -175,24 +211,33 @@ def entry_refused(entry, catalog):
     if source not in catalog:
         return (f"{entry}: no source {source} in the game (WuxianKit has {', '.join(sorted(catalog))}) nor an "
                 f"extension {source} on this computer")
-    values = catalog[source]
-    if what == "*" or values is None:
+    values, kinds = _source_of(catalog, source)
+    if what == "*" or (values is None and kinds is None):
         return None
+    if kinds is not None:                        # (the manifest says them all)
+        if what in (values or ()) or what in kinds:
+            return None
+        topics = ", ".join(v for v in values or sorted(set(kinds.values())) if v != "*")
+        such = f" (such as {min(kinds)})" if kinds else ""
+        return f"{entry}: the {source} source is heard by a topic ({topics}), a kind{such} or *"
     if source == "game":
         if what in values or GAME_KINDS.get(what) in values:
             return None
-        return f"{entry}: the game source is heard by a topic ({', '.join(values)}), a kind (such as quest.turnin) or *"
+        if what in GAME_KINDS:
+            return f"{entry}: the game lists no topic {GAME_KINDS[what]} now (it has {', '.join(values)})"
+        return None                              # (a name the copy does not know: the game says)
     if source in ALL_VALUES and what not in values:
         return f"{entry}: the {source} source is heard by {', '.join(v for v in values if v != '*')} or *"
     return None
 
 
-def _packs(union, most):
+def _packs(union, most, kinds):
     """the union in packs that one share keeps together, each at most most: bus entries by their first segment, those
     of a segment merged into <segment>.* when more than one is under it (bus:path.arrived and bus:path.manual:
-    bus:path.*; the topic itself stays: path.* does not hear it); game kinds into their topic (GAME_KINDS) when that
-    topic or another of its kinds is there, the others as they are; any other source as it is, and whole (an item two
-    apps heard would come twice; one over most is <source>:*). What <source>:* hears already goes"""
+    bus:path.*; the topic itself stays: path.* does not hear it); a source's kinds (kinds: kinds_of, game's at least)
+    into their topic when that topic or another of its kinds is there, the others as they are; a source other than
+    bus whole (an item two apps heard would come twice; one over most is <source>:*). What <source>:* hears already
+    goes"""
     by = {}
     for entry in union:
         source, what = split(entry)
@@ -212,23 +257,23 @@ def _packs(union, most):
                 packs.append(sorted(f"bus:{w}" for w in kept))
         else:
             kept = set(whats)
-            if source == "game":
-                for topic in set(GAME_KINDS.values()):
-                    kinds = {w for w in whats if GAME_KINDS.get(w) == topic}
-                    if kinds and (topic in whats or len(kinds) > 1):
-                        kept = (kept - kinds) | {topic}
+            known = kinds.get(source) or {}
+            for topic in set(known.values()):
+                under = {w for w in whats if known.get(w) == topic}
+                if under and (topic in whats or len(under) > 1):
+                    kept = (kept - under) | {topic}
             pack = sorted(f"{source}:{w}" for w in kept)
             packs.append(pack if len(pack) <= most else [f"{source}:*"])
     return packs
 
 
-def plan_hears(entries, most=None, apps=None):
+def plan_hears(entries, most=None, apps=None, kinds=None):
     """The union of game entries as the temporary apps hear them: a list of shares, one per app (HEAR_APPS in order),
     each a sorted list of at most most entries (rules()'s app.hear.max), at most apps shares (app.temp.max); [] when
     there is nothing to hear. Within most the union is one share as it is. Over it, it is merged (_packs: bus entries by
-    prefix, game kinds into their topic) and shared out, the entries of one pack always in one share; the items are
-    matched here against each original entry again, so a wider entry only brings more items to drop. ReactionError
-    when even that does not fit."""
+    prefix, kinds into their topic: kinds {source: {kind: topic}}, kinds_of(the catalog); none: game's GAME_KINDS) and
+    shared out, the entries of one pack always in one share; the items are matched here against each original entry
+    again, so a wider entry only brings more items to drop. ReactionError when even that does not fit."""
     most = rules()["app.hear.max"] if most is None else most
     apps = min(rules()["app.temp.max"], len(HEAR_APPS)) if apps is None else min(apps, len(HEAR_APPS))
     union = sorted({e for e in entries or () if split(e)})
@@ -237,7 +282,7 @@ def plan_hears(entries, most=None, apps=None):
     if len(union) <= most:
         return [union]
     shares = []
-    for pack in sorted(_packs(union, most), key=len, reverse=True):
+    for pack in sorted(_packs(union, most, kinds_of(None) if kinds is None else kinds), key=len, reverse=True):
         room = next((s for s in shares if len(s) + len(pack) <= most), None)
         if room is None:
             shares.append(list(pack))

@@ -167,8 +167,16 @@ class Planned(unittest.TestCase):
             self.assertEqual(len(hit), 1)
 
 
-CATALOG = {"game": ["combat", "aura", "growth", "quest", "travel", "guild"], "bus": None,
-           "chat": ["*", "guild", "party"], "route": ["step", "progress", "arrive", "done"], "vx": None}
+CATALOG = {"game": ["combat", "aura", "growth", "quest", "travel", "guild"], "bus": None,    # an older WuxianKit's:
+           "chat": ["*", "guild", "party"], "route": ["step", "progress", "arrive", "done"], "vx": None}   # no kinds
+KINDS = {"combat": ["alive", "cast.at_me", "combat.end", "combat.start", "combat.parry", "danger", "death", "kill",
+                    "spell.big", "target"], "aura": ["aura.bad", "aura.gift"],
+         "growth": ["level", "spell.new", "talent", "xp"],                              # (0.10.5's, and combat.parry:
+         "quest": ["quest.accept", "quest.progress", "quest.ready", "quest.turnin"],   # a name the copy lacks)
+         "travel": ["rest", "taxi", "zone"], "guild": ["guild.achievement", "guild.join", "guild.leave", "guild.level"]}
+MANIFEST_KINDS = {"extensions": [
+    {"id": "game", "state": "on", "sources": [{"name": "game", "values": list(KINDS), "kinds": KINDS}]},
+    {"id": "kit", "state": "on", "sources": [{"name": "bus"}]}]}
 
 
 class Refused(unittest.TestCase):
@@ -179,17 +187,43 @@ class Refused(unittest.TestCase):
             {"id": "game", "state": "on", "sources": [{"name": "game", "values": ["combat", "quest"]}]},
             {"id": "kit", "state": "on", "sources": [{"name": "bus"}]},
             {"id": "voice", "state": "off", "sources": [{"name": "voice", "values": ["said"]}]}]}
-        self.assertEqual(R.catalog_of(manifest), {"game": ["combat", "quest"], "bus": None})
+        self.assertEqual(R.catalog_of(manifest), {"game": {"values": ["combat", "quest"], "kinds": None},
+                                                  "bus": {"values": None, "kinds": None}})
+        given = R.catalog_of(MANIFEST_KINDS)["game"]["kinds"]
+        self.assertEqual((given["kill"], given["xp"], given["combat.parry"], len(given)), ("combat", "growth", "combat",
+                                                                                         27))
         for none in (None, {}, {"extensions": []}, {"extensions": "x"}):
             self.assertIsNone(R.catalog_of(none))
 
     def test_refused(self):
-        for entry, part in (("game:combat.begin", "a topic"), ("game:spell", "a topic"), ("voice:said", "no source"),
+        for entry, part in (("game:quest.turnin", "no topic quest"), ("voice:said", "no source"),
                             ("chat:yell", "guild, party"), ("route:arrived", "step"),
                             ("bus:kit.app", "kit.*"), ("bus:app.x", "kit.*"), ("bus:*", "not *")):
-            why = R.entry_refused(entry, CATALOG)
+            why = R.entry_refused(entry, dict(CATALOG, game=["combat"]) if entry.startswith("game:") else CATALOG)
             self.assertIsNotNone(why, entry)
             self.assertIn(part, why)
+
+    def test_the_manifests_kinds_are_what_counts(self):
+        catalog = R.catalog_of(MANIFEST_KINDS)
+        for entry in ("game:combat", "game:kill", "game:combat.parry", "game:spell.new", "game:*"):
+            self.assertIsNone(R.entry_refused(entry, catalog), entry)     # combat.parry: new, the copy lacks it
+        for entry in ("game:combat.begin", "game:spell", "game:combat.*"):
+            why = R.entry_refused(entry, catalog)
+            self.assertIn("a topic (combat, aura, growth, quest, travel, guild)", why or "", entry)
+        kinds = R.kinds_of(catalog)
+        self.assertEqual(kinds["game"]["combat.parry"], "combat")
+        union = [f"bus:t{n:02}" for n in range(16)] + ["game:combat.parry", "game:kill"]
+        self.assertIn("game:combat", [e for s in R.plan_hears(union, kinds=kinds) for e in s])
+        self.assertNotIn("game:combat", [e for s in R.plan_hears(union) for e in s])   # (the copy: parry unknown)
+
+    def test_without_kinds_the_copy_then_the_game_says(self):
+        for entry in ("game:kill", "game:spell.new", "game:combat"):
+            self.assertIsNone(R.entry_refused(entry, CATALOG), entry)
+        for entry in ("game:combat.begin", "game:combat.parry", "game:spell"):   # neither knows: not left out
+            self.assertIsNone(R.entry_refused(entry, CATALOG), entry)
+        self.assertEqual(R.kinds_of(R.catalog_of({"extensions": [
+            {"id": "game", "sources": [{"name": "game", "values": ["combat"]}]}]}))["game"], R.GAME_KINDS)
+        self.assertEqual(R.kinds_of(None), {"game": R.GAME_KINDS})
 
     def test_taken(self):
         for entry in ("game:combat", "game:kill", "game:spell.new", "game:*", "chat:guild", "chat:*", "route:*",
@@ -331,7 +365,7 @@ class Listeners(unittest.IsolatedAsyncioTestCase):
 
     async def test_the_catalog_leaves_out_and_tells(self):
         refused, told, hears = {}, [], []
-        catalog = {"game": ["combat", "quest"], "bus": None}
+        catalog = R.catalog_of(MANIFEST_KINDS)
         listening = {"pd": [{"entry": "game:combat.begin"}, {"entry": "bus:path.arrived"}],
                      "ok": [{"entry": "game:kill"}]}
         r = R.Reactions(lambda *a: None, hears.append, {"a.b": "keep"}.get, listeners=lambda: listening,

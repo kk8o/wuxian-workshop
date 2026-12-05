@@ -19,7 +19,7 @@ from ..agent import lint
 from ..local import gameside as local_gameside
 from ..local import manifest as local_manifest
 from ..local.host import call_error
-from ..local.reactions import HEAR_APP, HEAR_APPS, ReactionError, plan_hears
+from ..local.reactions import HEAR_APP, HEAR_APPS, ReactionError, catalog_of, kinds_of, plan_hears
 from .api import ApiError, retrieved, timeout_seconds
 from .kitcache import KIT, KIT_CALL_MS
 from .kitside import KIT_MOST
@@ -461,6 +461,11 @@ class LocalExt:
         """(the reactions) a capability called for a reaction: its result"""
         return (await self.local_call(cap, args, None, caller))["result"]
 
+    def reactions_plan(self):
+        """the shares of what the reactions hear now (plan_hears), a source's kinds as the WuxianKit manifest known now
+        gives them (kinds_of)"""
+        return plan_hears(self.reaction_hears, kinds=kinds_of(catalog_of(self.kitside.kit_manifest_known())))
+
     async def reactions_hear(self, entries):
         """(the reactions) the game sources they and the listening extensions hear changed: the temporary app
         "reactions" opened with them as its hear (kit.app.open, one call: no lease, no heartbeat; again at each
@@ -475,7 +480,7 @@ class LocalExt:
             return
         self.reactions_owed = False
         try:
-            shares = plan_hears(self.reaction_hears)
+            shares = self.reactions_plan()
         except ReactionError as e:
             raise ApiError(400, "not_heard", str(e)) from None
         wanted = dict(zip(REACTIONS_APPS, shares))
@@ -524,7 +529,7 @@ class LocalExt:
         the reactions' lock"""
         async def sweep():
             try:
-                wanted = set(REACTIONS_APPS[:len(plan_hears(self.reaction_hears))])
+                wanted = set(REACTIONS_APPS[:len(self.reactions_plan())])
             except ReactionError:
                 return
             for row in rows or []:

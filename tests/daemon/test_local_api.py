@@ -31,6 +31,7 @@ from wuxianworkshop.core import mailbox as MB
 from wuxianworkshop.daemon import server as daemon
 from wuxianworkshop.daemon.api import ApiError
 from wuxianworkshop.local import pack as K
+from wuxianworkshop.local.reactions import GAME_KINDS
 
 KIT_MANIFEST = {"protocol": 1, "revision": "r1", "extensions": [
     {"id": "sense", "state": "on", "capabilities": [{"id": "sense.bags", "kind": "see", "title": "背包", "args": {}}]},
@@ -47,7 +48,9 @@ KIT_KINDS = ("combat.start", "combat.end", "danger", "cast.at_me", "kill", "deat
              "quest.ready", "quest.turnin", "zone", "taxi", "rest", "guild.join", "guild.leave", "guild.achievement",
              "guild.level")                                                  # and KINDS
 SOURCES_MANIFEST = dict(KIT_MANIFEST, extensions=KIT_MANIFEST["extensions"] + [
-    {"id": "game", "state": "on", "capabilities": [], "sources": [{"name": "game", "values": list(KIT_TOPICS)}]},
+    {"id": "game", "state": "on", "capabilities": [],
+     "sources": [{"name": "game", "values": list(KIT_TOPICS),                    # (kinds: WuxianKit 0.10.5's)
+                  "kinds": {t: [k for k in KIT_KINDS if GAME_KINDS[k] == t] for t in KIT_TOPICS}}]},
     {"id": "kit", "state": "on", "capabilities": [], "sources": [{"name": "bus"}]},
     {"id": "chat", "state": "on", "capabilities": [], "sources": [{"name": "chat", "values": ["*", "guild"]}]}])
 
