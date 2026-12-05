@@ -276,6 +276,163 @@ def value_problem(opt, value):
     return None if value in values and not isinstance(value, bool) else "one of " + ", ".join(map(repr, values))
 
 
+# --- hearing: a hear entry "<source>:<what>" and its when, as the reactions (local/reactions.py) and an extension's
+# hears (the SDK's @ext.on) write them, and whether they hear an item
+
+HEAR_SOURCE = re.compile(r"^[a-z][a-z0-9_]{0,23}\Z")                   # game, route, chat, bus, an extension's id
+HEAR_WHAT = re.compile(r"^(\*|[a-z0-9_]+(\.[a-z0-9_]+)*(\.\*)?)\Z")     # a topic, a kind, a channel, <prefix>.* or *
+WHEN_PATH = re.compile(r"^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+){0,7}\Z")
+WHEN_MOST = 8                          # conditions of one when
+WHEN_VALUES = 16                       # values of one condition's list
+HEARS_MOST = 16                        # the hears of one extension's description
+HEAR_HINT = ("one entry <source>:<what>: game:combat (a topic), game:combat.start (a kind), game:* (all), route:step, "
+             "chat:guild, bus:path.arrived, bus:path.* (a prefix) or a source of an extension on this computer such as "
+             "voice:said (what: lowercase letters, digits, _ and dots, or *)")
+WHEN_HINT = ("when is an object of conditions on the item heard, each a dotted path into it and the value it must "
+             "have, or a list of values (any of them): {\"data.unit.classification\": [\"elite\", \"rareelite\"], "
+             "\"kind\": \"combat.start\"}; all must hold")
+
+
+def hear_split(entry):
+    """a hear entry's (source, what), or None"""
+    if not isinstance(entry, str) or ":" not in entry:
+        return None
+    source, what = entry.split(":", 1)
+    return (source, what) if HEAR_SOURCE.match(source) and what and HEAR_WHAT.match(what) else None
+
+
+def hear_matches(what, source, item):
+    """whether hear entry <source>:<what> hears item: * hears all of the source; else what is the item's topic, kind,
+    kind without the source's prefix (route.step: step; voice.said: said) or chat channel; <prefix>.* hears what starts
+    with <prefix>."""
+    if not isinstance(item, dict) or item.get("source") != source:
+        return False
+    if what == "*":
+        return True
+    names = set()
+    for key in ("topic", "kind", "channel"):
+        value = item.get(key)
+        if isinstance(value, str) and value:
+            names.add(value)
+            if value.startswith(source + "."):
+                names.add(value[len(source) + 1:])
+    if what.endswith(".*"):
+        prefix = what[:-1]                     # "demo." of "demo.*"
+        return any(n.startswith(prefix) for n in names)
+    return what in names
+
+
+MISSING = object()
+
+
+def pick(item, path):
+    """the value at a dotted path of item (a digit steps into a list, 1 the first), or MISSING"""
+    value = item
+    for part in path.split("."):
+        if isinstance(value, dict) and part in value:
+            value = value[part]
+        elif isinstance(value, list) and part.isdigit() and 1 <= int(part) <= len(value):
+            value = value[int(part) - 1]
+        else:
+            return MISSING
+    return value
+
+
+def same(a, b):
+    """equal as JSON values are (true is no 1)"""
+    if isinstance(a, bool) or isinstance(b, bool):
+        return isinstance(a, bool) and isinstance(b, bool) and a == b
+    return a == b
+
+
+def holds(when, item):
+    """whether every condition of when holds for item"""
+    for path, want in (when or {}).items():
+        value = pick(item, path)
+        if value is MISSING:
+            return False
+        if isinstance(want, list):
+            if not any(same(value, w) for w in want):
+                return False
+        elif not same(value, want):
+            return False
+    return True
+
+
+def scalar(value):
+    return value is None or isinstance(value, (str, bool, int, float))
+
+
+def when_problem(when):
+    """(when as kept, None) or (None, why it is wrong): when is None or an object of WHEN_MOST conditions at most, a
+    dotted path each and a value (text, number, true / false, null) or a list of 1 to WHEN_VALUES of them. An empty
+    one is kept as None"""
+    if when is None:
+        return None, None
+    if not isinstance(when, dict):
+        return None, WHEN_HINT
+    if len(when) > WHEN_MOST:
+        return None, f"when has at most {WHEN_MOST} conditions"
+    out = {}
+    for path, want in when.items():
+        if not isinstance(path, str) or not WHEN_PATH.match(path):
+            return None, (f"{path!r} is no path: {WHEN_HINT}. A path is names (and list positions from 1) joined by "
+                          f"dots, starting from the item: data.<field>, kind, topic, source")
+        if isinstance(want, list):
+            if not want or len(want) > WHEN_VALUES or not all(scalar(w) for w in want):
+                return None, (f"when.{path}: a list is 1 to {WHEN_VALUES} values (text, numbers, true / false or "
+                              f"null), any of which holds")
+            out[path] = list(want)
+        elif scalar(want):
+            out[path] = want
+        else:
+            return None, (f"when.{path} is a value (text, a number, true / false or null) or a list of them, not an "
+                          f"object: name the field inside with a longer path")
+    return out or None, None
+
+
+def check_hears(raw, out, where="initialize: hears"):
+    """an extension's hears as the workshop keeps them, [{entry, when?}] (each entry and when once, in their order),
+    or None when it gives none; a bad one is an error in out"""
+    if raw is None:
+        return None
+    if not isinstance(raw, list):
+        out.append(problem("error", where, "hears is a list of what the extension hears while it runs",
+                           '[{"entry": "bus:path.arrived"}, {"entry": "game:combat.start", "when": {...}}] (the '
+                           "SDK's @ext.on writes it)"))
+        return None
+    hears, seen = [], set()
+    for i, h in enumerate(raw):
+        at = f"{where}[{i}]"
+        if not isinstance(h, dict):
+            out.append(problem("error", at, "a hear is a JSON object {entry, when?}", '{"entry": "bus:path.arrived"}'))
+            continue
+        extra = sorted(str(k) for k in h if k not in ("entry", "when"))
+        if extra:
+            out.append(problem("error", at, f"a hear has no {', '.join(extra)}", "its fields are entry and when"))
+            continue
+        parts = hear_split(h.get("entry"))
+        if not parts:
+            out.append(problem("error", at, f"entry {h.get('entry')!r} is no hear entry", HEAR_HINT))
+            continue
+        when, why = when_problem(h.get("when"))
+        if why:
+            out.append(problem("error", at, why, 'such as {"data.unit.classification": ["elite", "rareelite"]}'))
+            continue
+        entry = f"{parts[0]}:{parts[1]}"
+        key = json.dumps([entry, when], sort_keys=True)
+        if key in seen:
+            continue
+        seen.add(key)
+        hears.append(dict(entry=entry, **({"when": when} if when else {})))
+    if len(hears) > HEARS_MOST:
+        out.append(problem("error", where, f"at most {HEARS_MOST} hears (it gave {len(hears)})",
+                           "hear a wider entry (bus:path.* rather than each topic) and tell them apart in the "
+                           "function"))
+        return None
+    return hears or None
+
+
 # --- the description: initialize's answer. Every finding is a problem {level: "error" | "warning", where, message, hint}
 
 PROTOCOL = 2                           # the protocol version a description is written in
@@ -293,7 +450,7 @@ def errors_in(problems):
 def check_description(eid, answer):
     """(description or None, problems) of an extension's answer to initialize: {capabilities: [{id, name, kind,
     title, doc, args, timeout}], sources: [{name, title, doc}], options: [opt], apps: [the ids of the apps its
-    program drives]}"""
+    program drives], hears?: [{entry, when?}] (what it hears while it runs: check_hears; only when it gives some)}"""
     out = []
     where = "initialize"
     if not isinstance(answer, dict):
@@ -352,6 +509,9 @@ def check_description(eid, answer):
         else:
             apps.append(a)
     desc = dict(capabilities=caps, sources=sources, options=options, apps=apps)
+    hears = check_hears(answer.get("hears"), out, f"{where}: hears")
+    if hears:
+        desc["hears"] = hears
     return (None if errors_in(out) else desc), out
 
 

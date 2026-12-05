@@ -135,6 +135,8 @@ class Kit:
         elif name == "kit.app.open":
             if "game:nonsense" in (args.get("temp") or {}).get("hear", []):
                 raise ApiError(400, "call_failed", "no source game:nonsense\nstack ...")
+            if len((args.get("temp") or {}).get("hear", [])) > 16:      # WuxianKit's app.hear.max
+                raise ApiError(400, "call_failed", "hear: at most 16 entries\nstack ...")
             result = {"on": True}
         elif name == "kit.app.status":
             result = self.status(args["app"])

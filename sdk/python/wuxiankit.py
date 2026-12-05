@@ -67,6 +67,14 @@ A local extension can run an app of its own (one its manifest declares with "dri
 @ext.app(app_id) names the function that gets each wake. 无限工坊 keeps the app open while the extension runs and
 hands it the wakes (Extension.app); ext.report(...) tells the game how a piece of its work stands (Extension.report).
 
+A local extension hears the game while its process runs with @ext.on(entry, ...): an addon's events (bus:<topic>), the
+game's sources (game:combat.start, chat:guild, route:step) and the sources of extensions on this computer come to the
+function as they happen, without polling the game (each call into the game takes one of its 4,096 mailbox slots):
+
+    @ext.on("bus:path.arrived")
+    def arrived(item):                                 # {source, kind, topic?, data, time, ...}
+        ...
+
 Daemon: POST /api/call {addon, name, args, timeout_ms, most?} -> {addon, name, ok, result} (most: the most bytes the
 answer may be, 16 MB when not given, which is also the most); GET /api/status -> {link: {state, ...}, ...}; POST /api/addon_events {addon,
 topic, since, limit, wait} -> {events: [{id, t, addon, topic, data, dropped}], next, truncated, session}; errors
@@ -94,7 +102,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional, Union
 
-__version__ = "0.9.0"
+__version__ = "0.10.0"
 __all__ = ["Client", "AppStream", "WuxianError", "daemon_json_path", "read_daemon_json", "cover_glob", "FINAL",
            "beat_rule", "Extension", "ExtensionError", "ExtensionTest", "Option", "Source", "check_args",
            "parse_spec", "check_description", "check_report"]
@@ -698,6 +706,8 @@ PARSE_ERROR, BAD_REQUEST = -32700, -32600
 CALL_WAIT = 120.0                        # seconds ext.call waits for the workshop's answer
 SHUTDOWN_GRACE = 3.0                     # seconds run() lets running calls finish after shutdown
 HELD_EVENTS = 100                        # events kept until initialize is answered
+HEAR_QUEUE = 600                         # items waiting for one @ext.on function at most (the workshop's minute)
+HEARS_WORKSHOP = (0, 10, 4)              # the first 无限工坊 that hears for an extension's process (@ext.on)
 
 # What a declaration may be and how a call's arguments are checked: the text 无限工坊 checks them with, copied from
 # its src/wuxianworkshop/local/validate.py by scripts/sync_sdk_validate.py (a test compares the two). Change it there,
@@ -967,6 +977,163 @@ def value_problem(opt, value):
     return None if value in values and not isinstance(value, bool) else "one of " + ", ".join(map(repr, values))
 
 
+# --- hearing: a hear entry "<source>:<what>" and its when, as the reactions (local/reactions.py) and an extension's
+# hears (the SDK's @ext.on) write them, and whether they hear an item
+
+HEAR_SOURCE = re.compile(r"^[a-z][a-z0-9_]{0,23}\Z")                   # game, route, chat, bus, an extension's id
+HEAR_WHAT = re.compile(r"^(\*|[a-z0-9_]+(\.[a-z0-9_]+)*(\.\*)?)\Z")     # a topic, a kind, a channel, <prefix>.* or *
+WHEN_PATH = re.compile(r"^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+){0,7}\Z")
+WHEN_MOST = 8                          # conditions of one when
+WHEN_VALUES = 16                       # values of one condition's list
+HEARS_MOST = 16                        # the hears of one extension's description
+HEAR_HINT = ("one entry <source>:<what>: game:combat (a topic), game:combat.start (a kind), game:* (all), route:step, "
+             "chat:guild, bus:path.arrived, bus:path.* (a prefix) or a source of an extension on this computer such as "
+             "voice:said (what: lowercase letters, digits, _ and dots, or *)")
+WHEN_HINT = ("when is an object of conditions on the item heard, each a dotted path into it and the value it must "
+             "have, or a list of values (any of them): {\"data.unit.classification\": [\"elite\", \"rareelite\"], "
+             "\"kind\": \"combat.start\"}; all must hold")
+
+
+def hear_split(entry):
+    """a hear entry's (source, what), or None"""
+    if not isinstance(entry, str) or ":" not in entry:
+        return None
+    source, what = entry.split(":", 1)
+    return (source, what) if HEAR_SOURCE.match(source) and what and HEAR_WHAT.match(what) else None
+
+
+def hear_matches(what, source, item):
+    """whether hear entry <source>:<what> hears item: * hears all of the source; else what is the item's topic, kind,
+    kind without the source's prefix (route.step: step; voice.said: said) or chat channel; <prefix>.* hears what starts
+    with <prefix>."""
+    if not isinstance(item, dict) or item.get("source") != source:
+        return False
+    if what == "*":
+        return True
+    names = set()
+    for key in ("topic", "kind", "channel"):
+        value = item.get(key)
+        if isinstance(value, str) and value:
+            names.add(value)
+            if value.startswith(source + "."):
+                names.add(value[len(source) + 1:])
+    if what.endswith(".*"):
+        prefix = what[:-1]                     # "demo." of "demo.*"
+        return any(n.startswith(prefix) for n in names)
+    return what in names
+
+
+MISSING = object()
+
+
+def pick(item, path):
+    """the value at a dotted path of item (a digit steps into a list, 1 the first), or MISSING"""
+    value = item
+    for part in path.split("."):
+        if isinstance(value, dict) and part in value:
+            value = value[part]
+        elif isinstance(value, list) and part.isdigit() and 1 <= int(part) <= len(value):
+            value = value[int(part) - 1]
+        else:
+            return MISSING
+    return value
+
+
+def same(a, b):
+    """equal as JSON values are (true is no 1)"""
+    if isinstance(a, bool) or isinstance(b, bool):
+        return isinstance(a, bool) and isinstance(b, bool) and a == b
+    return a == b
+
+
+def holds(when, item):
+    """whether every condition of when holds for item"""
+    for path, want in (when or {}).items():
+        value = pick(item, path)
+        if value is MISSING:
+            return False
+        if isinstance(want, list):
+            if not any(same(value, w) for w in want):
+                return False
+        elif not same(value, want):
+            return False
+    return True
+
+
+def scalar(value):
+    return value is None or isinstance(value, (str, bool, int, float))
+
+
+def when_problem(when):
+    """(when as kept, None) or (None, why it is wrong): when is None or an object of WHEN_MOST conditions at most, a
+    dotted path each and a value (text, number, true / false, null) or a list of 1 to WHEN_VALUES of them. An empty
+    one is kept as None"""
+    if when is None:
+        return None, None
+    if not isinstance(when, dict):
+        return None, WHEN_HINT
+    if len(when) > WHEN_MOST:
+        return None, f"when has at most {WHEN_MOST} conditions"
+    out = {}
+    for path, want in when.items():
+        if not isinstance(path, str) or not WHEN_PATH.match(path):
+            return None, (f"{path!r} is no path: {WHEN_HINT}. A path is names (and list positions from 1) joined by "
+                          f"dots, starting from the item: data.<field>, kind, topic, source")
+        if isinstance(want, list):
+            if not want or len(want) > WHEN_VALUES or not all(scalar(w) for w in want):
+                return None, (f"when.{path}: a list is 1 to {WHEN_VALUES} values (text, numbers, true / false or "
+                              f"null), any of which holds")
+            out[path] = list(want)
+        elif scalar(want):
+            out[path] = want
+        else:
+            return None, (f"when.{path} is a value (text, a number, true / false or null) or a list of them, not an "
+                          f"object: name the field inside with a longer path")
+    return out or None, None
+
+
+def check_hears(raw, out, where="initialize: hears"):
+    """an extension's hears as the workshop keeps them, [{entry, when?}] (each entry and when once, in their order),
+    or None when it gives none; a bad one is an error in out"""
+    if raw is None:
+        return None
+    if not isinstance(raw, list):
+        out.append(problem("error", where, "hears is a list of what the extension hears while it runs",
+                           '[{"entry": "bus:path.arrived"}, {"entry": "game:combat.start", "when": {...}}] (the '
+                           "SDK's @ext.on writes it)"))
+        return None
+    hears, seen = [], set()
+    for i, h in enumerate(raw):
+        at = f"{where}[{i}]"
+        if not isinstance(h, dict):
+            out.append(problem("error", at, "a hear is a JSON object {entry, when?}", '{"entry": "bus:path.arrived"}'))
+            continue
+        extra = sorted(str(k) for k in h if k not in ("entry", "when"))
+        if extra:
+            out.append(problem("error", at, f"a hear has no {', '.join(extra)}", "its fields are entry and when"))
+            continue
+        parts = hear_split(h.get("entry"))
+        if not parts:
+            out.append(problem("error", at, f"entry {h.get('entry')!r} is no hear entry", HEAR_HINT))
+            continue
+        when, why = when_problem(h.get("when"))
+        if why:
+            out.append(problem("error", at, why, 'such as {"data.unit.classification": ["elite", "rareelite"]}'))
+            continue
+        entry = f"{parts[0]}:{parts[1]}"
+        key = json.dumps([entry, when], sort_keys=True)
+        if key in seen:
+            continue
+        seen.add(key)
+        hears.append(dict(entry=entry, **({"when": when} if when else {})))
+    if len(hears) > HEARS_MOST:
+        out.append(problem("error", where, f"at most {HEARS_MOST} hears (it gave {len(hears)})",
+                           "hear a wider entry (bus:path.* rather than each topic) and tell them apart in the "
+                           "function"))
+        return None
+    return hears or None
+
+
 # --- the description: initialize's answer. Every finding is a problem {level: "error" | "warning", where, message, hint}
 
 PROTOCOL = 2                           # the protocol version a description is written in
@@ -984,7 +1151,7 @@ def errors_in(problems):
 def check_description(eid, answer):
     """(description or None, problems) of an extension's answer to initialize: {capabilities: [{id, name, kind,
     title, doc, args, timeout}], sources: [{name, title, doc}], options: [opt], apps: [the ids of the apps its
-    program drives]}"""
+    program drives], hears?: [{entry, when?}] (what it hears while it runs: check_hears; only when it gives some)}"""
     out = []
     where = "initialize"
     if not isinstance(answer, dict):
@@ -1043,6 +1210,9 @@ def check_description(eid, answer):
         else:
             apps.append(a)
     desc = dict(capabilities=caps, sources=sources, options=options, apps=apps)
+    hears = check_hears(answer.get("hears"), out, f"{where}: hears")
+    if hears:
+        desc["hears"] = hears
     return (None if errors_in(out) else desc), out
 
 
@@ -1324,6 +1494,13 @@ def check_args(cap_id: str, specs: dict, args) -> dict:
     return out
 
 
+def hears_in(workshop) -> Optional[bool]:
+    """whether a 无限工坊 of that version (initialize's workshop, "0.10.4") hears for an extension's process (@ext.on):
+    True or False, None when the version does not read (ExtensionTest's "test", none given)"""
+    m = re.match(r"(\d{1,6})\.(\d{1,6})\.(\d{1,6})", workshop) if isinstance(workshop, str) else None
+    return None if m is None else tuple(int(n) for n in m.groups()) >= HEARS_WORKSHOP
+
+
 def _first_paragraph(doc: Optional[str]) -> str:
     return " ".join((inspect.cleandoc(doc or "").split("\n\n") or [""])[0].split())
 
@@ -1403,7 +1580,8 @@ class Extension:
         initialize {protocol: {min, max}, workshop, id, options: {name: value}}
           -> {protocol: 2, capabilities: [{name, kind, title, doc, args, timeout?}], sources: [{name, title, doc}],
               options: [{name, kind, title, default, hint?, choices?, min?, max?, step?, unit?}],
-              apps: [the ids of the apps this program drives: those of @ext.app]}
+              apps: [the ids of the apps this program drives: those of @ext.app],
+              hears?: [{entry, when?}] (what its @ext.on functions hear, at most 16; left out when it hears nothing)}
           (2 is not within min..max: an error, and the extension exits with 1)
         call {name, args, caller: {by, id?, app?, chain?}, deadline_ms?} -> any JSON | error
           caller.by: "agent" (a tool call), "extension" (id called it with ext.call), "workshop" (a reaction, or the
@@ -1418,6 +1596,9 @@ class Extension:
       workshop -> extension, notifications:
         options {options: {name: value}} (all of them, after the player changed one)
         cancel {id} (the workshop no longer waits for the call `id`: ext.cancelled() turns True; its answer is dropped)
+        heard {entry, item} (an item one of its hears matched, while the process runs: once per item, entry the first
+          hear that matched; no cooldown, at most 600 a minute; each @ext.on function whose entries and when hear the
+          item gets it)
       extension -> workshop, notifications: event {source: name, data: {...}}; report {app, key, state, step?, text?,
         done?, total?, retry?, data?} (ext.report: how a piece of the work of an app it drives stands)
       extension -> workshop, request: call {cap: "<capability id>", args, chain?} -> its result | error
@@ -1461,6 +1642,8 @@ class Extension:
         self._local = threading.local()
         self._apps: dict = {}                            # app id -> the function its wakes go to (@ext.app)
         self._app_queues: dict = {}                      # app id -> the wakes that wait for its thread (_wake)
+        self._ons: list = []                             # @ext.on: {fn, name, entries: [(entry, source, what)], when}
+        self._on_queues: dict = {}                       # index in _ons -> the items that wait for its thread (_heard)
 
     # ---- declarations
 
@@ -1614,6 +1797,70 @@ class Extension:
             return fn
         return deco
 
+    def on(self, *entries: str,
+           when: Optional[dict] = None) -> Callable[[Callable[[dict], Any]], Callable[[dict], Any]]:
+        """the decorated fn(item) hears what the entries hear while this extension runs: no reaction to set, nothing
+        to poll. An entry is written as a reaction's hear: "bus:path.arrived" (an event of an addon in the game),
+        "bus:path.*" (a prefix), "game:combat.start" (a kind), "game:combat" (a topic), "chat:guild", "route:step", or
+        "<a local extension's id>:<source>" (its items); when: conditions on the item, as a reaction's when
+        ({"data.unit.classification": ["elite", "rareelite"]}).
+
+            @ext.on("bus:path.arrived", "bus:path.stuck")
+            def arrived(item):  # {source, kind, topic?, data, time, ...}, as a reaction gets it
+                ...
+
+        initialize tells the workshop the hears (describe(): hears [{entry, when?}], at most HEARS_MOST different
+        ones). While the process runs, 无限工坊 hears them in the game (the reactions' app) and on this computer and
+        sends each item that matches (the notification heard {entry, item}); fn gets the items in a thread of its
+        own, one after another in the order they came (different functions run side by side). What it returns is
+        dropped; what it raises goes to the log and the next item comes all the same. No cooldown: every item comes,
+        up to 600 a minute for the whole extension (more are dropped and counted: local_extensions shows heard
+        {count, dropped}). Nothing is kept while the process does not run, and nothing comes again: read the state
+        once at the start (ext.call), then follow the items: with "start": "workshop" in the manifest the process
+        runs, and hears, whenever 无限工坊 does. A 无限工坊 older than 0.10.4 (HEARS_WORKSHOP) sends nothing: the
+        process says so in its log at initialize. ValueError for an entry or a when the workshop would refuse.
+        ExtensionTest(ext).hear(entry, data) hands fn an item in a test"""
+        parsed = []
+        for entry in entries:
+            parts = hear_split(entry)
+            if not parts:
+                raise ValueError(f"on: {entry!r} is no hear entry: {HEAR_HINT}")
+            parsed.append((f"{parts[0]}:{parts[1]}", parts[0], parts[1]))
+        if not parsed:
+            raise ValueError(f"on: name what it hears, such as ext.on(\"bus:path.arrived\"): {HEAR_HINT}")
+        clean, why = when_problem(when)
+        if why:
+            raise ValueError(f"on: {why}")
+        had = {json.dumps([h["entry"], h.get("when")], sort_keys=True) for h in self._hear_list()}
+        if len(had | {json.dumps([e, clean], sort_keys=True) for e, _, _ in parsed}) > HEARS_MOST:
+            raise ValueError(f"on: at most {HEARS_MOST} different hears (entry and when) in one extension: hear a "
+                             f"wider entry (bus:path.*) and tell the items apart in the function")
+
+        def deco(fn: Callable[[dict], Any]) -> Callable[[dict], Any]:
+            if not callable(fn):
+                raise TypeError("on: @ext.on decorates a function fn(item)")
+            self._ons.append({"fn": fn, "name": getattr(fn, "__name__", "fn"), "entries": parsed, "when": clean})
+            return fn
+        return deco
+
+    def _hear_list(self) -> list:
+        """the hears of the @ext.on functions, each entry and when once, in their order: [{entry, when?}]"""
+        out, seen = [], set()
+        for h in self._ons:
+            for entry, _, _ in h["entries"]:
+                key = json.dumps([entry, h["when"]], sort_keys=True)
+                if key not in seen:
+                    seen.add(key)
+                    out.append(dict(entry=entry, **({"when": dict(h["when"])} if h["when"] else {})))
+        return out
+
+    def _hearing(self, item) -> list:
+        """the indexes in _ons of the functions that hear item: one of their entries matches it and their when holds"""
+        if not isinstance(item, dict):
+            return []
+        return [i for i, h in enumerate(self._ons)
+                if any(hear_matches(what, source, item) for _, source, what in h["entries"]) and holds(h["when"], item)]
+
     def report(self, app: str, key: str, state: str, *, step: Optional[str] = None, text: Optional[str] = None,
                done: Optional[float] = None, total: Optional[float] = None, retry: Optional[float] = None,
                data: Optional[dict] = None) -> None:
@@ -1643,12 +1890,17 @@ class Extension:
         self._send(msg)
 
     def describe(self) -> dict:
-        """what initialize answers: {protocol, capabilities, sources, options, apps}"""
-        return {"protocol": PROTOCOL,
+        """what initialize answers: {protocol, capabilities, sources, options, apps, hears?} (hears: those of @ext.on,
+        only when it has some)"""
+        desc = {"protocol": PROTOCOL,
                 "capabilities": [dict(c["desc"], args=dict(c["desc"]["args"])) for c in self._caps.values()],
                 "sources": [dict(s.desc) for s in self._sources.values()],
                 "options": [dict(o.desc) for o in self._options.values()],
                 "apps": list(self._apps)}
+        hears = self._hear_list()
+        if hears:
+            desc["hears"] = hears
+        return desc
 
     @property
     def options(self) -> dict:
@@ -1792,6 +2044,7 @@ class Extension:
             for rid in running:
                 self._cancel(rid)
             self._stop_apps()
+            self._stop_hears()
             self._settle(grace)
             self._detach(write)
             self._reader = None
@@ -1856,6 +2109,8 @@ class Extension:
             self._call(mid, params)
         elif method == "wake":
             self._wake(mid, params)
+        elif method == "heard" and "id" not in msg:
+            self._heard(params)
         elif method == "cancel":
             self._cancel(params.get("id"))
         elif method == "ping":
@@ -1888,6 +2143,9 @@ class Extension:
         if isinstance(params.get("id"), str) and params["id"]:
             self.id = params["id"]
         self.workshop = params.get("workshop")
+        if self._ons and hears_in(self.workshop) is False:
+            print(f"wuxiankit: this 无限工坊 ({self.workshop}) does not know @ext.on, so the events it hears never "
+                  f"come: update 无限工坊 ({'.'.join(map(str, HEARS_WORKSHOP))} or later)", file=sys.stderr, flush=True)
         self._set_values(params.get("options"))
         if self._setup is not None and not self._set_up:
             try:
@@ -1952,6 +2210,74 @@ class Extension:
         workshop gives their items again at the next start)"""
         with self._lock:
             queues, self._app_queues = list(self._app_queues.values()), {}
+        dropped = 0
+        for waiting in queues:
+            try:
+                while True:
+                    if waiting.get_nowait() is not None:
+                        dropped += 1
+            except queue.Empty:
+                pass
+            waiting.put(None)
+        if dropped:
+            with self._jobs_cond:
+                self._jobs -= dropped
+                self._jobs_cond.notify_all()
+
+    # ---- what it hears (@ext.on)
+
+    def _heard(self, params: dict) -> None:
+        """the workshop's notification heard {entry, item}: the item to the thread of each @ext.on function that hears
+        it (an entry of its matches the item and its when holds), which hands the items to it one after another"""
+        item = params.get("item")
+        if not isinstance(item, dict):
+            print(f"wuxiankit: heard {params.get('entry')!r} without an item: dropped", file=sys.stderr)
+            return
+        hearing = self._hearing(item)
+        for i in hearing:
+            h, mine = self._ons[i], item if len(hearing) == 1 else json.loads(json.dumps(item))   # (each its own)
+            with self._lock:
+                waiting = self._on_queues.get(i)
+                if waiting is None:
+                    waiting = self._on_queues[i] = queue.Queue(HEAR_QUEUE)
+                    waiting.dropped = 0
+                    threading.Thread(target=self._run_on, args=(h, waiting), daemon=True,
+                                     name=f"wuxiankit-on-{h['name']}").start()
+            with self._jobs_cond:
+                self._jobs += 1                          # (until fn returned: settle waits for it)
+            try:
+                waiting.put_nowait(mine)
+            except queue.Full:
+                with self._jobs_cond:
+                    self._jobs -= 1
+                    self._jobs_cond.notify_all()
+                waiting.dropped += 1
+                if waiting.dropped == 1 or waiting.dropped % 100 == 0:
+                    print(f"wuxiankit: on {h['name']}: {waiting.dropped} item(s) dropped, {HEAR_QUEUE} wait already "
+                          f"(the function is slower than what it hears)", file=sys.stderr)
+
+    def _run_on(self, h: dict, waiting: "queue.Queue") -> None:
+        """(the thread of one @ext.on function) each item to it, one after another; what it raises goes to the log"""
+        while True:
+            item = waiting.get()
+            if item is None:
+                return
+            try:
+                h["fn"](item)
+            except Exception:
+                what = item.get("kind") or item.get("topic") or item.get("channel") or item.get("source")
+                print(f"wuxiankit: on {h['name']}: the item {what!r} failed:", file=sys.stderr)
+                traceback.print_exc(file=sys.stderr)
+            finally:
+                with self._jobs_cond:
+                    self._jobs -= 1
+                    self._jobs_cond.notify_all()
+
+    def _stop_hears(self) -> None:
+        """the threads of the @ext.on functions end after the item they are in; the items still waiting are dropped
+        (the workshop sends nothing again)"""
+        with self._lock:
+            queues, self._on_queues = list(self._on_queues.values()), {}
         dropped = 0
         for waiting in queues:
             try:
@@ -2057,8 +2383,8 @@ class Extension:
         threading.Thread(target=job, daemon=True, name=f"wuxiankit-{fn.__name__}").start()
 
     def _settle(self, timeout: Optional[float] = None) -> bool:
-        """True once no capability, on_options handler or wake of a driven app runs or waits (False after timeout
-        seconds)"""
+        """True once no capability, on_options handler, wake of a driven app or item for an @ext.on function runs or
+        waits (False after timeout seconds)"""
         with self._jobs_cond:
             return self._jobs_cond.wait_for(lambda: self._jobs == 0, timeout)
 
@@ -2117,6 +2443,7 @@ class ExtensionTest:
         rid = t.start("long")                          # a call that goes on: t.cancel(rid), then t.result(rid)
         t.check_description()                          # the problems the workshop would find in its description
         t.wake("cocreate", items=[{"id": 7, "source": "cocreate", "kind": "snapshot"}])   # to its @ext.app function
+        t.hear("bus:path.arrived", {"node": 3})        # an item to its @ext.on functions: what they returned
         t.reports                                      # [{app, key, state, ...}] it told with ext.report, in order
         t.close()                                      # or: with ExtensionTest(...) as t:
 
@@ -2321,6 +2648,58 @@ class ExtensionTest:
             if self.exited is None:                      # every line it wrote meanwhile is read: reports, events
                 self.ping()
 
+    def hear(self, entry: str, data: Optional[dict] = None, *, item: Optional[dict] = None) -> list:
+        """an item as 无限工坊 sends it while the extension runs (heard {entry, item}), handed straight to each @ext.on
+        function that hears it, in this thread, in the order they were declared: what they return, a list (what one
+        raises comes out here). The item is made from entry: {source, data (default {}), time} with topic and kind for
+        game (game:combat.start: topic combat, kind combat.start), topic for bus, channel for chat, kind
+        <source>.<what> for the rest (route:step: route.step; voice:said: voice.said); or give item (an entry with *
+        needs one), which entry must hear. A function whose when does not hold is not called ([] when none is);
+        AssertionError when no function's entries hear it at all. initialize runs first when it has not; what the
+        functions told meanwhile (a source's emit) is in events when this returns. (The notification itself, as the
+        workshop sends it: notify("heard", {"entry": ..., "item": {...}}), then settle())"""
+        parts = hear_split(entry)
+        if not parts:
+            raise ValueError(f"hear: {entry!r} is no hear entry: {HEAR_HINT}")
+        source, what = parts
+        if item is None:
+            if what == "*" or what.endswith(".*"):
+                raise ValueError(f"hear: {entry} is a pattern: give the item it hears (item={{...}})")
+            item = {"source": source}
+            if source == "game":
+                item.update(topic=what.split(".")[0], kind=what)
+            elif source == "bus":
+                item["topic"] = what
+            elif source == "chat":
+                item["channel"] = what
+            else:
+                item["kind"] = f"{source}.{what}"
+            item.update(data=dict(data or {}), time=round(time.time(), 3))
+        else:
+            item = json.loads(json.dumps(item))
+            item.setdefault("source", source)
+            if data is not None:
+                item.setdefault("data", data)
+            item.setdefault("time", round(time.time(), 3))
+        if not hear_matches(what, source, item):
+            raise AssertionError(f"hear: {entry} does not hear the item {item!r}")
+        hearing = [h for h in self.ext._ons
+                   if any(hear_matches(w, s, item) for _, s, w in h["entries"])]
+        if not hearing:
+            told = sorted({e for h in self.ext._ons for e, _, _ in h["entries"]})
+            raise AssertionError(f"hear: no @ext.on function hears {entry} (they hear: {', '.join(told) or 'nothing'})")
+        if self.described is None:
+            self.initialize()
+        out = []
+        try:
+            for h in hearing:
+                if holds(h["when"], item):
+                    out.append(h["fn"](json.loads(json.dumps(item))))
+        finally:
+            if self.exited is None:                      # every line it wrote meanwhile is read: events, calls
+                self.ping()
+        return out
+
     def set_options(self, options: dict) -> None:
         """the player changed the options (all of them): the options notification; waits for on_options"""
         if self.described is None:
@@ -2347,7 +2726,8 @@ class ExtensionTest:
             return self.events[i]
 
     def settle(self, timeout: Optional[float] = None) -> None:
-        """waits until the extension read every line sent so far and no capability or on_options handler runs"""
+        """waits until the extension read every line sent so far and no capability, on_options handler or @ext.on
+        function runs or has an item waiting"""
         wait = self.timeout if timeout is None else timeout
         if self.exited is None:
             self.ping(wait)

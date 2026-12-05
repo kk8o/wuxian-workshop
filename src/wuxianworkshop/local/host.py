@@ -56,6 +56,12 @@ more than EVENT_MAX bytes, and those over EVENT_BURST at once and EVENT_RATE a s
 report {app, key, state, ...} (how a piece of the work of an app it drives stands: checked, then on_report), and asks
 call {cap, args} (on_call: any capability, the game's or this computer's; the daemon allows see, keep and point).
 
+An extension that hears (its description's hears [{entry, when?}], the SDK's @ext.on) hears them while its process
+runs (hearing(): the daemon's reactions engine hears their union and hands each item that matches to heard(), which
+tells the process heard {entry, item}): no cooldown, at most HEARD_PER_MINUTE items a minute (the rest are dropped and
+counted, a line in its output and the daemon's log once a minute); nothing is kept for a process that does not run.
+Its row says hears and heard {count, dropped} (of its last run) once it described some.
+
 An extension whose manifest gives it apps to drive (apps[].driver "local") names them when it answers initialize
 (apps); one that does not name the very same does not start (manifest.driven_problem). While it runs the daemon keeps
 those apps open and hands it their wakes, one at a time (wake(); local/drive.py): driven() says which are driven now.
@@ -120,6 +126,7 @@ EVENT_MAX = 64 * 1024                 # bytes of one event's data (as JSON) at m
 EVENT_BURST, EVENT_RATE = 200, 50.0   # events of one extension passed on at once, and a second after that; more: dropped
 EVENT_SAID = 10.0                     # seconds between two lines of its output about dropped events at least
 QUIET_CODES = ("stopping", "stopped", "needs_approval", "not_found", "off")   # a start that ended so did not fail
+HEARD_PER_MINUTE = 600                # items heard one extension is told within a minute at most (heard)
 DISCOVER_EVERY = 2.0                  # seconds between two looks at the extensions' home folder at least (discover)
 GAME_OPTION_KINDS = ("boolean", "number", "choice")   # options the player may change in the game's /wk window
 
@@ -237,6 +244,8 @@ class Host:
         self.adds_cache = None        # adds.py's own: what it keeps until the registry is saved (saved())
         self.addon_states = {}        # id -> (when looked, what was looked at, [{folder, version, state}]): addon_rows
         self.game_lock = threading.Lock()   # one at a time writes into the game's AddOns (never taken under self.lock)
+        self.heard_counts = {}        # id -> what its last run was told it heard: {count, dropped, minute, told, said}
+        self.clock = time.monotonic   # (heard's minutes; the tests replace it)
 
     # --- telling of changes
 
@@ -676,7 +685,18 @@ class Host:
                     origin=self.origin(e), author=(m or {}).get("author"), homepage=(m or {}).get("homepage"),
                     requires=dict((m or {}).get("requires") or {}), unmet=self.unmet(m),
                     addons=addons, where=where, game=game,
-                    player=self.player_of(e, m, allowed, approval, game, addons, side))
+                    player=self.player_of(e, m, allowed, approval, game, addons, side),
+                    **self.hears_row(e["id"], desc))
+
+    def hears_row(self, eid, desc):
+        """{hears: [{entry, when?}] as it described them, heard: {count, dropped} of its last run} of an extension
+        that described hears; {} of one that did not"""
+        hears = desc.get("hears") if isinstance(desc, dict) else None
+        if not hears:
+            return {}
+        with self.lock:
+            c = self.heard_counts.get(eid) or {}
+            return dict(hears=copy.deepcopy(hears), heard=dict(count=c.get("count", 0), dropped=c.get("dropped", 0)))
 
     HELD = ("absent", "outdated", "restart", "missing", "disabled", "off")   # game states whose addons register nothing
 
@@ -804,6 +824,49 @@ class Host:
                 if self.is_running(eid) and app in (proc.apps or ()):
                     out[app] = eid
         return out
+
+    def hearing(self):
+        """{id: [{entry, when?}]} of the extensions that hear now: their process runs (is_running) and described
+        hears"""
+        with self.lock:
+            return {eid: copy.deepcopy(proc.hears) for eid, proc in self.procs.items()
+                    if proc.hears and self.is_running(eid)}
+
+    def heard(self, eid, entry, item):
+        """an item that one of the extension's hears matched (entry: that hear's): told to its process as the
+        notification heard {entry, item}. Not while it does not run (nothing is kept for later), and not more than
+        HEARD_PER_MINUTE a minute: the rest of that minute is dropped and counted (its output and the daemon's log say
+        so once). Counted in heard_counts (its row's heard: count, dropped). True when it was told"""
+        with self.lock:
+            proc = self.procs.get(eid)
+            if proc is None or not proc.hears or not self.is_running(eid):
+                return False
+            c = self.heard_counts.setdefault(eid, dict(count=0, dropped=0, minute=None, told=0, said=False))
+            now = self.clock()
+            if c["minute"] is None or now - c["minute"] >= 60:
+                c.update(minute=now, told=0, said=False)
+            full = c["told"] >= HEARD_PER_MINUTE
+            if full:
+                c["dropped"] += 1
+                say, c["said"] = not c["said"], True
+            else:
+                c["told"] += 1
+        if full:
+            if say:
+                text = (f"it heard more than {HEARD_PER_MINUTE} items within a minute: the rest of that minute is "
+                        f"dropped (hear a narrower entry, or give it a when)")
+                proc.output.write(f"-- {clock()} {text}")
+                self.note(f"local extension {eid}: {text}")
+            return False
+        told = proc.notify("heard", dict(entry=entry, item=item))
+        with self.lock:
+            c["count" if told else "dropped"] += 1
+        return told
+
+    def tell(self, eid, text):
+        """a line of the workshop's in an extension's output (extension_logs)"""
+        if isinstance(eid, str) and eid in self.ids():
+            self.output(eid).write(f"-- {clock()} {text}")
 
     def wake(self, eid, app, wake):
         """a wake of an app handed to the extension that drives it (the request wake {app, wake}): a Future of its
@@ -1797,6 +1860,8 @@ class Host:
                 took = duration(time.time() - proc.started)
                 proc.sources = [s["name"] for s in desc["sources"]]
                 proc.apps = list(desc.get("apps") or [])
+                proc.hears = copy.deepcopy(desc.get("hears") or [])
+                self.heard_counts[eid] = dict(count=0, dropped=0, minute=None, told=0, said=False)
                 proc.ready = True
                 probe = fut.probe
                 self.starting.pop(eid, None)
@@ -1809,7 +1874,8 @@ class Host:
                             error=None)
             out.write(f"-- {clock()} ready: {len(desc['capabilities'])} capabilities, {len(desc['sources'])} sources, "
                       f"{len(desc['options'])} options"
-                      + (f", drives the app {', '.join(desc['apps'])}" if desc.get("apps") else ""))
+                      + (f", drives the app {', '.join(desc['apps'])}" if desc.get("apps") else "")
+                      + (f", hears {', '.join(h['entry'] for h in desc['hears'])}" if desc.get("hears") else ""))
             self.note(f"local extension {eid}: running (pid {proc.pid}, ready in {took})")
         except Exception as ex:
             error = ex if isinstance(ex, ApiError) else ApiError(500, "internal", f"{eid}: {ex!r}")
@@ -2240,7 +2306,8 @@ class Host:
                                               "a traceback says what went wrong"))
             except ApiError as a:
                 problems.append(M.problem("error", "start", a.message, ""))
-            problems += M.adds_problems(m, self.entry(eid).get("described"))
+            known = self.entry(eid).get("described")
+            problems += M.adds_problems(m, known) + M.hears_problems(m, known)
             problems += C.contract_problems(self, m, described)
         check = dict(ok=False, problems=problems, capabilities=caps)
         if m is not None:

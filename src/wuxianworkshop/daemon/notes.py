@@ -28,11 +28,12 @@ import time
 from collections import deque
 
 from .api import ApiError
+from ..local.reactions import HEAR_APPS
 from ..local.rpc import REASONS      # the words of a failure (contract §7): ApiError codes too
 from .journal import strict_json
 
 KIT = "WuxianKit"
-SKIP = ("reactions",)            # the workshop's own temporary app (the reactions): no lane
+SKIP = HEAR_APPS                 # the workshop's own temporary apps (the reactions' hearing): no lane
 EVENT = "kit.app"                # WuxianKit's event of an app's run: {app, on, why?}
 TIMEOUT = 3.0                    # seconds a wake capability is waited for, unless its manifest says
 TIMEOUT_MAX = 10.0

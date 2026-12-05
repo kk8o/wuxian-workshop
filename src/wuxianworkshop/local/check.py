@@ -156,7 +156,8 @@ def check(host, ident):
                 proc.shutdown()                            # (process.SHUTDOWN_WAIT as it is now)
             out.close()
     if m is not None:
-        problems += M.adds_problems(m, described if described is not None else (e or {}).get("described"))
+        known = described if described is not None else (e or {}).get("described")
+        problems += M.adds_problems(m, known) + M.hears_problems(m, known)
         problems += contract_problems(host, m, described)
     result = dict(ok=False, problems=problems, capabilities=caps)
     if runs is not None:

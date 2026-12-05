@@ -6,7 +6,9 @@ Protocol 2. The workshop asks (requests):
 
     initialize {protocol: {min, max}, workshop, id, options}   -> {protocol: <one of min..max>, capabilities, sources,
                                                                   options, apps: [the ids of the apps its program
-                                                                  drives]}; INIT_TIMEOUT seconds (a model may load)
+                                                                  drives], hears?: [{entry, when?}] (what it hears
+                                                                  while it runs)}; INIT_TIMEOUT seconds (a model may
+                                                                  load)
     call {name, args, caller, deadline_ms?}                    -> the capability's result. caller: {by: "agent" |
                                                                   "extension" | "workshop" | "player", id?, app?,
                                                                   chain?}; deadline_ms: how long the workshop still waits
@@ -20,7 +22,9 @@ Protocol 2. The workshop asks (requests):
     shutdown {}                                                -> {} and it exits
 
 and tells (notifications): options {options} when the player changed them (all of them); cancel {id}: the workshop no
-longer waits for request id (it timed out, or its caller went away), an answer to it is dropped. The extension tells
+longer waits for request id (it timed out, or its caller went away), an answer to it is dropped; heard {entry, item}:
+an item one of its hears matched (entry: the first that did), while it runs, at most 600 a minute (host.py heard).
+The extension tells
 event {source, data} and report {app, key, state, step?, text?, done?, total?, retry?, data?} (how a piece of its work
 stands, for the game to show: validate.check_report) and asks call {cap, args, chain?}; what the workshop does with
 them is the host's (host.py: on_message, extension_event, extension_report, extension_call).
