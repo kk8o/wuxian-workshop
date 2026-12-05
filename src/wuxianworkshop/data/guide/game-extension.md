@@ -22,11 +22,22 @@ Call `wk_docs` first: it lists what WuxianKit and the extensions there already g
 | Store (`ext:Keep`) | keeping data of its own | a tool |
 | Guide (`ext:Point`) | showing the player something, changing nothing else | a tool |
 | Send (`ext:Say`), Change (`ext:Do`) | a message, a change to the game | a tool that answers a proposal the player confirms |
-| Event (`ext:Event`, `self:Emit`) | saying that something happened | `events`; an app hears `bus:<id>.<event>` |
+| Event (`ext:Event`, `self:Emit`) | saying that something happened | `events`; an app or a reaction hears `bus:<id>.<event>`; a local extension `@ext.on("bus:<id>.<event>")` |
 
 There are also sources, facets and settings on the `/wk` window. The contract is WuxianKit's, not this guide's:
 `wk_docs {"skill": "kit-extension"}` gives the steps and names `ARCHITECTURE.md` for the rest. Read it before you
 add anything the template does not show.
+
+## Tell; do not wait to be asked
+
+When state in the game changes (a route's phase, a target reached), emit an event: `ext:Event` declares it,
+`self:Emit` sends it, with only the fields that changed. Whoever needs it hears it: an agent with `events`, a local
+extension with `@ext.on`. Do not make a Read capability for others to ask in a loop: each call into the game takes one
+of its 4,096 mailbox slots, freed only when the game restarts; asked every 0.3 seconds, they are gone in 20 to 45
+minutes, and then every call fails with `mailbox_full`. A Read capability is for the state once, at a start.
+
+Write each argument's spec as precisely as it is: `args = { cmd = "go|pause|stop" }`, never `cmd = "string"` for a
+command. A call with another value is then refused with the reason, instead of doing nothing.
 
 ## The loop
 
@@ -34,16 +45,27 @@ add anything the template does not show.
    manifest, and `addons/LootPeek/` with a `.toc`, the Lua (one Read capability, one event) and an `AGENT.md`. The
    answer says where; read that `AGENT.md`. `addon` gives the addon's folder another name.
 2. Edit `addons/<Addon>/<Addon>.lua` in the extension's folder, never the copy in the game's AddOns: the next load
-   replaces the copy. Look every API up first (`api_search`).
+   replaces the copy. Look every API up first (`api_search`; Blizzard's UI: `ui_search`). Facts of this client that
+   agents miss: `guide {"topic": "addon"}`, This client.
 3. `extension_load {"id": "loot_peek"}`. It checks the Lua (`check_failed`: a syntax error, with file and line;
    nothing was installed), installs the addon into the game's AddOns and runs its files in the running game
-   (`loaded`: per addon `ok`, `error`, `check`). Read `row.game.state` and `row.player`.
+   (`loaded`: per addon `ok`, `error`, `check`). Read `row.game.state` and `row.player`, and `changed` (what this
+   load changed: files, capabilities). A new file works at once too; a UI reload drops it until the player restarts
+   the game (`row.player` `restart_game`): that is the game's rule for new files and `.toc` changes.
 4. Use it: the tools are listed again after a load. `wk_loot_peek_where`, and
    `events {"topic": "loot_peek.*", "since": -1, "wait": 30}` while the player does the thing.
-5. When something fails: `logs {"kinds": "OUT,ERR"}` (its prints and errors; an extension in the game has no output
-   of its own in `extension_logs`), `errors {"addon": "LootPeek"}`, `snap`.
-6. Change and repeat 3–5. The files run again at every load: keep the template's guard (`ns.hooked`), so that a
-   handler is registered once and calls what the latest run left.
+5. When something fails: `logs {"kinds": "OUT,ERR"}` (its prints and Lua errors in this session; an extension in the
+   game has no output of its own in `extension_logs`), `errors {"addon": "LootPeek"}` (kept across sessions), `snap`
+   (the screen). A local half, if any: `extension_logs`.
+6. Change and repeat 3–5. The files run again at every load. With WuxianKit 0.10.5 or later (`Kit:Requires`, the
+   `.toc`'s `X-Wuxian-Requires` and `requires.kit` raised to 0.10.5 together), WuxianKit makes that safe: each run
+   takes away what the run before registered with `ext:On`, `ext:Every`, `ext:Button` and `ext:Command`; `ext.loads`
+   counts the runs; `ext:Hook(target, method, fn)` and `ext:HookScript(frame, script, fn)` hook once, call the newest
+   `fn`, and stay quiet while the extension is off (use them in place of `hooksecurefunc` and `frame:HookScript`,
+   which no load can take back). Register plainly at the top of the file, and write no guard and no generation
+   counter of your own: a guard keeps the next run from registering again what WuxianKit took away. Made for an older
+   WuxianKit: keep the template's guard (`ns.hooked`), so that a handler is registered once and calls what the latest
+   run left.
 7. `extension_check {"id": "loot_peek"}` before you finish, and keep `AGENT.md` true: it is what the next agent reads
    (`wk_docs {"extension": "loot_peek"}`).
 

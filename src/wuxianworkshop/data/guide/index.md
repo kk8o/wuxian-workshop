@@ -77,3 +77,7 @@ A verdict from the manual alone is a guess. Try it in the game, or say that you 
 - Before you change an addon you did not make in this session, tell the player and `checkpoint` it. Other people's
   addons are read, not edited (`other-addon`).
 - No keys, tokens or passwords in anything you write.
+- Never poll the game: no loop that calls it every few seconds, from a tool or from an extension. Every call takes
+  one of the game process's 4,096 mailbox slots, freed only when the game restarts; when they are gone, every call
+  fails with `mailbox_full`. Let the game tell: an event (`self:Emit` in the game, `@ext.on` in a local extension,
+  `events` with `wait` for you).

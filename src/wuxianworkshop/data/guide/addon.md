@@ -76,6 +76,14 @@ stand-in for players without 无限工坊, so the addon works for everyone):
   `api_manual {"topic": "toc"}` for the `.toc`.
 - Only reading what one knows, for an agent: `guide {"topic": "other-addon"}`.
 
+## This client
+
+Facts agents get wrong from what they remember of other clients. When in doubt, `ui_get` the frame or mixin.
+
+- A `StaticPopup` dialog's input box: `dialog:GetEditBox()` (the template's key is `EditBox`), its text
+  `dialog:GetEditBoxText()`. `dialog.editBox` of other clients is not set here. In `StaticPopupDialogs` callbacks
+  (`OnShow`, `OnAccept`) `self` is the dialog. `ui_get {"name": "GameDialogMixin"}` lists its methods.
+
 ## The verdict
 
 As after a probe, and: it loads without errors, the `try` that shows it working, and what still waits for a restart.
