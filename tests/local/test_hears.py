@@ -77,6 +77,66 @@ class Checked(unittest.TestCase):
         self.assertIs(M.check_hears, V.check_hears)
 
 
+class StartedToHear(unittest.TestCase):
+    """manifest.hears_problems: a program that hears, started only by the first call, is warned of"""
+
+    def test_start_use_is_warned_of(self):
+        hears = {"hears": [{"entry": "bus:path.arrived"}, {"entry": "game:combat"}]}
+        problems = M.hears_problems({"id": "pd", "run": ["python", "main.py"], "start": "use"}, hears)
+        self.assertEqual([(p["level"], p["where"]) for p in problems], [("warning", f"{M.MANIFEST}: start")])
+        self.assertIn("bus:path.arrived, game:combat", problems[0]["message"])
+        self.assertIn('"start": "workshop"', problems[0]["hint"])
+
+    def test_nothing_else_is(self):
+        hears = {"hears": [{"entry": "bus:path.arrived"}]}
+        for m, described in (({"id": "pd", "run": ["python"], "start": "workshop"}, hears),
+                             ({"id": "pd", "run": ["python"], "start": "use"}, {"capabilities": []}),
+                             ({"id": "pd", "run": ["python"], "start": "use"}, None),
+                             ({"id": "pd", "run": [], "start": "use"}, hears)):
+            self.assertEqual(M.hears_problems(m, described), [])
+
+
+class Planned(unittest.TestCase):
+    """plan_hears: the union as the temporary apps hear it, merged by prefix and shared out over one app's limit"""
+
+    def test_within_the_limit_as_it_is(self):
+        self.assertEqual(R.plan_hears([]), [])
+        self.assertEqual(R.plan_hears(["game:quest", "bus:path.arrived", "game:quest", "nonsense"]),
+                         [["bus:path.arrived", "game:quest"]])
+        self.assertEqual(R.plan_hears([f"bus:path.n{i}" for i in range(16)]), [sorted(f"bus:path.n{i}"
+                                                                                     for i in range(16))])
+
+    def test_merged_by_prefix(self):
+        union = ["bus:path.arrived", "bus:path.manual", "bus:path", "bus:route.step", "game:combat.start",
+                 "game:combat.end", "game:combat", "chat:guild", "chat:*", "game:x.y.*", "game:x.y.z"]
+        self.assertEqual(R.plan_hears(union, most=8), [sorted(["bus:path", "bus:path.*", "bus:route.step", "chat:*",
+                                                               "game:combat", "game:combat.*", "game:x.*"])])
+
+    def test_shared_out_each_prefix_in_one_share(self):
+        union = [f"game:t{n:02}" for n in range(20)] + ["bus:path.a", "bus:path.b", "bus:path"]
+        shares = R.plan_hears(union)                         # 16 an app: 22 after the merge
+        self.assertEqual([len(s) for s in shares], [16, 6])
+        self.assertEqual(sorted(e for s in shares for e in s), sorted(["bus:path", "bus:path.*"] + union[:20]))
+        self.assertTrue(any({"bus:path", "bus:path.*"} <= set(s) for s in shares))
+        packed = R.plan_hears([f"game:t{n:02}" for n in range(15)] + ["bus:path", "bus:path.a", "bus:path.b"])
+        self.assertEqual(packed[0][:2], ["bus:path", "bus:path.*"])   # the pair kept together, not split at 16
+        self.assertEqual([len(s) for s in packed], [16, 1])
+
+    def test_what_does_not_fit_is_an_error(self):
+        union = [f"game:t{n}" for n in range(65)]
+        with self.assertRaises(R.ReactionError) as caught:
+            R.plan_hears(union, most=16, apps=4)
+        self.assertIn("hear fewer", str(caught.exception))
+        self.assertEqual(len(R.plan_hears(union[:64], most=16, apps=4)), 4)
+
+    def test_every_item_heard_once(self):
+        union = [f"game:t{n:02}" for n in range(20)] + ["game:combat", "game:combat.start", "game:combat.end"]
+        shares = R.plan_hears(union)
+        item = {"source": "game", "topic": "combat", "kind": "combat.start"}
+        hit = [s for s in shares if any(R.matches(R.split(e)[1], "game", item) for e in s)]
+        self.assertEqual(len(hit), 1)
+
+
 class Fake:
     """the engine with listeners: what heard() was given, the lines tell() was given, what hear() was told"""
 
@@ -199,6 +259,14 @@ class HostHearing(HostCase):
         self.host.call_sync("fx.echo", {"text": ""})              # a new run: nothing comes again
         self.assertEqual(self.host.call_sync("fx.heard"), [])
         self.assertEqual(self.host.get("fx")["heard"], {"count": 0, "dropped": 0})
+
+    def test_load_warns_of_start_use(self):
+        self.add(hears=self.HEARS)
+        check = self.host.load_("fx")["check"]
+        self.assertTrue(check["ok"], check)
+        said = [p for p in check["problems"] if p["where"] == f"{M.MANIFEST}: start"]
+        self.assertEqual([p["level"] for p in said], ["warning"])
+        self.assertIn("bus:path.arrived, fx:said", said[0]["message"])
 
     def test_at_most_600_a_minute(self):
         self.add(hears=self.HEARS)

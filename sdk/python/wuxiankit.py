@@ -102,7 +102,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional, Union
 
-__version__ = "0.9.0"
+__version__ = "0.10.0"
 __all__ = ["Client", "AppStream", "WuxianError", "daemon_json_path", "read_daemon_json", "cover_glob", "FINAL",
            "beat_rule", "Extension", "ExtensionError", "ExtensionTest", "Option", "Source", "check_args",
            "parse_spec", "check_description", "check_report"]
@@ -707,6 +707,7 @@ CALL_WAIT = 120.0                        # seconds ext.call waits for the worksh
 SHUTDOWN_GRACE = 3.0                     # seconds run() lets running calls finish after shutdown
 HELD_EVENTS = 100                        # events kept until initialize is answered
 HEAR_QUEUE = 600                         # items waiting for one @ext.on function at most (the workshop's minute)
+HEARS_WORKSHOP = (0, 10, 4)              # the first 无限工坊 that hears for an extension's process (@ext.on)
 
 # What a declaration may be and how a call's arguments are checked: the text 无限工坊 checks them with, copied from
 # its src/wuxianworkshop/local/validate.py by scripts/sync_sdk_validate.py (a test compares the two). Change it there,
@@ -1493,6 +1494,13 @@ def check_args(cap_id: str, specs: dict, args) -> dict:
     return out
 
 
+def hears_in(workshop) -> Optional[bool]:
+    """whether a 无限工坊 of that version (initialize's workshop, "0.10.4") hears for an extension's process (@ext.on):
+    True or False, None when the version does not read (ExtensionTest's "test", none given)"""
+    m = re.match(r"(\d{1,6})\.(\d{1,6})\.(\d{1,6})", workshop) if isinstance(workshop, str) else None
+    return None if m is None else tuple(int(n) for n in m.groups()) >= HEARS_WORKSHOP
+
+
 def _first_paragraph(doc: Optional[str]) -> str:
     return " ".join((inspect.cleandoc(doc or "").split("\n\n") or [""])[0].split())
 
@@ -1808,8 +1816,10 @@ class Extension:
         dropped; what it raises goes to the log and the next item comes all the same. No cooldown: every item comes,
         up to 600 a minute for the whole extension (more are dropped and counted: local_extensions shows heard
         {count, dropped}). Nothing is kept while the process does not run, and nothing comes again: read the state
-        once at the start (ext.call), then follow the items. ValueError for an entry or a when the workshop would
-        refuse. ExtensionTest(ext).hear(entry, data) hands fn an item in a test"""
+        once at the start (ext.call), then follow the items: with "start": "workshop" in the manifest the process
+        runs, and hears, whenever 无限工坊 does. A 无限工坊 older than 0.10.4 (HEARS_WORKSHOP) sends nothing: the
+        process says so in its log at initialize. ValueError for an entry or a when the workshop would refuse.
+        ExtensionTest(ext).hear(entry, data) hands fn an item in a test"""
         parsed = []
         for entry in entries:
             parts = hear_split(entry)
@@ -2133,6 +2143,9 @@ class Extension:
         if isinstance(params.get("id"), str) and params["id"]:
             self.id = params["id"]
         self.workshop = params.get("workshop")
+        if self._ons and hears_in(self.workshop) is False:
+            print(f"wuxiankit: this 无限工坊 ({self.workshop}) does not know @ext.on, so the events it hears never "
+                  f"come: update 无限工坊 ({'.'.join(map(str, HEARS_WORKSHOP))} or later)", file=sys.stderr, flush=True)
         self._set_values(params.get("options"))
         if self._setup is not None and not self._set_up:
             try:

@@ -189,7 +189,7 @@ class Extensions(unittest.TestCase):
         self.assertEqual(json.loads((folder / "wuxian-extension.json").read_text(encoding="utf-8")),
                          {"id": "zones", "title": '地区 "Z" \\', "version": "0.1.0",
                           "requires": {"workshop": scaffold.workshop_version(), "kit": "0.10.0"},
-                          "run": ["python", "main.py"], "start": "use", "addons": ["ZoneTrail"]})
+                          "run": ["python", "main.py"], "start": "workshop", "addons": ["ZoneTrail"]})
         m, problems = manifest.check_manifest(folder)
         self.assertEqual(problems, [])
         self.assertEqual((m["addons"], m["requires"]["kit"]), (["ZoneTrail"], "0.10.0"))

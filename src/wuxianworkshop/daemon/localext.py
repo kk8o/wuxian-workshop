@@ -1,8 +1,9 @@
 """The local extensions as the clients use them (Service.localext; local/host.py runs them): their capabilities called
 (local_call, also the game's WuxianKit's see / keep / point ones), the extension_* operations of the HTTP routes and
 MCP tools, the host's calls back (an item of a source, a call an extension makes), and the reactions (local/reactions.py)
-with the temporary app "reactions" through which they hear the game, and so do the extensions that hear while they run
-(their hears, the SDK's @ext.on: the engine's listeners, Host.hearing and Host.heard).
+with the temporary app "reactions" (and its shares, reactions_2, ...) through which they hear the game, and so do the
+extensions that hear while they run (their hears, the SDK's @ext.on: the engine's listeners, Host.hearing and
+Host.heard).
 
 Needs: the journal, the local host, the notes, the reactions, the local apps (their reconcile and drive), the kit side,
 Agent 接入 (the page's view of WuxianKit), and the service's call_exposed / link_is_up / load / soon (late lookups), the
@@ -18,7 +19,7 @@ from ..agent import lint
 from ..local import gameside as local_gameside
 from ..local import manifest as local_manifest
 from ..local.host import call_error
-from ..local.reactions import ReactionError
+from ..local.reactions import HEAR_APP, HEAR_APPS, ReactionError, plan_hears
 from .api import ApiError, retrieved, timeout_seconds
 from .kitcache import KIT, KIT_CALL_MS
 from .kitside import KIT_MOST
@@ -26,7 +27,8 @@ from .localapps import extension_running
 from .notes import REASONS
 
 LOCAL = "local"              # the addon name of the local extensions' events in the journal
-REACTIONS_APP = "reactions"  # the temporary app through which the reactions hear the game
+REACTIONS_APP = HEAR_APP     # the temporary app through which the reactions hear the game
+REACTIONS_APPS = HEAR_APPS   # it and its shares when what they hear is over one app's limit (plan_hears)
 REACTIONS_MINUTES = 720
 ALLOWED_KINDS = ("see", "keep", "point")   # what local_call calls (say and do are proposals: a later step)
 MAX_CHAIN = 4                # hops of a call's caller.chain: one more is a loop (capabilities calling each other)
@@ -43,7 +45,7 @@ class LocalExt:
         self.call_exposed, self.link_is_up, self.load, self.soon = call_exposed, link_is_up, load, soon
         self.game_addons_known, self.approval = addons, approval
         self.reaction_hears = []             # the game sources the reactions hear (their temporary app's hear)
-        self.reactions_open = False          # that app was opened in this UI session
+        self.reactions_open = {}             # {app: its hear} of those apps opened in this UI session
         self.reactions_owed = False          # what they hear changed while the game could not be told
 
     def extension_state(self, eid):
@@ -460,31 +462,41 @@ class LocalExt:
     async def reactions_hear(self, entries):
         """(the reactions) the game sources they and the listening extensions hear changed: the temporary app
         "reactions" opened with them as its hear (kit.app.open, one call: no lease, no heartbeat; again at each
-        kit.ready and when it expired), stopped when there are none. The game away: owed, and done
-        when the link is back (link_came_up) or at its kit.ready. WuxianKit's refusal is an ApiError not_heard with
-        its words"""
+        kit.ready and when it expired), stopped when there are none. Over one app's limit (app.hear.max) they are
+        merged by prefix and shared out among reactions, reactions_2, ... (plan_hears): one call for each app whose
+        share changed or that is not open, a stop for each no longer needed. The game away: owed, and done when the
+        link is back (link_came_up) or at its kit.ready. WuxianKit's refusal (or a union even the shares do not hold)
+        is an ApiError not_heard with its words"""
         self.reaction_hears = [e for e in entries or [] if isinstance(e, str)]
         if not self.link_is_up():
             self.reactions_owed = True
             return
         self.reactions_owed = False
-        if not self.reaction_hears:
-            if self.reactions_open:
-                try:
-                    await self.call_exposed(KIT, "kit.app.stop", {"app": REACTIONS_APP}, KIT_CALL_MS, most=KIT_MOST)
-                except ApiError:
-                    pass
-            self.reactions_open = False
-            return
-        decl = dict(app=REACTIONS_APP, lease=0, minutes=REACTIONS_MINUTES,     # plumbing: a temporary app, not shown
-                    temp=dict(title="反射", hear=list(self.reaction_hears), hidden=True, digest=False))
         try:
-            await self.call_exposed(KIT, "kit.app.open", decl, KIT_CALL_MS, most=KIT_MOST)
-        except ApiError as e:
-            if e.code == "call_failed":
-                raise ApiError(400, "not_heard", str(e.message or "").partition("\n")[0]) from None
-            return
-        self.reactions_open = True
+            shares = plan_hears(self.reaction_hears)
+        except ReactionError as e:
+            raise ApiError(400, "not_heard", str(e)) from None
+        wanted = dict(zip(REACTIONS_APPS, shares))
+        for app in [a for a in self.reactions_open if a not in wanted]:
+            try:
+                await self.call_exposed(KIT, "kit.app.stop", {"app": app}, KIT_CALL_MS, most=KIT_MOST)
+            except ApiError:
+                pass
+            self.reactions_open.pop(app, None)
+        for n, (app, share) in enumerate(wanted.items()):
+            if self.reactions_open.get(app) == share:
+                continue
+            decl = dict(app=app, lease=0, minutes=REACTIONS_MINUTES,       # plumbing: a temporary app, not shown
+                        temp=dict(title="反射" if n == 0 else f"反射 {n + 1}", hear=list(share), hidden=True,
+                                  digest=False))
+            try:
+                await self.call_exposed(KIT, "kit.app.open", decl, KIT_CALL_MS, most=KIT_MOST)
+            except ApiError as e:
+                self.reactions_open.pop(app, None)
+                if e.code == "call_failed":
+                    raise ApiError(400, "not_heard", str(e.message or "").partition("\n")[0]) from None
+                return
+            self.reactions_open[app] = list(share)
 
     async def reactions_hear_again(self, owed=False):
         """kit.ready: the reactions' app opened again in the new UI session. owed (the link is back): only when

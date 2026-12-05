@@ -2291,7 +2291,8 @@ class Host:
                                               "a traceback says what went wrong"))
             except ApiError as a:
                 problems.append(M.problem("error", "start", a.message, ""))
-            problems += M.adds_problems(m, self.entry(eid).get("described"))
+            known = self.entry(eid).get("described")
+            problems += M.adds_problems(m, known) + M.hears_problems(m, known)
         check = dict(ok=False, problems=problems, capabilities=caps)
         if m is not None:
             tests = self.run_tests(m)

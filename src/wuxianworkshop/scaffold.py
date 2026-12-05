@@ -778,8 +778,8 @@ The two halves work through the workshop:
   runs it hears them all along (`moved` gets each one; `local_extensions` shows its `hears` and `heard`). Do not poll
   the game for what an event can tell: every call into the game takes one of its mailbox slots, which last until the
   game restarts. Read the state once when the process starts (`ext.call`), then follow the events; nothing is kept
-  while the process does not run. It starts with the first call of one of its tools (`"start": "use"`); write
-  `"start": "workshop"` in the manifest to have it run whenever 无限工坊 does.
+  while the process does not run. So it runs whenever 无限工坊 does (`"start": "workshop"` in the manifest); with
+  `"start": "use"` it would hear nothing until the first call of one of its tools.
 """
 
 EXT_TOC = """## Interface: {{interface}}
@@ -991,7 +991,8 @@ def new_extension_files(folder, eid, title=None, addon=None, taken=(), where=Non
                             "folder_not_empty")
     requires = {"workshop": workshop_version(), "kit": EXT_KIT if addon else None}
     manifest = {"id": eid, "title": title, "version": "0.1.0",
-                "requires": {k: v for k, v in requires.items() if v}, "run": ["python", "main.py"], "start": "use"}
+                "requires": {k: v for k, v in requires.items() if v}, "run": ["python", "main.py"],
+                "start": "workshop" if addon else "use"}   # a game half: main.py hears its events (@ext.on) all along
     if in_game:
         del manifest["run"], manifest["start"]
     if not manifest["requires"]:

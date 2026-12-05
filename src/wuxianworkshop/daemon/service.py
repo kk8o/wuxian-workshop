@@ -54,7 +54,7 @@ from .kitcache import KIT, SHARED, KitCache
 from .kitside import KIT_NEEDS, KitSide   # noqa: F401  (KIT_NEEDS: read as service.KIT_NEEDS)
 from .linkctl import LINK_MODES, LinkControl
 from .localapps import LocalApps
-from .localext import LOCAL, REACTIONS_APP, LocalExt
+from .localext import LOCAL, REACTIONS_APPS, LocalExt
 from .notes import Notes
 from .quiet import Quiet
 from .versions import VersionReport
@@ -1455,32 +1455,34 @@ class Service:
 
     def kit_event(self, topic, data):
         """(any thread) WuxianKit's events for the local side: kit.ready (a login or a reload: it says its version;
-        the extensions' apps are reconciled, the reactions' temporary app opened again), app.reactions (what that
-        app heard: each item to the reactions, and to the local extensions that hear it), kit.app (an app started:
-        the reactions its manifest declares are set, it holds the link when it wants it live, its activity goes to
-        the reactions; stopped: the reactions it owns go, it lets go of the link; the reactions' own app that
-        expired is opened again), kit.option (an app's activity changed: to the reactions), kit.local.option (the
-        player changed a local extension's option in the /wk window: local_option). The wakes of the apps (app.<id>)
-        and kit.app also go to the drive: those of an app a local extension's program drives are its to feed"""
+        the extensions' apps are reconciled, the reactions' temporary apps opened again), app.reactions (and
+        app.reactions_2, ...: what those apps heard: each item to the reactions, and to the local extensions that hear
+        it), kit.app (an app started: the reactions its manifest declares are set, it holds the link when it wants it
+        live, its activity goes to the reactions; stopped: the reactions it owns go, it lets go of the link; a
+        reactions' own app that expired is opened again), kit.option (an app's activity changed: to the reactions),
+        kit.local.option (the player changed a local extension's option in the /wk window: local_option). The wakes of
+        the apps (app.<id>) and kit.app also go to the drive: those of an app a local extension's program drives are
+        its to feed"""
         apps = self.apps
         if isinstance(topic, str) and (topic == "kit.app" or topic.startswith("app.")) and isinstance(data, dict):
             self.later(self.drive.heard, topic, data)
         if topic == "kit.ready":
             self.kitside.ready(data)
-            self.localext.reactions_open = False
+            self.localext.reactions_open.clear()
             self.soon(apps.reconcile_local_apps(ready=True))
             self.soon(self.localext.reactions_hear_again())
-        elif topic == f"app.{REACTIONS_APP}" and isinstance(data, dict) and isinstance(data.get("items"), list):
+        elif isinstance(topic, str) and topic.startswith("app.") and topic[4:] in REACTIONS_APPS \
+                and isinstance(data, dict) and isinstance(data.get("items"), list):
             for item in data["items"]:
                 if isinstance(item, dict):
                     self.soon(self.reactor.item(item))
         elif topic == "kit.app" and isinstance(data, dict) and isinstance(data.get("app"), str) \
                 and isinstance(data.get("on"), bool):
             self.later(apps.app_seen_on, data["app"], data["on"])
-            if data["app"] != REACTIONS_APP:
+            if data["app"] not in REACTIONS_APPS:
                 self.soon(apps.app_runs(data["app"], data["on"], link=data.get("link"), pace=data.get("pace")))
             elif not data["on"]:
-                self.localext.reactions_open = False
+                self.localext.reactions_open.pop(data["app"], None)
                 if data.get("why") == "expired":  # its 12 hours are over: what is heard is heard on (a slot a time)
                     self.soon(self.localext.reactions_hear_again())
         elif topic == "kit.option" and isinstance(data, dict) and isinstance(data.get("app"), str) \

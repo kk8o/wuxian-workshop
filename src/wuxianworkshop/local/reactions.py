@@ -29,7 +29,9 @@ item() itself. What the game gives through that app comes up the link as events,
 mailbox slot each: the App acknowledges them together (transport/link.py: a packet some ack_lazy, 10 s, after the
 first one not acknowledged, while they flow), and while the link stands by an event that finds no session opens one
 (a few slots; bursts within REOPEN share one). The app has no lease, so no heartbeat: it takes one call into the game
-(one slot) each time the union changes, after each UI reload and when it expired (12 hours).
+(one slot) each time the union changes, after each UI reload and when it expired (12 hours). A union over the
+kit's limit of one app's hear (app.hear.max, 16) is not refused: plan_hears merges it by prefix and, still over, shares
+it out among several such apps (HEAR_APPS: one more call each, no more per event).
 
 Listeners: the local extensions that hear while their process runs (their description's hears [{entry, when?}], the
 SDK's @ext.on; listeners() gives them, read again at each refresh()): their entries join the union, and an item that
@@ -74,6 +76,8 @@ MAX_ARGS = 4096                                 # bytes of the args as JSON, rou
 MAX_ERROR = 300
 KINDS = ("see", "keep", "point")
 ACTIVITIES = ("quiet", "normal", "lively")      # WuxianKit's activities of an app (of its pace), from less to more
+HEAR_APP = "reactions"                          # the temporary app through which the game is heard (plan_hears)
+HEAR_APPS = (HEAR_APP,) + tuple(f"{HEAR_APP}_{n}" for n in range(2, 9))   # its shares when the union is over a limit
 
 ID = re.compile(r"^[A-Za-z0-9_.-]{1,32}\Z")
 SOURCE = V.HEAR_SOURCE                          # a hear entry's source and what (validate.py: the SDK's @ext.on too)
@@ -121,6 +125,54 @@ def message_of(error):
         words = f"{code}: {words}"
     words = " ".join(words.split())
     return words if len(words) <= MAX_ERROR else words[:MAX_ERROR - 1] + "…"
+
+
+def plan_hears(entries, most=None, apps=None):
+    """The union of game entries as the temporary apps hear them: a list of shares, one per app (HEAR_APPS in order),
+    each a sorted list of at most most entries (rules()'s app.hear.max), at most apps shares (app.temp.max); [] when
+    there is nothing to hear. Within most the union is one share as it is. Over it, the entries of one source under one
+    first segment become one <source>:<segment>.* (bus:path.arrived and bus:path.manual: bus:path.*), and what
+    <source>:* or a wider prefix hears already goes; the items are matched here against each original entry again, so
+    a wider entry only brings more items to drop. Still over: several shares, the entries of one source and segment
+    always in the same one (an item two apps heard would come twice). ReactionError when even that does not fit."""
+    most = rules()["app.hear.max"] if most is None else most
+    apps = min(rules()["app.temp.max"], len(HEAR_APPS)) if apps is None else min(apps, len(HEAR_APPS))
+    union = sorted({e for e in entries or () if split(e)})
+    if not union:
+        return []
+    if len(union) <= most:
+        return [union]
+    groups = {}                                  # (source, first segment): its whats; (source, "*"): the source's all
+    for entry in union:
+        source, what = split(entry)
+        key = (source, "*") if what == "*" else (source, what.split(".", 1)[0])
+        groups.setdefault(key, set()).add(what)
+    alls = {source for source, seg in groups if seg == "*"}
+    packs = []                                   # one source and segment: the entries one share keeps together
+    for (source, seg), whats in sorted(groups.items()):
+        if seg == "*":
+            packs.append([f"{source}:*"])
+            continue
+        if source in alls:
+            continue
+        under = [w for w in whats if w != seg and w != "*"]
+        kept = [seg] if seg in whats else []     # the topic itself: <segment>.* does not hear it
+        if len(under) > 1 or f"{seg}.*" in under:
+            kept.append(f"{seg}.*")
+        else:
+            kept += under
+        packs.append(sorted(f"{source}:{w}" for w in kept))
+    shares = []
+    for pack in packs:
+        if shares and len(shares[-1]) + len(pack) <= most:
+            shares[-1] += pack
+        else:
+            shares.append(list(pack))
+    if len(shares) > apps:
+        raise ReactionError(f"the game sources heard are {sum(map(len, shares))} entries even merged by prefix: "
+                            f"{most} an app, at most {apps} apps; hear fewer sources (an extension's hears, the "
+                            f"reactions)")
+    return shares
 
 
 class Reactions:

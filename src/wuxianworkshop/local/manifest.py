@@ -1022,6 +1022,19 @@ def driven(manifest):
     return [a["app"] for a in (manifest or {}).get("apps") or [] if a.get("driver") == "local"]
 
 
+def hears_problems(manifest, described):
+    """a warning for an extension whose program hears (its description's hears, the SDK's @ext.on) while its manifest
+    starts it with the first call (start "use", or none): it hears nothing until then. [] otherwise"""
+    hears = (described or {}).get("hears") or []
+    if not hears or manifest.get("start") != "use" or not manifest.get("run"):
+        return []
+    entries = ", ".join(h["entry"] for h in hears if isinstance(h, dict) and isinstance(h.get("entry"), str))
+    return [problem("warning", f"{MANIFEST}: start",
+                    f"{manifest['id']} hears {entries}, but with start \"use\" it hears nothing until the first call "
+                    f"of one of its capabilities starts it",
+                    "to hear all along, write \"start\": \"workshop\" in the manifest (it starts with 无限工坊)")]
+
+
 def driven_problem(manifest, described):
     """the error of an extension whose program and manifest do not agree on the apps it drives (the manifest's apps
     with driver "local" against the apps its initialize answered; neither may have one the other lacks), or None. Such

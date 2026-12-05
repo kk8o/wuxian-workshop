@@ -75,6 +75,38 @@ class Declaring(Base):
         self.assertIn("wider", str(cm.exception))
 
 
+class OlderWorkshop(Base):
+    """a workshop older than HEARS_WORKSHOP that initializes an extension that hears: one line in its log"""
+
+    def said(self, workshop, hears=True):
+        if hears:
+            self.ext.on("bus:path.arrived")(lambda item: None)
+        t = wk.ExtensionTest(self.ext)
+        self.addCleanup(t.close)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            ans = t.send("initialize", {"protocol": {"min": wk.PROTOCOL, "max": wk.PROTOCOL}, "workshop": workshop,
+                                        "id": "pd", "options": {}})
+        self.assertIn("result", ans)
+        return err.getvalue()
+
+    def test_the_version(self):
+        self.assertEqual(wk.__version__, "0.10.0")
+        self.assertEqual([wk.hears_in(v) for v in ("0.10.3", "0.10.4", "0.11.0", "1.0.0", "0.10.4-dev.1", "test",
+                                                   None, 10)], [False, True, True, True, True, None, None, None])
+
+    def test_older_one_is_told(self):
+        said = self.said("0.10.3")
+        self.assertIn("does not know @ext.on", said)
+        self.assertIn("0.10.4 or later", said)
+
+    def test_otherwise_nothing(self):
+        for workshop, hears in (("0.10.4", True), ("test", True), (None, True), ("0.10.3", False)):
+            with self.subTest(workshop=workshop, hears=hears):
+                self.ext = wk.Extension("pd", folder=self.ext.folder)
+                self.assertEqual(self.said(workshop, hears), "")
+
+
 class Hearing(Base):
     """the notification as the workshop sends it, through the lines of ExtensionTest"""
 
