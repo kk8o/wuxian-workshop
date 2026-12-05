@@ -136,7 +136,7 @@ class PathdriveSample(Folder):
         self.assertEqual(len(poll), 1, found)
         self.assertEqual(poll[0]["where"], "main.py:11: poll")
         self.assertIn("pmini_game.state", poll[0]["message"])
-        self.assertIn("sleeps 0.3 s a round", poll[0]["message"])
+        self.assertIn("waits 0.3 s a round (line 13)", poll[0]["message"])
         self.assertIn("4096", poll[0]["message"])
         self.assertIn("about 20 minutes", poll[0]["message"])
         self.assertIn('@ext.on("bus:pmini_game.<topic>")', poll[0]["hint"])
@@ -269,7 +269,7 @@ class Polls(Folder):
         for wait in ("time.sleep(0.3)", "sleep(QUICK)", "stop.wait(1)", "stop.wait(timeout=QUICK * 2 - 0.1)",
                      "ext.sleep(0.2)"):
             with self.subTest(wait=wait):
-                found = self.polls(f"def run():\n    for i in range(10):\n        ext.call('path.state')\n"
+                found = self.polls(f"def run():\n    for i in range(1000):\n        ext.call('path.state')\n"
                                    f"        {wait}\n")
                 self.assertEqual(len(found), 1, found)
                 self.assertEqual(found[0]["where"], "main.py:12: poll")
@@ -299,8 +299,8 @@ class Polls(Folder):
                            "        time.sleep(0.3 if st.get('phase') == 'driving' else 1.5)\n")
         self.assertEqual(len(found), 1, found)
         self.assertEqual(found[0]["where"], "main.py:19: poll")
-        self.assertIn("this loop calls _state() (line 20), which calls path.state in the game, and sleeps 0.3 s a "
-                      "round (line 22)", found[0]["message"])
+        self.assertIn("this loop calls _state() (line 20), which calls path.state in the game, and waits 0.3 s a "
+                      "round (line 24)", found[0]["message"])
         self.assertIn('@ext.on("bus:path.<topic>")', found[0]["hint"])
 
     def test_through_a_method_and_directly(self):
@@ -309,8 +309,44 @@ class Polls(Folder):
                            "            ext.call('path.delta')\n            stop.wait(0.5)\n")
         self.assertEqual(len(found), 1, found)
         self.assertIn("this loop calls path.delta in the game; and read() (line 17), which calls path.state in the "
-                      "game, and sleeps 0.5 s", found[0]["message"])
+                      "game, and waits 0.5 s", found[0]["message"])
         self.assertIn("about 17 minutes", found[0]["message"])           # two calls a round
+
+    def test_a_calibration_is_no_poll(self):
+        # pathdrive's calibration: six steps, each a mark, a key, 2.2 s, a delta
+        head = ("CAL_PLAN = [('turn_left', 300), ('turn_left', 600), ('turn_left', 900),\n"
+                "            ('turn_right', 600), ('move', 1000), ('move', 2000)]\n\n\n"
+                "def _cal_state(busy, step=0):\n    ext.call('path.calstate', {'busy': busy, 'step': step})\n\n\n"
+                "def _measure(kind, hold):\n    ext.call('path.mark')\n    time.sleep(WAIT)\n"
+                "    return ext.call('path.delta')\n\n\n")
+        loop = ("def _run():\n    for i, (kind, hold) in enumerate(CAL_PLAN, 1):\n        _cal_state(True, i)\n"
+                "        _measure(kind, hold)\n        time.sleep(0.3)\n")
+        self.assertEqual(self.polls("WAIT = 2.2\n" + head + loop), [])           # 2.5 s a round
+        self.assertEqual(self.polls("WAIT = 0.1\n" + head + loop), [])           # 0.4 s, but 18 calls in all
+        self.assertEqual(len(self.polls("WAIT = 0.1\n" + head + loop.replace("enumerate(CAL_PLAN, 1)", "plan"))),
+                         1)                                                        # rounds not known: a poll
+
+    def test_known_rounds_count_the_calls_in_all(self):
+        body = ("def run():\n    for i in range({n}):\n        ext.call('path.state')\n        ext.call('path.delta')\n"
+                "        time.sleep(0.1)\n")
+        self.assertEqual(self.polls(body.format(n=100)), [])                     # 200 calls
+        found = self.polls(body.format(n=150))
+        self.assertEqual(len(found), 1, found)
+        self.assertIn("waits 0.1 s a round (line 15); it runs 150 rounds, 300 calls to the game in all: ",
+                      found[0]["message"])
+        for it in ("(1, 2, 3)", "range(0, 300, 100)", "reversed([1, 2])"):
+            with self.subTest(it):
+                self.assertEqual(self.polls(body.replace("range({n})", it)), [])
+
+    def test_the_sleeps_of_a_function_it_calls_count(self):
+        body = ("def read():\n    if stop.is_set():\n        time.sleep(5)\n    time.sleep({s})\n"
+                "    return ext.call('path.state')\n\n\n"
+                "def run():\n    while True:\n        read()\n        time.sleep(0.5)\n")
+        found = self.polls(body.format(s=1.0))
+        self.assertEqual(len(found), 1, found)
+        self.assertIn("which calls path.state in the game, and waits 1.5 s a round (lines 14, 21)",
+                      found[0]["message"])
+        self.assertEqual(self.polls(body.format(s=1.5)), [])                     # 2 s a round
 
     def test_one_level_only(self):
         cases = {
@@ -336,7 +372,7 @@ class Polls(Folder):
                            "            ext.call('path.state')\n            ext.call('path.delta')\n"
                            "            time.sleep(0.25)\n")
         self.assertEqual(len(found), 1, found)
-        self.assertEqual(found[0]["where"], "main.py:13: poll")
+        self.assertEqual(found[0]["where"], "main.py:12: poll")
         self.assertIn("path.delta, path.state", found[0]["message"])
         self.assertIn("about 9 minutes", found[0]["message"])    # two calls a round of 0.25 s
 

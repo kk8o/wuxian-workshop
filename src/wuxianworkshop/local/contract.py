@@ -10,10 +10,10 @@ keeps an extension from loading.
                literal value of another type, or a word its enumeration does not have ("resume" for "go|pause|stop").
                Where the table is not whole (the game is not online), what could not be checked is said in one
                warning, never reported as missing
-    polls      a loop that calls the game and sleeps less than POLL_UNDER seconds a round: the sleep written in the
-               loop, the call there or in a function of the file it calls directly (one level): each call takes one
-               of the game's mailbox slots (MAILBOX a game process), so the game half should Emit and the extension
-               hear
+    polls      a loop that calls the game and waits less than POLL_UNDER seconds a round, the calls and sleeps
+               written in the loop or in a function of the file it calls directly (one level); a for loop whose
+               rounds are known only when it calls the game more than POLL_MOST times in all: each call takes one of
+               the game's mailbox slots (MAILBOX a game process), so the game half should Emit and the extension hear
     hears      bus:<x>.<topic> (the description's hears [{entry, when?}] when it has them, and the @ext.on("...") of
                the sources) for a topic the game's extension x does not declare
     commands   an argument named like a command (ENUM_NAMES) declared as a bare "string": in the extension's own Lua
@@ -37,7 +37,8 @@ from .validate import json_type, parse_spec, problem
 
 SNAPSHOT = "files.json"            # what changed() compares with, in the extension's state folder
 LIST_MOST = 20                     # entries of one list of changed at most (counts gives the whole number)
-POLL_UNDER = 2.0                   # seconds: a loop that calls the game and sleeps less is a poll
+POLL_UNDER = 2.0                   # seconds: a loop that calls the game and waits less a round is a poll
+POLL_MOST = 200                    # calls to the game in all of a for loop whose rounds are known: no more is no poll
 MAILBOX = 4096                     # mailbox slots of one game process: one call to the game takes one
 SOURCE_MOST = 1 << 20              # bytes of a Python or Lua file read at most
 SOURCES_MOST = 400                 # files of each kind read at most
@@ -334,12 +335,15 @@ class Source:
                 for target in (node.targets if isinstance(node, ast.Assign) else [node.target]):
                     if dotted(target):
                         self.exts.add(dotted(target))
-        self.numbers = {}                                   # module-level NAME = <number>
+        self.numbers, self.lengths = {}, {}                 # module-level NAME = <number>, NAME = [literal ...]
         for node in tree.body:
             if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
                 v = number(node.value, {})
                 if v is not None:
                     self.numbers[node.targets[0].id] = v
+                elif isinstance(node.value, (ast.List, ast.Tuple, ast.Set)) \
+                        and not any(isinstance(e, ast.Starred) for e in node.value.elts):
+                    self.lengths[node.targets[0].id] = len(node.value.elts)
         self.calls, self.hears = [], []
         for node in ast.walk(tree):
             if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
@@ -627,10 +631,44 @@ def called_function(node, module, cls):
     return None
 
 
+def naps_in(src, nodes):
+    """[(line, seconds)] of the sleeps among these nodes whose seconds are written out (sleep_of)"""
+    out = []
+    for node in nodes:
+        seconds = sleep_of(node, src)
+        if seconds is not None and seconds >= 0:
+            out.append((node.lineno, seconds))
+    return out
+
+
+def rounds_of(loop, src):
+    """how many rounds a for loop runs when the source shows it: over a literal list / tuple / set, a module constant
+    that is one, a range() of numbers written out, or enumerate / reversed / sorted / list / tuple of one of those;
+    None for a while loop and any other"""
+    if not isinstance(loop, (ast.For, ast.AsyncFor)):
+        return None
+    it = loop.iter
+    while isinstance(it, ast.Call) and isinstance(it.func, ast.Name) and it.func.id in (
+            "enumerate", "reversed", "sorted", "list", "tuple") and it.args:
+        it = it.args[0]
+    if isinstance(it, (ast.List, ast.Tuple, ast.Set)) and not any(isinstance(e, ast.Starred) for e in it.elts):
+        return len(it.elts)
+    if isinstance(it, ast.Name):
+        return src.lengths.get(it.id)
+    if isinstance(it, ast.Call) and isinstance(it.func, ast.Name) and it.func.id == "range" and 1 <= len(it.args) <= 3 \
+            and not it.keywords:
+        bounds = [number(a, src.numbers) for a in it.args]
+        if all(b is not None and b == int(b) for b in bounds) and (len(bounds) < 3 or bounds[2]):
+            return len(range(*(int(b) for b in bounds)))
+    return None
+
+
 def poll_problems(src, local_ids):
-    """the loops that call the game and sleep less than POLL_UNDER seconds a round: the calls written in the loop, and
+    """the loops that call the game and wait less than POLL_UNDER seconds a round: the calls written in the loop, and
     those of a function it calls directly (one of the file's module-level functions, or a method of its class through
-    self.), one level deep; the sleep written in the loop itself"""
+    self.), one level deep; a round lasts the shortest sleep written in the loop plus, for each such function it calls,
+    the shortest sleep written in that function. A for loop whose rounds the source shows (rounds_of) is no poll while
+    it calls the game POLL_MOST times or fewer in all"""
     module = {f.name: f for f in src.tree.body if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef))}
     where = scopes(src.tree)
     found = []
@@ -639,37 +677,46 @@ def poll_problems(src, local_ids):
             continue
         cls, around = where.get(id(loop), (None, []))
         nodes = list(lexical(loop.body))
-        direct, via, naps = game_calls(src, nodes, local_ids), [], []
+        direct, via = game_calls(src, nodes, local_ids), []
+        own = naps_in(src, nodes)
+        naps = [min(own, key=lambda n: n[1])] if own else []
         for node in nodes:
-            if not isinstance(node, ast.Call):
+            fn = called_function(node, module, cls) if isinstance(node, ast.Call) else None
+            if fn is None or fn in around:                  # (not the function the loop is in: one level only)
                 continue
-            fn = called_function(node, module, cls)
-            if fn is not None and fn not in around:         # (not the function the loop is in: one level only)
-                caps = game_calls(src, list(lexical(fn.body)), local_ids)
-                if caps:
-                    via.append((fn.name, node.lineno, caps))
-            seconds = sleep_of(node, src)
-            if seconds is not None and 0 <= seconds < POLL_UNDER:
-                naps.append((node, seconds))
-        if (direct or via) and naps:
-            found.append((loop, direct, via, naps))
+            body = list(lexical(fn.body))
+            caps = game_calls(src, body, local_ids)
+            if caps:
+                via.append((fn.name, node.lineno, caps))
+            theirs = naps_in(src, body)
+            if theirs:
+                naps.append(min(theirs, key=lambda n: n[1]))
+        if not (direct or via) or not naps:
+            continue
+        seconds = sum(s for _, s in naps)
+        per_round = len(direct) + sum(len(cs) for *_, cs in via)
+        rounds = rounds_of(loop, src)
+        if seconds >= POLL_UNDER or rounds is not None and rounds * per_round <= POLL_MOST:
+            continue
+        found.append((loop, direct, via, naps, seconds, per_round, rounds))
     inner = {id(loop) for loop, *_ in found}
     out = []
-    for loop, direct, via, naps in found:
+    for loop, direct, via, naps, seconds, per_round, rounds in found:
         if any(id(n) in inner for n in ast.walk(loop) if n is not loop):
             continue                                        # a loop inside it says it already
         said = [f"{', '.join(sorted(set(direct)))} in the game"] if direct else []
         said += [f"{name}() (line {line}), which calls {', '.join(sorted(set(caps)))} in the game"
                  for name, line, caps in via]
         caps = sorted(set(direct) | {c for *_, cs in via for c in cs})
-        seconds = min(s for _, s in naps)
-        per_round = len(direct) + sum(len(cs) for *_, cs in via)
         minutes = MAILBOX * seconds / per_round / 60
         target = caps[0].split(".", 1)[0]
+        lines = ", ".join(str(n) for n in sorted({line for line, _ in naps}))
+        whole = (f"; it runs {rounds} rounds, {rounds * per_round} calls to the game in all"
+                 if rounds is not None else "")
         out.append(problem(
             "warning", f"{src.at(loop)}: poll",
-            f"this loop calls {'; and '.join(said)}, and sleeps {seconds:g} s a round (line "
-            f"{min(n.lineno for n, _ in naps)}): each call to the game takes one mailbox slot, a game process has "
+            f"this loop calls {'; and '.join(said)}, and waits {seconds:g} s a round (line{'s' if ',' in lines else ''}"
+            f" {lines}){whole}: each call to the game takes one mailbox slot, a game process has "
             f"{MAILBOX}, so at this pace they are gone in about {max(1, round(minutes))} minutes or a little more "
             f"(mailbox_full: a poll every 0.3 s lasts some 20 to 43 minutes)",
             f"let the game half say when the state changes: self:Emit(\"<topic>\", data) there (declared with "
