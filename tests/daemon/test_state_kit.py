@@ -346,7 +346,7 @@ class TheGamesWaits(unittest.TestCase):
         game = self.game
         self.assertIn("kit.state.waited", game.svc.quiet.current())       # the link told the game so
         answer = game.call("lab.sm.wait", {"machine": "demo.walk", "timeout": 60})
-        self.assertEqual(set(answer), {"wait", "seq"})
+        self.assertEqual(set(answer), {"wait", "seq", "epoch"})          # (epoch: whose session the wait is of)
         self.arrive_in(1)
         game.run(5)
         self.assertEqual(game.call("lab.sm.status", {"machine": "demo.walk"})["phase"], "done")
@@ -380,7 +380,10 @@ class TheGamesWaits(unittest.TestCase):
         self.assertEqual(self.client.wait({"path": f"{WALK}.phase", "eq": "running"})["ok"], True)
         self.arrive_in(3)
         got = self.client.wait({"all": [done, {"none": {"path": f"{WALK}.pub.keys", "has": False}}]}, 30)
-        self.assertEqual((got["ok"], got["rec"]["path"], got["rec"]["to"]), (True, f"{WALK}.phase", "done"))
+        # a batch is judged once its last record has come (the game never shows it half written), and a condition
+        # with no edge test names that last record: the run's end is one batch (end, phase, what it publishes)
+        self.assertEqual((got["ok"], got["rec"]["path"].startswith(WALK + "."), "batch" in got["rec"]), (True, True, True))
+        self.assertEqual(self.client.get(path=f"{WALK}.phase")["value"], "done")
         got = self.client.wait({"path": f"{WALK}.phase", "eq": "running"}, 2, fail={"path": f"{WALK}.run", "gt": 1})
         self.assertEqual((got["ok"], got.get("timeout")), (False, True))
         self.game.lua("C_Timer.After(2, function() __walk:Start({ route = 'back' }) end)")
