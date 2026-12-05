@@ -848,12 +848,15 @@ of it is sent). `timeout_ms` is the time of its first part; the rest comes for a
 > `lab.state.*` and `lab.sm.*` until WuxianKit 0.11 names them `kit.state.*` and `kit.sm.*`. The library makes the
 > names in one place (`lab.PREFIX`), so code written against it does not change; the rest may still change with the
 > preview. While the switch is off the capabilities are not there: a mirror stays `stale` and `mirror.error` says why.
+> An extension that uses it says so in its manifest, `"lab": {"state": 1, "sm": 1}` (see `lab` (preview) above): its
+> row then tells which module the player still has to switch on.
 
 WuxianKit keeps what is so now in a state tree: cells by dotted path (`ui.window.MailFrame.open`,
 `sm.<extension>.<machine>.phase`), and every change is one record `{seq, t, by, cause?, path, to}` (`gone: true`
-when the cell went away, `note: data` for something that happened). A machine of the game is a few cells under
-`sm.<extension>.<name>`: `run`, `phase` (`waiting`, `running`, `paused`, `done`, `failed`, `cancelled`), `state`,
-`end` `{reason, detail?, result?}`, `beat`, and what it publishes under `pub.<key>`.
+when the cell went away, `note: data` for something that happened; the records of one batch carry `batch`). A
+machine of the game is a few cells under `sm.<extension>.<name>`: `run`, `phase` (`waiting`, `running`, `paused`,
+`done`, `failed`, `cancelled`), `state`, `end` `{reason, detail?, result?}`, `beat`, and what it publishes under
+`pub.<key>`. A new run takes away what the run before left (`end`, every `pub.<key>`) in its first batch.
 
 ```python
 from wuxiankit import Extension, lab
@@ -875,15 +878,32 @@ def arrived(seconds=60):
 ```
 
 - `lab.state.follow(ext, prefixes)` gives a `Mirror`: a read-only copy of those prefixes. It declares the hears
-  `state:<prefix>` (the source `state`: each item's `data` is one record), reads the game once
-  (`lab.state.watch`, `get`, `changes`) and again only when it must: a gap in the records, `lost`, or the game
-  reloaded. A thread ticks it four times a second. `mirror.ready` is False until the first read.
+  `state:<prefix>`, reads the game once (`lab.state.watch`, `get`, `changes`) and again only when it must: a gap
+  in the records, `lost`, or the game reloaded. A thread ticks it four times a second. `mirror.ready` is False
+  until the first read.
+- An item of the source `state` is the record itself with what WuxianKit adds: `{id, source, time, seq, t, by?,
+  cause?, path, to | gone | note, batch?, epoch, prev}`. `epoch` is the UI session; `prev` is the `seq` of the
+  record that hear entry gave before (0 for its first). The mirror goes by them: a `prev` it never saw means
+  records are missing, and it reads `lab.state.changes` before it takes the record, so the copy runs through
+  what it missed in order; another `epoch` is a reload. (When the workshop merged the entry into a wider one,
+  because something else hears above it, `prev` counts that wider entry: the mirror then checks no more often
+  than every few seconds.) A record that nothing follows shows no gap: every renewal of the watch (half a
+  minute) asks once when the tree moved on.
+- An item is small: WuxianKit ends a text at 500 bytes (with `…`) and drops tables deeper than six levels, and
+  an item of more than 1,700 bytes has its texts ended at 120 bytes, then loses its tables altogether, and says
+  `cut: true`. The mirror reads such a cell with `lab.state.get` instead (the record it tells then carries
+  `reread: True`); `mirror.rereads` counts them. Keep what a machine publishes small.
+- An empty Lua table has no kind: over the link it is `[]`, whatever it was meant to be. `{}` and `[]` are the
+  same empty table to the conditions and the executor; do not test `== {}` yourself.
+- The mirror's watch is a lease of its own in the game: `who`, its name there, is `<extension id>.<n>` (give
+  `lab.state.follow(ext, prefixes, who="...")` another to share one on purpose). Hearing the source keeps the
+  branch recorded while the workshop's app for the extension runs in the game; the lease covers the rest.
 - `mirror.get(path)` (the path may go into a table: `sm.act_game.drive.end.reason`), `mirror.snapshot(prefix)`,
   `mirror.on(prefix, fn)` (`fn(record)` for each record), `mirror.when(cond, fn)`, `mirror.wait(cond, timeout)`
   (blocks; `{ok, seq, rec?}` or `{ok: False, timeout: True}`). All of it is answered on this computer.
 - A condition is a leaf `{"path": "...", "eq": value}` (one of `eq`, `ne`, `has`, `among`, `match`, `gt`, `lt`, `near`
-  with `within`, `changed`, `note`) or `{"all": [...]}`, `{"any": [...]}`, `{"none": [...]}` of conditions, the
-  state layer's own language. A path outside the mirror's prefixes is a `ValueError` at once.
+  with `within`, `changed`, `note`) or `{"all": [...]}`, `{"any": [...]}` of conditions, or `{"none": condition}`,
+  the state layer's own language. A path outside the mirror's prefixes is a `ValueError` at once.
 - After a UI reload the game counts anew (`mirror.epoch` changes): every machine in the copy that had not ended
   ends here with `end.reason` `"reload"` before the copy is read again. Do not resume anything across it.
 - `lab.sm.Machine(spec)` is a state machine in this process with the meaning of the game's: states with `enter`,
@@ -892,15 +912,29 @@ def arrived(seconds=60):
   data)`), timers and activities that end with their state, `m.pause()` / `m.resume()` / `m.cancel()`,
   `m.done(result)` / `m.fail(reason, detail)` with the game's reasons (`lab.REASONS`). Its cells are in `m.tree`,
   never in the game's tree; give it `source=mirror` and its conditions read the game. What it tells the game goes
-  through `lab.Game(ext.call).post(machine, run, event, data)` (`lab.sm.post`), the one way down.
+  through `lab.Game.of(ext).post(machine, run, event, data)` (`lab.sm.post`), the one way down.
+- `lab.Game.of(ext)` has the game's capabilities one method each, answering as the game does: `get(path)` is
+  `{value, seq}` or `{none: true, seq}`, `get(prefix=...)` is `{tree, seq}` (`cell(path)` and `branch(prefix)`
+  give the value and the tree alone); `pause`, `cancel` and `post` answer `{run, phase}`; `resume` is a proposal
+  the player confirms. `wait(cond, timeout)` and `wait_end(machine, run, timeout)` are the game's own waits seen
+  through to their end: WuxianKit tells a wait's end (the bus event `kit.state.waited`) only to someone who
+  listens for it, and a local extension hears no bus event, so here they ask the game again every half second;
+  with a `Client` (`lab.Game.of(client)`) they listen first and ask then. A UI reload ends the game's waits
+  without a word: `{ok: False, reload: True}`. Where a mirror follows the cells anyway, its own `wait` and
+  `machine(name).wait_end()` ask nothing at all.
 - `lab.sm.Executor(mirror, "act_game.drive", keys=fn, pulse=fn, release=fn)` aligns something that acts with what
   a machine publishes, by state and not by events: `keys(held)` when `pub.keys` changes while it runs, `pulse(p)`
-  for a `pub.pulse.n` not seen yet, `release(why)` when `keys` is empty, the machine no longer runs, its `beat`
-  stood still for 3 seconds (the link may be gone) or the game reloaded. It only calls your functions.
-- In `tests/`, `lab.FakeGame(t)` (with `t = ExtensionTest(ext)`) is the game: `game.set(path, value)`,
-  `game.machine("act_game.drive", run=1, phase="running", pub={"keys": {"W": True}})`, `game.reload()`,
-  `game.lose(n)`; `game.take(main.drive)` ends the mirror's thread and puts it on the game's fake clock, and
-  `game.advance(seconds)` moves that clock and ticks it. `help(lab)` has the rest.
+  for a `pub.pulse.n` not seen yet in this run, `release(why)` when `keys` is empty (`{}`, `[]` or no cell), the
+  machine no longer runs, its `beat` stood still for 3 seconds (the link may be gone) or the game reloaded. It
+  only calls your functions. A run's records come one after another (`phase` before `pub.*` before `run`): what
+  the last run published is not pressed in between, and the first pulse of a new run is a new one though it
+  reads like the last run's. A pulse that a whole read of the game brought is never fired: nobody knows how old
+  it is. A machine that holds keys must declare a `beat` well under those 3 seconds.
+- In `tests/`, `lab.FakeGame(t)` (with `t = ExtensionTest(ext)`) is the game, and answers and sends as WuxianKit
+  does: `game.set(path, value)`, `game.begin("act_game.drive", "walking", beat=True, pub={"keys": {"W": True}})`
+  and `game.finish("act_game.drive", "done")` (a run's first and last batch), `game.machine(...)` (any cells),
+  `game.reload()`, `game.lose(n)`; `game.take(main.drive)` ends the mirror's thread and puts it on the game's fake
+  clock, and `game.advance(seconds)` moves that clock and ticks it. `help(lab)` has the rest.
 
 ## Other languages: the protocol
 
@@ -924,8 +958,9 @@ Workshop to extension:
   - hear: `{entry, when?}`, at most 16: what the extension hears (see Hearing). `entry` as a reaction's `hear`
     (`bus:<id>_game.<topic>`, `game:combat.start`, `voice:said`), `when` as a reaction's. None: leave `hears` out.
 - notification `heard {entry, item}`: an item the extension hears, while it runs. `entry` is the one it declared;
-  `item` is what a reaction gets (`{source, kind, topic?, data, time}`). At most 600 a minute; more are dropped and
-  counted. No answer.
+  `item` is what a reaction gets (`{source, kind, topic?, data, time}`; of the state tree's source, a preview, the
+  record's own fields beside `source`: `{source, path, seq, to | gone | note, epoch, prev, ...}`). At most 600 a
+  minute; more are dropped and counted. No answer.
 - `call {name, args, caller, deadline_ms}` -> the result (any JSON), or an error. Check the arguments against `args`
   as described in Capabilities.
   - `caller`: `{by: "agent" | "extension" | "workshop" | "player", id?, app?, chain?}`. `agent`: a tool call.

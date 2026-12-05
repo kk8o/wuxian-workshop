@@ -51,17 +51,22 @@ carry batch). What is here:
 
 Time is a Clock (time.monotonic()); every class takes clock=, and FakeClock makes tests exact and fast.
 
-What it asks of the game (the names with PREFIX in front):
-  state.watch {prefixes, seconds} -> {seq, epoch?} or the seq alone: keeps those prefixes recorded
-  state.get {prefix} -> the branch as nested tables (nothing there: null); {path} -> the cell's value
+What it asks of the game (the names with PREFIX in front; WuxianKit's Core/State/Out.lua and Machine.lua answer):
+  state.watch {prefixes, seconds, who} -> {seq, epoch}: keeps those prefixes recorded, a lease of this reader's own
+  state.get {prefix} -> {tree, seq}: the branch as nested tables; {path} -> {value, seq}, or {none: true, seq}
   state.changes {since, prefixes, epoch?} -> {seq, epoch, items: [record], lost?, reset?}
-  sm.list, sm.status, sm.pause, sm.cancel, sm.resume, sm.wait, sm.post (Game: one method each)
+  state.wait, sm.list, sm.status, sm.pause, sm.cancel, sm.resume, sm.wait, sm.post (Game: one method each)
+An item heard from the source `state` is the record itself with what the core adds: {id, source, time, seq, t, by?,
+cause?, path, to | gone | note, batch?, epoch, prev, cut?}; epoch is the UI session, prev the seq of the record that
+hear entry gave before (0: its first). An empty Lua table comes over the link as [] whatever it was meant to be: here
+{} and [] are the same empty table.
 """
 from __future__ import annotations
 
 import collections
 import copy
 import heapq
+import os
 import inspect
 import itertools
 import json
@@ -74,14 +79,15 @@ import types
 import weakref
 from typing import Any, Callable, Iterable, Optional
 
-__all__ = ["PREFIX", "STATE_SOURCE", "STATE_EVENT", "REASONS", "PHASES", "ACTIVE", "FINAL", "MISSING", "NONE", "cap",
-           "Clock", "FakeClock", "Cond", "Store", "Tree", "Mirror", "Game", "MachineView", "Machine", "MachineError",
-           "Event", "Executor", "FakeGame", "GameDown", "Ticker", "Pump", "follow", "hear_entries", "wait", "wait_for",
-           "state", "sm"]
+__all__ = ["PREFIX", "STATE_SOURCE", "STATE_EVENT", "WAITED_EVENT", "REASONS", "PHASES", "ACTIVE", "FINAL", "MISSING",
+           "NONE", "cap", "Clock", "FakeClock", "Cond", "Store", "Tree", "Mirror", "Game", "MachineView", "Machine",
+           "MachineError", "Event", "Executor", "FakeGame", "GameDown", "GameRefused", "Ticker", "Pump", "follow",
+           "hear_entries", "wait", "wait_for", "may_be_cut", "item_as_sent", "value_in", "tree_in", "state", "sm"]
 
 PREFIX = "lab"                           # the capabilities' first part in the preview: lab.state.get; "kit" at 0.11
 STATE_SOURCE = "state"                   # WuxianKit's source of records: the hear entry state:<path prefix>
 STATE_EVENT = "kit.state"                # the bus event of records, for those who read Client.events
+WAITED_EVENT = "kit.state.waited"        # the bus event that ends a wait the game keeps (state.wait, sm.wait)
 REASONS = ("done", "blocked", "lost", "manual", "preempted", "halted", "timeout", "cancelled", "declined", "expired",
            "replaced", "reload", "error")       # why a machine ended: end.reason; its own words go in end.detail
 ACTIVE = ("waiting", "running", "paused")
@@ -100,6 +106,16 @@ TICK = 0.25                              # seconds between two ticks of follow()
 ASK_WAIT = 20.0                          # seconds follow() lets one ext.call of the state layer take
 EVENT_BYTES = 6000                       # the most one kit.state event carries; more: {epoch, seq, more: true}
 READS = 3                                # times a whole read is tried while the game's records overflow under it
+WHO_BYTES = 40                           # the longest name a reader gives itself (state.watch's who)
+ITEM_TEXT = 500                          # bytes the core leaves of a text in an item heard ("…" where it cut one)
+ITEM_TEXT_SHORT = 120                    # ... in an item it had to make small (cut = true)
+ITEM_BYTES = 1700                        # the most one item heard is on the wire; larger ones are made small
+ITEM_DEPTH = 5                           # tables inside one another a heard record's value keeps (deeper ones go)
+CUT_MARK = "…"                           # what the core ends a text with that it cut
+WAIT_DEFAULT, WAIT_MOST = 10.0, 120.0    # seconds the game waits when none are given, and at most
+WAIT_POLL = 0.5                          # seconds between two looks of a wait that cannot hear its end
+WAIT_GRACE = 3.0                         # seconds after a wait's own time that its event may still be on its way
+WAIT_PAGE = 5.0                          # seconds one read of the events waits (a reload shows between two reads)
 
 
 def cap(name: str) -> str:
@@ -197,6 +213,13 @@ def under(path: str, prefix: str) -> bool:
     return path == prefix or path.startswith(prefix + ".")
 
 
+def machine_cell(path: str) -> bool:
+    """whether path is one of a machine's cells: sm.<ext>.<name>.phase (MACHINE_CELLS), sm.<ext>.<name>.pub.<key>"""
+    parts = path.split(".")
+    return parts[0] == "sm" and ((len(parts) == 4 and parts[3] in MACHINE_CELLS)
+                                 or (len(parts) == 5 and parts[3] == "pub"))
+
+
 def pick(value, parts: Iterable[str]):
     """the value at parts inside value (a digit steps into a list, 1 the first), or MISSING"""
     for part in parts:
@@ -260,9 +283,14 @@ def _whole(v) -> Optional[int]:
     return int(v)
 
 
+ENVELOPE = ("id", "source", "time", "epoch", "prev")    # what the core adds to a record when an app hears it as an item
+
+
 def record_of(item) -> tuple:
-    """(record, epoch, prev) of what a feed brought: a record itself, or an item heard from the source `state` whose
-    data is the record; epoch and prev when the item or the record names them. (None, None, None): it is neither"""
+    """(record, epoch, prev) of what a feed brought: a record itself, or an item heard from the source `state`, which
+    is the record with the core's own fields beside it (ENVELOPE: they are left out of the record; cut stays, it says
+    the value is not whole). A record inside the item's data is read too. epoch and prev when the item or the record
+    names them. (None, None, None): it is neither"""
     if not isinstance(item, dict):
         return None, None, None
     rec = item
@@ -273,17 +301,90 @@ def record_of(item) -> tuple:
     seq = _whole(rec.get("seq"))
     if seq is None or not isinstance(rec.get("path"), str) or not rec["path"]:
         return None, None, None
-    if type(rec["seq"]) is not int:
-        rec = dict(rec, seq=seq)
-    return rec, rec.get("epoch", item.get("epoch")), _whole(rec.get("prev", item.get("prev")))
+    epoch, prev = rec.get("epoch", item.get("epoch")), _whole(rec.get("prev", item.get("prev")))
+    if type(rec["seq"]) is not int or any(k in rec for k in ENVELOPE):
+        rec = {k: v for k, v in rec.items() if k not in ENVELOPE}
+        rec["seq"] = seq
+    return rec, epoch, prev
+
+
+def _cut_in(value, depth: int = 1) -> bool:
+    if isinstance(value, str):                           # (cut at a whole character: a few bytes short of 500, then "…")
+        if value == "<table>":
+            return True
+        return value.endswith(CUT_MARK) and ITEM_TEXT - 4 <= len(value[:-1].encode("utf-8")) <= ITEM_TEXT
+    if isinstance(value, dict):
+        return depth >= ITEM_DEPTH or any(_cut_in(v, depth + 1) for v in value.values())
+    if isinstance(value, list):
+        return depth >= ITEM_DEPTH or any(_cut_in(v, depth + 1) for v in value)
+    return False
+
+
+def may_be_cut(rec: dict) -> bool:
+    """whether a record that came as an item may not carry its whole value: the core says so (cut: an item of more
+    than 1,700 bytes had its texts ended at 120 bytes and, still too large, lost its tables), or it shows what the
+    core does to any item: a text of 500 bytes that ends in "…", tables as deep as it lets them be, a table an
+    older WoWBridge wrote as "<table>". What state.get answers is whole"""
+    if rec.get("cut"):
+        return True
+    return _cut_in(rec.get("to")) or _cut_in(rec.get("note"))
+
+
+def _cut_text(text: str, most: int) -> str:
+    raw = text.encode("utf-8")
+    return text if len(raw) <= most else raw[:most].decode("utf-8", "ignore") + CUT_MARK
+
+
+def _small(value, depth: int, text: int):
+    """a value as the core copies it into an item: texts of at most `text` bytes, tables six levels deep"""
+    if isinstance(value, str):
+        return _cut_text(value, text)
+    if isinstance(value, dict):
+        if depth > ITEM_DEPTH + 1:
+            return None
+        return {k: s for k, s in ((k, _small(v, depth + 1, text)) for k, v in value.items()) if s is not None}
+    if isinstance(value, list):
+        if depth > ITEM_DEPTH + 1:
+            return None
+        return [s for s in (_small(v, depth + 1, text) for v in value) if s is not None]
+    return value
+
+
+def item_as_sent(item: dict) -> dict:
+    """an item as WuxianKit's core lets it go to an app (Digest.lua's Small and Fit): its texts end at 500 bytes;
+    one of more than 1,700 bytes on the wire has them end at 120, then loses the tables in it, and says cut = true"""
+    def size(v):
+        return len(json.dumps(v, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    out = _small(item, 1, ITEM_TEXT)
+    if size(out) <= ITEM_BYTES:
+        return out
+    out = _small(item, 1, ITEM_TEXT_SHORT)
+    if size(out) > ITEM_BYTES - 12:
+        out = {k: v for k, v in out.items() if not isinstance(v, (dict, list))}
+    out["cut"] = True
+    return out
+
+
+def value_in(answer, default=None):
+    """a cell's value out of what state.get {path} answered ({value, seq}; {none: true, seq}: default)"""
+    if not isinstance(answer, dict) or answer.get("none") or "value" not in answer or answer["value"] is None:
+        return default
+    return answer["value"]
+
+
+def tree_in(answer):
+    """the branch out of what state.get {prefix} answered ({tree, seq}), as it came: nested tables, the value of a
+    cell when the prefix names one, [] for a branch with nothing in it (an empty Lua table), None when there is no
+    tree in the answer"""
+    return answer.get("tree") if isinstance(answer, dict) else None
 
 
 # ---- conditions ------------------------------------------------------------------------------------------------------
 
 JUDGES = ("eq", "ne", "has", "among", "match", "gt", "lt", "near", "changed", "note")
 COND_HINT = ('a condition is a leaf {"path": "sm.act.drive.phase", "eq": "running"} (one of eq, ne, has, among, match, '
-             'gt, lt, near with within, changed, note), or {"all": [...]}, {"any": [...]}, {"none": [...]} of '
-             'conditions')
+             'gt, lt, near with within, changed, note), or {"all": [...]}, {"any": [...]} of conditions, or '
+             '{"none": condition}')
 
 
 class _Leaf:
@@ -329,9 +430,11 @@ class Cond:
         changed      True: a write came to this cell (or below it, or changed this field of it) since the wait began
         note         True, or a table matched as match: a note came to this cell since the wait began
 
-    and {"all": [...]}, {"any": [...]}, {"none": [...]} join conditions. The path may go on into a cell whose value
-    is a table (sm.act.drive.end.reason). holds(get) judges it now: get(path) gives the value or MISSING (a nested
-    dict will do); changed and note need the latches of a wait (begin(), saw(...)), which Store.when and wait keep"""
+    and {"all": [...]}, {"any": [...]} join conditions, {"none": cond} holds while cond does not (a list: while none
+    of them does). The path may go on into a cell whose value is a table (sm.act.drive.end.reason). holds(get)
+    judges it now: get(path) gives the value or MISSING (a nested dict will do); changed and note need the latches
+    of a wait (begin(), saw(...)), which Store.when and wait keep. Cond.wire(spec): the same condition as the game's
+    capabilities take it (state.wait's until and fail)"""
 
     def __init__(self, spec):
         if isinstance(spec, Cond):
@@ -366,6 +469,9 @@ class Cond:
                 raise ValueError(f"{where}: {group} stands alone in its object (it has "
                                  f"{', '.join(sorted(map(str, spec)))}): {COND_HINT}")
             kids = spec[group]
+            if group == "none" and (isinstance(kids, dict) or (isinstance(kids, (list, tuple)) and len(kids) == 2
+                                                               and isinstance(kids[0], str))):
+                kids = [kids]                            # one condition, as the game writes it
             if not isinstance(kids, (list, tuple)) or not kids:
                 raise ValueError(f"{where}: {group} is a list of one condition or more: {COND_HINT}")
             return (group, tuple(self._build(k, f"{where}.{group}[{i}]") for i, k in enumerate(kids)))
@@ -406,6 +512,25 @@ class Cond:
             arg = list(arg)
         self._leaves.append(_Leaf(path, parts, op, arg, within))
         return ("leaf", len(self._leaves) - 1)
+
+    @classmethod
+    def wire(cls, spec):
+        """a condition as the game's capabilities take it (JSON): every leaf {"path": ..., <test>: ...}, none with
+        the one condition it denies. ValueError when it is none"""
+        cond = cls.of(spec)
+
+        def out(node):
+            if node[0] == "leaf":
+                leaf = cond._leaves[node[1]]
+                test = {"path": leaf.path, leaf.op: leaf.arg}
+                if leaf.op == "near":
+                    test["within"] = leaf.within
+                return test
+            kids = [out(k) for k in node[1]]
+            if node[0] == "none":
+                return {"none": kids[0] if len(kids) == 1 else {"any": kids}}
+            return {node[0]: kids}
+        return out(cond._root)
 
     def touches(self, path: str) -> bool:
         """whether a record on path can change what this condition says"""
@@ -511,6 +636,7 @@ class Store:
         self._cv = threading.Condition(self._lock)
         self._root: dict = {}
         self._seqs: dict = {}                            # cell path -> the seq of the last write to it
+        self._marks: dict = {}                           # cell path -> the batch of that write (batch_of)
         self._floor = 0                                  # writes up to this seq are in the tree already
         self.seq = 0                                     # the newest record's seq
         self.ready = True
@@ -551,6 +677,12 @@ class Store:
         """the seq of the last record that wrote the cell path; None when no record of it was seen"""
         with self._lock:
             return self._seqs.get(path)
+
+    def batch_of(self, path: str) -> Optional[int]:
+        """the batch of the last record that wrote the cell path (the seq of the batch's first record; of a single
+        write its own seq): two cells with the same one were written together. None when no record of it was seen"""
+        with self._lock:
+            return self._marks.get(path)
 
     def records(self, prefix: Optional[str] = None, since: int = 0) -> list:
         """the records kept (the last RING) at or below prefix with a seq above since, oldest first"""
@@ -697,7 +829,7 @@ class Store:
         path, seq = rec["path"], rec["seq"]
         parts = tuple(path.split("."))
         note = "note" in rec
-        if not note and seq <= self._seqs.get(path, self._floor):
+        if not note and seq <= self._seqs.get(path, self._floor_at(path)):
             return False
         before = pick(self._root, parts)
         if note:
@@ -710,11 +842,16 @@ class Store:
             self._put(parts, clone(after))
         if not note:
             self._seqs[path] = seq
+            self._marks[path] = _whole(rec.get("batch")) or seq
         if seq > self.seq:
             self.seq = seq
         self._keep(rec)
         self._notify(rec, before, after)
         return True
+
+    def _floor_at(self, path: str) -> int:
+        """the seq up to which the writes of the cell path are in the tree without their records"""
+        return self._floor
 
     def _notify(self, rec: dict, before, after) -> None:
         path = rec["path"]
@@ -846,7 +983,7 @@ class Tree(Store):
         """a new session, as after the game's reload: nothing in the tree, seq from 1 again, another epoch. No
         record tells of it"""
         with self._lock:
-            self._root, self._seqs, self._floor, self.seq, self._evicted = {}, {}, 0, 0, 0
+            self._root, self._seqs, self._marks, self._floor, self.seq, self._evicted = {}, {}, {}, 0, 0, 0
             self._ring.clear()
             self.epoch = self.epoch + 1 if epoch is None else epoch
 
@@ -855,52 +992,200 @@ class Tree(Store):
 
 class Game:
     """the state layer's capabilities, one method each: the one place their names are made (PREFIX). call(name, args)
-    is whatever reaches the game: ext.call, Client.call. Each returns the capability's answer as it came"""
+    is whatever reaches the game: ext.call, Client.call. Each returns the capability's answer as it came; wait and
+    wait_end see a wait of the game's through to its end.
 
-    def __init__(self, call: Callable[[str, dict], Any]):
-        self.call = call
+    events(topics, since, wait) -> {events, next, session?}: Client.events, the way the bus event kit.state.waited is
+    read (Game.of(client) gives it). WuxianKit sends that event only while someone listens for it, so a wait listens
+    first and asks then. Without events (a local extension's process hears no bus event) a wait asks again every
+    WAIT_POLL seconds how things are. clock, sleep: a test's"""
+
+    def __init__(self, call: Callable[[str, dict], Any], events: Optional[Callable[..., dict]] = None, *,
+                 clock: Optional[Clock] = None, sleep: Optional[Callable[[float], Any]] = None):
+        self.call, self.events = call, events
+        self.clock = clock or Clock()
+        self._sleep = sleep or time.sleep
+
+    @classmethod
+    def of(cls, peer, **options) -> "Game":
+        """the Game of an Extension (asked with ext.call) or of a Client (Client.call; its events end the waits)"""
+        if isinstance(peer, Game):
+            return peer
+        if not callable(getattr(peer, "call", None)):
+            raise TypeError("Game.of: peer is an Extension or a Client (something with call(name, args))")
+        if callable(getattr(peer, "events", None)):
+            return cls(lambda name, args: peer.call(name, args),
+                       lambda topics, since, wait: peer.events(topics, since=since, wait=wait), **options)
+        if callable(getattr(peer, "on", None)):
+            return cls(lambda name, args: peer.call(name, args, timeout=ASK_WAIT), **options)
+        return cls(lambda name, args: peer.call(name, args), **options)
 
     def _ask(self, name: str, **args):
         return self.call(cap(name), {k: v for k, v in args.items() if v is not None})
 
     def get(self, path: Optional[str] = None, *, prefix: Optional[str] = None, depth: Optional[int] = None):
-        """a cell's value ({path}) or a branch ({prefix, depth?})"""
+        """state.get as it answers: of a cell ({path}) {value, seq}, or {none: true, seq} when it has no value; of a
+        branch ({prefix, depth?}; "": the whole tree) {tree, seq}. seq: where state.changes goes on from. cell() and
+        branch() give the value and the tree alone"""
         return self._ask("state.get", path=path, prefix=prefix, depth=depth)
+
+    def cell(self, path: str, default=None):
+        """a cell's value now (default when it has none)"""
+        return value_in(self.get(path), default)
+
+    def branch(self, prefix: str = "", depth: Optional[int] = None) -> dict:
+        """the cells at and under prefix now as nested dicts ({}: nothing there)"""
+        tree = tree_in(self.get(prefix=prefix, depth=depth))
+        return tree if isinstance(tree, dict) else {}
 
     def changes(self, since: Optional[int] = None, prefixes: Optional[Iterable[str]] = None,
                 epoch=None) -> dict:
+        """{seq, epoch, items, lost?, reset?}: the records after since at or under prefixes (lost: how many more
+        changed and are not kept; reset: since or epoch was of another UI session, these are from 0)"""
         return self._ask("state.changes", since=since, prefixes=list(prefixes) if prefixes else None, epoch=epoch)
 
-    def watch(self, prefixes: Iterable[str], seconds: float):
-        return self._ask("state.watch", prefixes=list(prefixes), seconds=seconds)
+    def watch(self, prefixes: Iterable[str], seconds: Optional[float] = None, who: Optional[str] = None):
+        """{seq, epoch}: the prefixes stay recorded for seconds (120 when not given, 600 at most, 0: no longer). who:
+        this reader's own name (letters, digits, _ . : -, 40 bytes), the same each time: its lease is its own then;
+        without one every reader that comes through 无限工坊 shares one lease, and giving it back takes it from all"""
+        return self._ask("state.watch", prefixes=list(prefixes), seconds=seconds, who=who)
 
-    def wait(self, until, timeout: Optional[float] = None, since: Optional[int] = None, fail=None):
-        """the game's own wait (its answer, or {wait, seq} and later the event kit.state.waited); a Mirror's wait
-        asks nothing"""
-        return self._ask("state.wait", until=until, timeout=timeout, since=since, fail=fail)
+    def wait(self, until, timeout: Optional[float] = None, since: Optional[int] = None, fail=None,
+             who: Optional[str] = None, *, block: bool = True):
+        """the game's own wait for a condition (state.wait), seen through to its end: {ok: True, seq, rec?, lost?}
+        it holds (rec: the record that made it; lost: records after since were not kept, judged as things are);
+        {ok: False, seq, timeout: True} after timeout seconds (10 when not given; the game waits 120 at most, a
+        longer one is asked again); {ok: False, seq, rec?} when fail held first; {ok: False, reload: True} when the
+        game reloaded its UI (that ends its waits without a word). since: a seq read before acting, the records
+        after it count too. A condition that does not read is the call's error, in the game's words.
+        block=False: the capability's answer as it came: the same when it ended as it was asked, else {wait, seq}
+        and its end is the bus event kit.state.waited {wait, ok, seq, epoch, ...}, which is sent only while someone
+        listens for it. (A Mirror's wait asks nothing of the game: use it where the cells are followed anyway)"""
+        args = dict(until=Cond.wire(until), since=since, fail=None if fail is None else Cond.wire(fail), who=who)
+        if not block:
+            return self._ask("state.wait", timeout=timeout, **args)
+        return self._through("state.wait", args, timeout)
 
     def machines(self):
+        """[{machine, title, doc, args, start?, beat?, accepts, states, run?, phase?, state?, reason?, detail?}]"""
         return self._ask("sm.list")
 
     def status(self, machine: str):
+        """{machine, seq, run?, phase?, state?, end?, waiting?, parent?, beat?, pub?}: its cells now"""
         return self._ask("sm.status", machine=machine)
 
-    def pause(self, machine: str):
-        return self._ask("sm.pause", machine=machine)
+    def pause(self, machine: str, run: Optional[int] = None):
+        """at once: {run, phase}. An error when it does not run (or run is not its current run)"""
+        return self._ask("sm.pause", machine=machine, run=run)
 
-    def cancel(self, machine: str):
-        return self._ask("sm.cancel", machine=machine)
+    def cancel(self, machine: str, run: Optional[int] = None):
+        """at once: {run, phase}"""
+        return self._ask("sm.cancel", machine=machine, run=run)
 
-    def resume(self, machine: str):
-        """(a Do capability: it answers with a proposal the player confirms)"""
-        return self._ask("sm.resume", machine=machine)
+    def resume(self, machine: str, run: Optional[int] = None):
+        """(a Change capability: it answers with a proposal the player confirms; its step answers {run, phase})"""
+        return self._ask("sm.resume", machine=machine, run=run)
 
-    def wait_end(self, machine: str, run: Optional[int] = None, timeout: Optional[float] = None):
-        return self._ask("sm.wait", machine=machine, run=run, timeout=timeout)
+    def wait_end(self, machine: str, run: Optional[int] = None, timeout: Optional[float] = None, *,
+                 block: bool = True):
+        """waits for a machine's run to end (sm.wait; run not given: its current run), seen through to its end:
+        {ok: True, machine, run, phase, reason, detail?, result?} (a run that another took the place of ended
+        cancelled, replaced); {ok: False, machine, run, timeout: True} after timeout seconds (10 when not given);
+        {ok: False, reload: True} when the game reloaded its UI. A machine that has not run, a run that is over and
+        not kept: the call's error. block=False: the capability's answer as it came ({ended: true, ...} at once, else
+        {wait, seq} and the bus event kit.state.waited)"""
+        if not block:
+            return self._ask("sm.wait", machine=machine, run=run, timeout=timeout)
+        if run is None:                                  # (the run it is about is the one of this moment)
+            status = self.status(machine)
+            run = _whole(status.get("run")) if isinstance(status, dict) else None
+        return self._through("sm.wait", dict(machine=machine, run=run), timeout)
 
     def post(self, machine: str, run: int, event: str, data=None):
-        """an event into a machine's mailbox in the game: the one way down (what this computer reports back)"""
+        """an event into a machine's mailbox in the game: the one way down (what this computer reports back):
+        {run, phase}. Only halted and what the machine accepts; an error when run is not its current run"""
         return self._ask("sm.post", machine=machine, run=run, event=event, data=data)
+
+    # ---- a wait seen through
+
+    @staticmethod
+    def _pending(answer) -> bool:
+        return isinstance(answer, dict) and "wait" in answer and "ok" not in answer and "ended" not in answer
+
+    @staticmethod
+    def _ended(answer) -> dict:
+        """a wait's end as wait and wait_end give it: the answer of one that ended as it was asked, or the event's
+        data"""
+        if not isinstance(answer, dict):
+            return {"ok": False, "answer": answer}
+        out = {k: v for k, v in answer.items() if k not in ("wait", "ended")}
+        out["ok"] = bool(answer.get("ok", answer.get("ended")))
+        return out
+
+    def _epoch_at(self, seq) -> Any:
+        """the UI session a wait was begun in (its answer names none): what state.changes says right after it"""
+        try:
+            return _epoch_in(self._ask("state.changes", since=seq))
+        except Exception:
+            return None
+
+    def _through(self, name: str, args: dict, timeout: Optional[float]) -> dict:
+        total = WAIT_DEFAULT if timeout is None else max(0.0, float(timeout))
+        deadline = self.clock.now() + total
+        cursor = session = None
+        if self.events is not None:                      # listening comes first: the end is sent to one who listens
+            try:
+                page = self.events(WAITED_EVENT, -1, 0)
+                cursor, session = page.get("next"), page.get("session")
+            except Exception as e:
+                _say(f"{WAITED_EVENT} cannot be heard ({type(e).__name__}: {e}): the wait asks again and again")
+        since = args.get("since")
+        while True:
+            left = max(0.0, deadline - self.clock.now())
+            hears = cursor is not None
+            answer = self._ask(name, **dict(args, since=since, timeout=min(left, WAIT_MOST) if hears else 0))
+            if not self._pending(answer):
+                return self._ended(answer)
+            seq = _seq_in(answer)
+            if since is None and "until" in args:
+                since = seq                              # what comes between two asks counts with the next one
+            if left <= 0:
+                return {"ok": False, "seq": seq, "timeout": True}
+            if not hears:
+                self._sleep(min(WAIT_POLL, left))
+                continue
+            epoch, wait_id = self._epoch_at(seq), _whole(answer.get("wait"))
+            end, got = self.clock.now() + min(left, WAIT_MOST) + WAIT_GRACE, None
+            while got is None and self.clock.now() < end:
+                page = self.events(WAITED_EVENT, cursor, max(0.0, min(end - self.clock.now(), WAIT_PAGE)))
+                cursor = page.get("next", cursor)
+                if session is not None and page.get("session") not in (None, session):
+                    return {"ok": False, "seq": seq, "reload": True}
+                for ev in page.get("events") or ():
+                    data = ev.get("data") if isinstance(ev, dict) else None
+                    if not isinstance(data, dict):
+                        continue
+                    if epoch is not None and data.get("epoch") not in (None, epoch):
+                        return {"ok": False, "seq": seq, "reload": True, "epoch": data["epoch"]}
+                    if _whole(data.get("wait")) == wait_id:
+                        got = data
+                        break
+            if got is None:                              # its end did not come (lost on the way): asked how it is
+                continue
+            if got.get("timeout") and deadline - self.clock.now() > 0.05:
+                continue                                 # the game's longest wait is over, this one is not
+            return self._ended(got)
+
+
+WHO = re.compile(r"[A-Za-z0-9_.:-]+\Z")
+_MIRRORS = itertools.count(1)
+
+
+def who_name(who) -> str:
+    """a reader's name as state.watch takes it (who); ValueError when it is none"""
+    if not isinstance(who, str) or not WHO.match(who) or len(who) > WHO_BYTES:
+        raise ValueError(f"who {who!r}: a name of letters, digits, _ . : - of at most {WHO_BYTES} bytes")
+    return who
 
 
 def _seq_in(answer) -> Optional[int]:
@@ -928,23 +1213,36 @@ class Mirror(Store):
                          renewal, the check of gaps that may be none, the on_tick functions
     call(name, args): what asks the game (ext.call); without one it is a copy fed by hand, nothing is ever read.
 
-    Gaps. A seq counts the whole tree, so the records of some prefixes skip numbers by nature. A record whose `prev`
-    (the seq of the record the game sent before it on this feed) was never seen here is a gap for sure: the mirror
-    reads at once. Without prev a jump may be a gap: the mirror asks state.changes, at most every `verify` seconds
-    (longer, up to verify_max, while it keeps finding nothing). more, lost, another epoch: read at once.
+    Gaps. A seq counts the whole tree, so the records of some prefixes skip numbers by nature. An item heard from the
+    source `state` says what came before it: prev, the seq of the record its hear entry gave before (0: its first).
+    A prev that was never seen here is a gap for sure: the mirror reads state.changes before it takes the record, so
+    the copy goes through what it missed in order. That is exact while the game counts by this mirror's own entry;
+    when the workshop merged it into a wider one (another listener hears above it) prev may name a record of a cell
+    this mirror does not copy: such a read finds nothing, and the next ones come no more often than `verify`
+    seconds (up to verify_max while they keep finding nothing). A feed that names no prev (the bus event kit.state,
+    records fed by hand): a jump may be a gap, checked the same sparing way. more, lost, another epoch: read at
+    once. What nothing follows cannot show as a gap: each renewal of the watch asks once when the tree moved on.
+
+    A record whose value may not be whole (the core ends an item's long texts with "…", drops its deep tables, and
+    says cut = true of an item it had to make small: may_be_cut) is not taken as it came: the cell is read with
+    state.get, the record carries that value and reread: True. Notes are told as they came.
 
     The game reloaded (epoch changed): every machine in the copy that had not ended ends here, phase failed, end
     {reason: "reload"} (records with reload: true), then the copy is read anew (records with resync: true for what
     differs; so after any whole read) and on_sync gets {reload: True, ended: [names]}.
 
     ready: the first read is done; stale: the last read failed (error says why; tick tries again); epoch; seq.
-    lease: seconds each state.watch asks for (renewed at half; 0: only around a whole read). usable: fn() -> whether
-    the game can be asked at all now (follow(): the extension has answered initialize); while it says no, nothing is
-    asked and nothing counts as failed"""
+    lease: seconds each state.watch asks for (renewed at half; 0: only around a whole read). who: the name its
+    watch goes by in the game, so that the lease is this mirror's own (letters, digits, _ . : -, at most 40 bytes;
+    when not given "mirror.<process id>.<n>", and follow() gives "<extension id>.<n>"): pass one of your own to
+    share a lease on purpose, or to keep it over a restart. The lease is not given back when the mirror closes: it
+    runs out. usable: fn() -> whether the game can be asked at all now (follow(): the extension has answered
+    initialize); while it says no, nothing is asked and nothing counts as failed"""
 
     def __init__(self, prefixes: Iterable[str], call: Optional[Callable[[str, dict], Any]] = None, *,
                  clock: Optional[Clock] = None, lease: float = LEASE, verify: float = VERIFY,
-                 verify_max: float = VERIFY_MAX, keep: int = RING, usable: Optional[Callable[[], bool]] = None):
+                 verify_max: float = VERIFY_MAX, keep: int = RING, usable: Optional[Callable[[], bool]] = None,
+                 who: Optional[str] = None):
         super().__init__(clock=clock, keep=keep)
         if isinstance(prefixes, str):
             prefixes = [prefixes]
@@ -958,6 +1256,7 @@ class Mirror(Store):
         self.prefixes = tuple(p for p in wanted if not any(p != q and under(p, q) for q in wanted))
         self.game = Game(call) if call is not None else None
         self.usable = usable
+        self.who = who_name(who) if who is not None else who_name(f"mirror.{os.getpid()}.{next(_MIRRORS)}")
         self.lease = max(0.0, float(lease or 0))
         self.verify, self.verify_max = max(0.0, float(verify)), max(float(verify), float(verify_max))
         self.epoch = None
@@ -966,6 +1265,7 @@ class Mirror(Store):
         self.error: Optional[str] = None
         self.gaps = 0                                    # jumps and gaps seen
         self.reads = 0                                   # whole reads done
+        self.rereads = 0                                 # cells read because their record's value was not whole
         self.ticker: Optional["Ticker"] = None           # follow() sets them
         self.pump: Optional["Pump"] = None
         self._sync = threading.Lock()                    # one read of the game at a time
@@ -973,6 +1273,9 @@ class Mirror(Store):
         self._seen: dict = {}                            # seq -> (path, t) of the records fed
         self._seen_order: collections.deque = collections.deque()
         self._sure = 0                                   # every record up to this seq is here
+        self._floors: dict = {}                          # prefix -> the seq its branch was read at (a whole read)
+        self._alarms = 0                                 # reads for a gap by prev, in a row, that found nothing
+        self._alarmed: Optional[int] = None              # the next read is for such a gap: before this seq
         self._doubt = False                              # a jump that may be a gap
         self._verify_at = 0.0
         self._verify_wait = self.verify
@@ -989,6 +1292,12 @@ class Mirror(Store):
     def _mine(self, path: str) -> bool:
         return any(under(path, p) or under(p, path) for p in self.prefixes)
 
+    def _floor_at(self, path: str) -> int:
+        for prefix, seq in self._floors.items():
+            if under(path, prefix) or under(prefix, path):
+                return seq
+        return self._floor
+
     def use_clock(self, clock: Clock) -> None:
         """another clock (a test's FakeClock): what was due by the old one is due now"""
         with self._lock:
@@ -999,7 +1308,8 @@ class Mirror(Store):
 
     def feed(self, item, *, epoch=None, prev: Optional[int] = None) -> bool:
         """one record or heard item; True when it changed the copy or was a note (False: not a record, another
-        prefix, here already, or older than what is here)"""
+        prefix, here already, or older than what is here). An item whose prev shows that records before it are
+        missing is taken after they were read from the game (it may come with them: False then, it is here)"""
         rec, e, p = record_of(item)
         if rec is None:
             _say(f"Mirror.feed: no record in {item!r:.120}")
@@ -1023,11 +1333,67 @@ class Mirror(Store):
                 fresh = True
         elif epoch is not None and self.epoch is None and self.game is None:
             self.epoch = epoch
+        elif self.game is not None and not fresh and self._behind(rec, prev):
+            self._gap(rec["seq"])                        # what came before it is read first: the copy stays in order
+            self._maintain()
+            with self._lock:
+                if self._seen.get(rec["seq"]) == (rec["path"], rec.get("t")):
+                    return False                         # (that read brought this very record, whole)
+        with self._lock:
+            old = (self._seen.get(rec["seq"]) == (rec["path"], rec.get("t"))
+                   or rec["seq"] <= self._seqs.get(rec["path"], self._floor_at(rec["path"])))
+        if not old and "note" not in rec and may_be_cut(rec):
+            rec = self._reread(rec)                      # (not for one that is here, or older than what is here)
+            if rec is None:
+                return False
         with self._lock:
             applied = self._take(rec, prev, fresh)
         self._tell()
         self._maintain()
         return applied
+
+    def _behind(self, rec: dict, prev: Optional[int]) -> bool:
+        """whether the record its feed gave before this one never came here (prev says so)"""
+        with self._lock:
+            return (prev is not None and prev > self._sure and prev not in self._seen
+                    and rec["seq"] not in self._seen and rec["seq"] > self._floor_at(rec["path"]))
+
+    def _gap(self, seq: int) -> None:
+        """a gap by prev before the record seq: read now, unless the reads for the last such gaps found nothing (the
+        game counts by a wider entry than this mirror's: then no more often than the checks of a doubt)"""
+        with self._lock:
+            self.gaps += 1
+            self._doubt = True
+            self._alarmed = seq if self._alarmed is None else max(self._alarmed, seq)
+            if not self._alarms:
+                self._verify_wait, self._verify_at = self.verify, 0.0
+
+    def _reread(self, rec: dict) -> Optional[dict]:
+        """a write whose value may not be whole: the record with the cell's value as state.get reads it now (reread:
+        True). A copy fed by hand takes it as it came (one that lost its value altogether is left out); None when
+        the game could not be asked: the record is not taken, the next check brings it whole"""
+        if self.game is None:
+            return rec if "to" in rec or rec.get("gone") else None
+        try:
+            if self.usable is not None and not self.usable():
+                raise GameDown("the game cannot be asked now", "starting")
+            answer = self.game.get(rec["path"])
+            if not isinstance(answer, dict) or not ("value" in answer or answer.get("none")):
+                raise ValueError(f"{cap('state.get')} answered {answer!r:.80}, not {{value, seq}}")
+        except Exception as e:
+            _say(f"mirror of {', '.join(self.prefixes)}: {rec['path']} came cut and could not be read "
+                 f"({type(e).__name__}: {e}); the next check reads it")
+            self._ask_soon()
+            return None
+        out = {k: v for k, v in rec.items() if k not in ("to", "gone", "cut")}
+        value = value_in(answer, MISSING)
+        if value is MISSING:
+            out["gone"] = True
+        else:
+            out["to"] = value
+        out["reread"] = True
+        self.rereads += 1
+        return out
 
     def _fits(self, rec: dict) -> bool:
         """whether a write is what the copy has in that cell now"""
@@ -1058,7 +1424,7 @@ class Mirror(Store):
             if self.game is not None:
                 self._ask_soon()
             return False
-        if seq <= self._floor:                           # the whole read had it already (it was on its way), unless
+        if seq <= self._floor_at(rec["path"]):           # the whole read had it already (it was on its way), unless
             if self.game is not None and not fresh and not self._fits(rec):     # the game counts anew: a doubt
                 self._doubt = True
             return False
@@ -1066,9 +1432,12 @@ class Mirror(Store):
             self._sure = seq                             # nothing can lie between
         elif prev is not None:
             if prev > self._sure and prev not in self._seen:
-                self.gaps += 1                           # the record before it never came: a gap for sure
-                if self.game is not None:
-                    self._ask_soon()
+                if self.game is None:
+                    self.gaps += 1                       # the record before it never came: a gap for sure
+                else:
+                    self._doubt = True                   # (feed counted it and could not read then: a check does)
+            elif prev == 0 and self.game is not None:
+                self._doubt = True                       # its entry's first (heard anew): what lies before? one check
         elif seq > self._sure:
             if not self._doubt:
                 self.gaps += 1
@@ -1108,6 +1477,7 @@ class Mirror(Store):
         self._seen.clear()
         self._seen_order.clear()
         self._seqs.clear()
+        self._marks.clear()
         self._sure, self._doubt = 0, False
 
     # ---- reading the game
@@ -1131,6 +1501,10 @@ class Mirror(Store):
         if self.error is not None:
             _say(f"mirror of {', '.join(self.prefixes)}: reads the game again")
         self.error, self.stale, self._retries = None, False, 0
+        if self._alarmed is not None:                    # a read for a gap by prev: did it find what was missing?
+            self._alarmed = None
+            self._alarms = 0 if info["full"] or info.get("found") else self._alarms + 1
+        info.pop("found", None)
         self._verify_wait = self.verify if info["new"] or info["full"] else min(
             self.verify_max, max(self.verify, self._verify_wait * 2))
         self._verify_at = self.clock.now() + self._verify_wait
@@ -1160,20 +1534,23 @@ class Mirror(Store):
             seq = _seq_in(c)                             # (a seq behind ours: the game counts anew, epoch or not)
             return self._read_all(lost=True, anew=bool(c.get("reset")) and seq is not None and seq < self._sure)
         with self._lock:
-            new = self._items(c)
+            new, found = self._items(c, self._alarmed)
         return {"full": False, "new": new, "lost": False, "reload": False, "ended": [], "epoch": self.epoch,
-                "seq": self.seq}
+                "seq": self.seq, "found": found}
 
-    def _items(self, c: dict) -> int:
-        """the items of a changes answer into the copy (under the lock): how many were new"""
-        new = 0
+    def _items(self, c: dict, before: Optional[int] = None) -> tuple:
+        """the items of a changes answer into the copy (under the lock): (how many changed it or were notes, how
+        many had not come and are older than the record `before`: what a gap before it had hidden)"""
+        new = found = 0
         for item in c.get("items") or ():
             rec, _, _ = record_of(item)
             if rec is None or not any(under(rec["path"], q) for q in self.prefixes):
                 continue
             seq = rec["seq"]
-            if seq in self._seen or seq <= self._floor:
+            if seq in self._seen or seq <= self._floor_at(rec["path"]):
                 continue
+            if before is not None and seq < before:
+                found += 1
             self._remember(seq, (rec["path"], rec.get("t")))
             if self._apply(rec) or "note" in rec:
                 new += 1
@@ -1182,17 +1559,23 @@ class Mirror(Store):
             self._sure = max(self._sure, seq)
             self.seq = max(self.seq, seq)
         self._doubt = False
-        return new
+        return new, found
 
     def _read_all(self, lost: bool = False, anew: bool = False) -> dict:
         """a whole read: watch (the seq it starts from), each prefix, then the records since. anew: the caller knows
         the game counts anew (a reload), whether or not the answers name another epoch"""
-        game, c, s0, branches = self.game, None, None, {}
+        game, c, s0, branches, floors = self.game, None, None, {}, {}
         for _ in range(READS):
-            s0 = _seq_in(game.watch(self.prefixes, self.lease or SYNC_LEASE))
+            s0 = _seq_in(game.watch(self.prefixes, self.lease or SYNC_LEASE, self.who))
             if s0 is None:
                 raise ValueError(f"{cap('state.watch')} did not answer the tree's seq")
-            branches = {p: game.get(prefix=p) for p in self.prefixes}
+            branches, floors = {}, {}
+            for p in self.prefixes:
+                answer = game.get(prefix=p)
+                if not isinstance(answer, dict) or not ("tree" in answer or "seq" in answer):
+                    raise ValueError(f"{cap('state.get')} answered {answer!r:.80}, not {{tree, seq}}")
+                branches[p] = self._branch(p, tree_in(answer))
+                floors[p] = max(s0, _seq_in(answer) or s0)       # (the branch is as of its own answer's seq)
             c = game.changes(since=s0, prefixes=self.prefixes)
             if not isinstance(c, dict):
                 raise ValueError(f"{cap('state.changes')} answered {c!r:.80}, not {{seq, epoch, items}}")
@@ -1208,10 +1591,11 @@ class Mirror(Store):
                 self.seq = 0
             self._install(branches, s0)
             self._forget()
+            self._floors = floors
             self.epoch = epoch if epoch is not None else self.epoch
             self._sure = s0
             self.seq = max(self.seq, s0)
-            new = self._items(c)
+            new, _ = self._items(c)
             self.ready = True
             self.reads += 1
             self._lease_at = self.clock.now() + (self.lease / 2 if self.lease else 0)
@@ -1237,9 +1621,17 @@ class Mirror(Store):
                 ended.append(f"{ext}.{name}")
         return ended
 
+    def _branch(self, prefix: str, tree):
+        """what state.get {prefix} gave as the copy keeps it: MISSING when nothing is there (no tree, or the empty
+        table of a branch without a cell that has a value: [] on the wire); the value when prefix names a cell"""
+        if tree is None or (_empty(tree) and not self._is_cell(prefix)):
+            return MISSING
+        return tree
+
     def _install(self, branches: dict, seq: int) -> None:
         """(under the lock) the copy becomes what a whole read gave; what differs is told as records with resync"""
         found = []
+        self._floors = {}
         for prefix in self.prefixes:
             parts = tuple(prefix.split("."))
             old = pick(self._root, parts)
@@ -1251,19 +1643,15 @@ class Mirror(Store):
             else:
                 self._put(parts, clone(new))
         self._seqs.clear()
+        self._marks.clear()
         self._floor = seq
         for rec, before, after in found:
             self._keep(rec)
             self._notify(rec, before, after)
 
     def _is_cell(self, path: str) -> bool:
-        """whether path is a cell for sure: a record wrote it, or it is one of a machine's (sm.<ext>.<name>.phase,
-        ....pub.<key>)"""
-        if path in self._cells:
-            return True
-        parts = path.split(".")
-        return parts[0] == "sm" and ((len(parts) == 4 and parts[3] in MACHINE_CELLS)
-                                     or (len(parts) == 5 and parts[3] == "pub"))
+        """whether path is a cell for sure: a record wrote it, or it is one of a machine's"""
+        return path in self._cells or machine_cell(path)
 
     def _diff(self, path: str, old, new, out: list, seq: int) -> None:
         if same(old, new):
@@ -1309,7 +1697,7 @@ class Mirror(Store):
 
     def _renew(self, now: float) -> None:
         try:
-            answer = self.game.watch(self.prefixes, self.lease)
+            answer = self.game.watch(self.prefixes, self.lease, self.who)
         except Exception as e:
             self._failed(e)
             return
@@ -1318,8 +1706,8 @@ class Mirror(Store):
         if (epoch is not None and self.epoch is not None and epoch != self.epoch) or \
                 (seq is not None and seq < self._sure):  # another session: the game counts from 1 again
             self._read(True, anew=True)
-        elif epoch is None:
-            self._doubt = True                           # (it did not say: the next check asks with our epoch)
+        elif epoch is None or (seq is not None and seq > self._sure):
+            self._doubt = True     # it named no epoch, or the tree moved on: one check (a record nothing followed)
 
     # ---- machines in the copy
 
@@ -2250,13 +2638,20 @@ class Executor:
     machine); machine: "<ext>.<name>".
 
         keys(held)      the keys that should be down now, {name: True}: called when that set changes while the machine
-                        runs (pub.keys, e.g. {"W": True})
-        pulse(p)        a new pulse: pub.pulse {n, ...} whose n was not seen yet (never the one that was there when
-                        the executor came, nor one that arrives while it has let go)
-        release(why)    let go of everything: "empty" (pub.keys is empty or absent), "phase" (the machine no longer
-                        runs), "silent" (the beat cell did not change for `silence` seconds while it runs: the link
-                        may be gone; it holds again when the beat moves), "reload" (the game reloaded; called even
-                        when nothing was held), "closed"
+                        runs (pub.keys, e.g. {"W": True}; the names of a list count too)
+        pulse(p)        a new pulse: pub.pulse {n, ...} whose n was not seen yet in this run (never the one that was
+                        there when the executor came or that a whole read of the game brought: nobody knows how old
+                        it is; nor one that arrives while it has let go). Each run counts anew: the first pulse of
+                        a new run is a new one though it reads like the last run's
+        release(why)    let go of everything: "empty" (pub.keys is empty or absent: {}, [] and no cell are the same),
+                        "phase" (the machine no longer runs), "silent" (the beat cell did not change for `silence`
+                        seconds while it runs: the link may be gone; it holds again when the beat moves), "reload"
+                        (the game reloaded; called even when nothing was held), "closed"
+
+    A run's cells come one record after another, phase before pub.* before run (the game writes a batch in the order
+    of the paths), and what the last run published is still there when the next one's phase arrives. So pub.* count
+    only once the run cell is of the batch that last wrote end (a run's first batch takes end away, its last sets
+    it): until then nothing is pressed and no pulse is taken.
 
     tick() must be called a few times a second for the beat watch (a store's tick() does: on_tick). A machine that
     holds keys must declare a beat well under `silence`; silence=None: no beat watch. The functions run under the
@@ -2277,6 +2672,7 @@ class Executor:
         self.keys: dict = {}
         self.reason: Optional[str] = None                # why it let go last
         self._n = None                                   # the pulse seen last
+        self._run = None                                 # ... and the run it was of
         self._primed = False
         self._beat = MISSING
         self._beat_at: Optional[float] = None
@@ -2304,23 +2700,37 @@ class Executor:
             self._call(self._on_release, why)
 
     def _changed(self, rec: dict) -> None:
-        if rec.get("reload"):
+        if rec.get("reload") or rec.get("resync"):
             with self._lock:
-                if self.held and not self._closed:
-                    self._release("reload")
+                if rec.get("reload") and self.held and not self._reloaded and not self._closed:
+                    self._release("reload")              # once for a reload, however many cells tell of it
                     self._reloaded = True
-        self.align()
+                self._primed = False                     # what a whole read brought is of no known age: the pulse
+        self.align()                                     # that is there now is not fired, the next one is
 
     def _synced(self, info: dict) -> None:
-        if info.get("reload"):
-            with self._lock:
+        with self._lock:
+            if info.get("reload"):
                 if not self._reloaded and not self._closed:
                     self._release("reload", force=True)
                 self._reloaded = False
+            if info.get("full"):
+                self._primed = False
         self.align()
 
     def tick(self) -> None:
         self.align()
+
+    def _settled(self, run) -> bool:
+        """whether what is under pub is the run's that the run cell names: the run cell is there and no older than
+        the last write of end (the same batch, or a later one; a store that keeps no batches: always)"""
+        if run is None:
+            return False
+        batch_of = getattr(self.store, "batch_of", None)
+        if batch_of is None:
+            return True
+        ended, began = batch_of(f"{self.path}.end"), batch_of(f"{self.path}.run")
+        return ended is None or (began is not None and began >= ended)
 
     def align(self) -> None:
         """looks at the machine's cells now and calls what follows from them"""
@@ -2330,6 +2740,8 @@ class Executor:
             ready = getattr(self.store, "ready", True)
             now = self.clock.now()
             running = ready and self.store.get(f"{self.path}.phase") == "running"
+            run = self.store.get(f"{self.path}.run")
+            settled = self._settled(run)
             beat = self.store.get(f"{self.path}.beat", MISSING)
             if not running:
                 self._beat, self._beat_at, self._silent = beat, None, False
@@ -2337,25 +2749,31 @@ class Executor:
                 self._beat, self._beat_at, self._silent = beat, now, False
             elif self.silence is not None and now - self._beat_at >= self.silence:
                 self._silent = True
-            want = self._keys_of(self.store.get(f"{self.path}.pub.keys")) if running and not self._silent else {}
+            live = running and settled and not self._silent
+            want = self._keys_of(self.store.get(f"{self.path}.pub.keys")) if live else {}
             if want:
                 if not self.held or want != self.keys:
                     self.held, self.keys, self.reason = True, want, None
                     self._call(self._on_keys, dict(want))
             elif self.held:
-                self._release("silent" if running and self._silent else "empty" if running else "phase")
+                self._release("silent" if running and self._silent else "empty" if running and settled else "phase")
             p = self.store.get(f"{self.path}.pub.pulse")
             n = p.get("n") if isinstance(p, dict) else None
             if not ready:
                 return
             if not self._primed:
-                self._primed, self._n = True, n
-            elif n is None:
-                self._n = None
-            elif not same(n, self._n):
-                self._n = n
-                if running and not self._silent:
-                    self._call(self._on_pulse, dict(p))
+                self._primed, self._n, self._run = True, n, run
+            elif not settled:
+                pass                                     # between two runs: what is there may be the last run's
+            else:
+                if not same(run, self._run):
+                    self._run, self._n = run, None       # a new run: none of its pulses was seen
+                if n is None:
+                    self._n = None
+                elif not same(n, self._n):
+                    self._n = n
+                    if live:
+                        self._call(self._on_pulse, dict(p))
 
     def close(self) -> None:
         """stops following; lets go ("closed") when something was held"""
@@ -2466,7 +2884,13 @@ def follow(peer, prefixes: Iterable[str], *, ticker: bool = True, tick: float = 
     it before ext.run()), the game is asked with ext.call. peer a Client: the records come from the bus event
     kit.state (a long-poll thread), the game is asked with Client.call. A thread calls mirror.tick() every `tick`
     seconds; ticker=False: nothing runs by itself (tests: call tick(), a Pump's step()). options: Mirror's (clock,
-    lease, verify, verify_max). mirror.close() ends the threads"""
+    lease, verify, verify_max, who: an extension's mirrors are "<its id>.<n>" when none is given).
+    mirror.close() ends the threads.
+
+    Hearing the source keeps the branch recorded only while the workshop's app that hears for the extension runs
+    in the game; the mirror's own watch (its lease) covers the moments it does not (the start, the app opened
+    again), so state.changes can always give what was missed. With a WoWBridge that says who listens (0.10.3 on)
+    that lease sends nothing up by itself: kit.state goes out only while someone reads that event"""
     if callable(getattr(peer, "events", None)) and callable(getattr(peer, "call", None)):
         mirror = Mirror(prefixes, call=lambda name, args: peer.call(name, args), **options)
         mirror.pump = Pump(peer, mirror)
@@ -2474,6 +2898,8 @@ def follow(peer, prefixes: Iterable[str], *, ticker: bool = True, tick: float = 
             mirror.pump.start()
     elif callable(getattr(peer, "on", None)) and callable(getattr(peer, "call", None)):
         options.setdefault("usable", lambda: bool(getattr(peer, "_ready", True)))    # initialize is answered
+        if options.get("who") is None and isinstance(getattr(peer, "id", None), str) and WHO.match(peer.id):
+            options["who"] = f"{peer.id[:WHO_BYTES - 8]}.{next(_MIRRORS)}"    # its own lease, the same after a restart
         mirror = Mirror(prefixes, call=lambda name, args: peer.call(name, args, timeout=ASK_WAIT), **options)
         peer.on(*hear_entries(mirror.prefixes))(mirror.feed)
     else:
@@ -2495,14 +2921,35 @@ class GameDown(Exception):
         self.message, self.reason = message, reason
 
 
+class GameRefused(Exception):
+    """what FakeGame raises for a call the game refuses (a machine that does not run, a run that is not the current
+    one): reason "failed", the game's words as the message"""
+
+    def __init__(self, message: str, reason: str = "failed"):
+        super().__init__(message)
+        self.message, self.reason = message, reason
+
+
+def wired(value):
+    """a value as it comes over the link: an empty table is [] whatever it was (Lua cannot tell which it meant)"""
+    if isinstance(value, dict):
+        return {k: wired(v) for k, v in value.items()} if value else []
+    if isinstance(value, list):
+        return [wired(v) for v in value]
+    return value
+
+
 class FakeGame:
-    """the game's state tree and the state layer's capabilities, for tests: no game, no daemon.
+    """the game's state tree and the state layer's capabilities, for tests: no game, no daemon. It answers and sends
+    as WuxianKit does (Core/State/Out.lua, Machine.lua), so what passes here passes there.
 
         game = lab.FakeGame()                              # alone: game.call is a Mirror's call, game.feed(mirror)
         game = lab.FakeGame(ExtensionTest(main.ext))       # with an extension: answers its ext.call of lab.state.*
                                                            # and lab.sm.*, hands each record to what hears state:...
         game.set("sm.act.drive.phase", "running")          # the game writes: a record (delete, note, patch likewise)
-        game.machine("act.drive", run=1, phase="running", pub={"keys": {"W": True}})    # a machine's cells, one batch
+        game.begin("act.drive", state="walking", beat=True, pub={"keys": {"W": True}})    # a run's first batch
+        game.finish("act.drive", "done", detail="arrived", pub={"keys": {}})              # ... and its last
+        game.machine("act.drive", phase="paused")          # any cells of a machine, one batch
         game.beat("act.drive")                             # its beat cell counts up
         game.lose(2)                                       # the next two records do not arrive (they stay readable)
         game.forget()                                      # the kept records are gone: changes answers lost
@@ -2512,24 +2959,34 @@ class FakeGame:
         game.advance(1.0, step=0.1)                        # the clock (a FakeClock) moves; what was taken ticks
         game.calls, game.posts                             # [(capability, args)]; what lab.sm.post got
 
-    epochs=True: each item carries the epoch; prevs=True: each carries prev (the seq sent before it). Both are off,
-    as a game that sends the bare records. answer(cap, value or fn(args)) replaces a capability's answer. events has
-    what the bus event kit.state would carry ({epoch, items}; over EVENT_BYTES: {epoch, seq, more: true}); sink(fn)
-    gets each item, event_sink(fn) each event's data"""
+    As in the game: a batch's records are numbered in the order of their paths; an item heard is the record with id,
+    source, time, epoch and prev beside it (prev: the seq its hear entry gave before; an extension's entries count
+    as the game merges them: one that lies under another is that one's; a text over 500 bytes is cut, an item
+    over 1,700 bytes loses its tables and says cut: item_as_sent); an empty table goes out as []; state.get
+    answers {value, seq}, {none, seq} or {tree, seq}; state.watch keeps a lease by who; a wait that does not end as
+    it is asked answers {wait, seq} and ends with the bus event kit.state.waited, sent only while someone listens
+    (listen(topic); a FakeGame given to Game as its events does) and gone without a word at a reload.
+    epochs=False, prevs=False: the items carry no epoch, no prev (a feed that names none: what a Mirror then does).
+    answer(cap, value or fn(args)) replaces a capability's answer. events has what the bus event kit.state would
+    carry ({epoch, items}; over EVENT_BYTES: {epoch, seq, more: true}), bus every bus event as (topic, data);
+    sink(fn) gets each item, event_sink(fn) each kit.state event's data"""
 
     CAPS = ("state.get", "state.changes", "state.watch", "state.wait", "sm.list", "sm.status", "sm.pause",
             "sm.cancel", "sm.resume", "sm.wait", "sm.post")
+    WATCH, WATCH_MOST = 120.0, 600.0                     # a watch's seconds: when not given, at most
 
-    def __init__(self, test=None, *, clock: Optional[FakeClock] = None, epoch: int = 1, epochs: bool = False,
-                 prevs: bool = False):
+    def __init__(self, test=None, *, clock: Optional[FakeClock] = None, epoch: int = 1, epochs: bool = True,
+                 prevs: bool = True):
         self.clock = clock or FakeClock()
         self.tree = Tree(clock=self.clock, epoch=epoch)
         self.epochs, self.prevs = epochs, prevs
         self.calls: list = []
         self.posts: list = []
         self.events: list = []
+        self.bus: list = []                              # (topic, data) of every bus event sent
         self.lost: list = []                             # the records lose() kept back
-        self.leases: dict = {}                           # prefix -> the clock time its watch ends
+        self.leases: dict = {}                           # who ("" for the shared one) -> {prefix: when it ends}
+        self.listening: set = set()                      # the bus topics someone listens for (listen)
         self.down = None
         self.test = None
         self._answers: dict = {}
@@ -2538,7 +2995,11 @@ class FakeGame:
         self._things: list = []
         self._skip = 0
         self._sent: dict = {}                            # hear entry -> the seq sent for it last (prev)
-        self._waits = itertools.count(1)
+        self._ids = itertools.count(1)                   # the items' ids
+        self._waitn = 0                                  # the last wait id given (from 1 in each UI session)
+        self._waiting: dict = {}                         # wait id -> a wait under way
+        self._proposals = itertools.count(1)
+        self._calling = threading.local()                # .n: capabilities this thread is in the middle of
         if test is not None:
             self.attach(test)
 
@@ -2557,7 +3018,8 @@ class FakeGame:
         return self._sent_on(self.tree.note(path, data, by))
 
     def patch(self, values: dict, by: str = "test", cause: Optional[int] = None) -> list:
-        recs = self.tree.patch(values, by, cause)
+        """several cells as one batch; the records are numbered in the order of their paths, as the game's are"""
+        recs = self.tree.patch(dict(sorted(values.items())), by, cause)
         for rec in recs:
             self._wrote(rec)
         return recs
@@ -2569,7 +3031,8 @@ class FakeGame:
 
     def machine(self, name: str, by: str = "test", **cells) -> list:
         """writes cells of the machine sm.<name> in one batch: run=, phase=, state=, end=, beat=, waiting=, and
-        pub={key: value} (None takes a cell away)"""
+        pub={key: value} (None takes a cell away). begin() and finish() write a run's first and last batch as the
+        game does"""
         values = {}
         for key, value in cells.items():
             if key == "pub":
@@ -2579,6 +3042,42 @@ class FakeGame:
                 values[f"sm.{name}.{key}"] = NONE if value is None else value
         return self.patch(values, by)
 
+    def begin(self, name: str, state: Optional[str] = None, *, pub: Optional[dict] = None, beat: bool = False,
+              waiting=None, by: str = "player") -> int:
+        """a new run of the machine sm.<name> begins, in one batch as the game writes it: run counts one up, phase
+        running (waiting when `waiting` names what it still needs), state, beat 0 (a machine with a heartbeat), and
+        what the run before left (end, waiting, every pub.<key>) goes; pub: what its first state publishes. Its run"""
+        node = self.tree.snapshot(f"sm.{name}")
+        if node.get("phase") in ACTIVE:                  # (a restart: the run under way ends first, replaced)
+            self.finish(name, "cancelled", "replaced", by="restart")
+        run = (node.get("run") or 0) + 1
+        values = {f"sm.{name}.{cell}": NONE for cell in ("end", "waiting", "state", "beat", "parent")}
+        values.update({f"sm.{name}.pub.{k}": NONE for k in (node.get("pub") or {})})
+        values[f"sm.{name}.run"] = run
+        values[f"sm.{name}.phase"] = "waiting" if waiting else "running"
+        if waiting:
+            values[f"sm.{name}.waiting"] = waiting
+        else:
+            if state is not None:
+                values[f"sm.{name}.state"] = state
+            if beat:
+                values[f"sm.{name}.beat"] = 0
+            values.update({f"sm.{name}.pub.{k}": NONE if v is None else v for k, v in (pub or {}).items()})
+        self.patch(values, by)
+        return run
+
+    def finish(self, name: str, phase: str = "done", reason: Optional[str] = None, detail: Optional[str] = None,
+               result=None, *, pub: Optional[dict] = None, by: Optional[str] = None) -> list:
+        """the machine's run ends, in one batch: phase (done, failed, cancelled), end {reason, detail?, result?}
+        (reason: done, cancelled, or what is given), pub: what its exit publishes. The records"""
+        reason = reason or {"done": "done", "cancelled": "cancelled"}.get(phase, "error")
+        end = {"reason": reason}
+        if detail is not None:
+            end["detail"] = detail
+        if result is not None:
+            end["result"] = result
+        return self.machine(name, by or reason, phase=phase, end=end, waiting=None, pub=pub)
+
     def beat(self, name: str) -> int:
         """the machine's beat cell counts one up: the new count"""
         n = (self.tree.get(f"sm.{name}.beat") or 0) + 1
@@ -2586,12 +3085,16 @@ class FakeGame:
         return n
 
     def reload(self) -> None:
-        """the game reloaded its UI: nothing in the tree, seq from 1 again, another epoch; no record says so"""
+        """the game reloaded its UI: nothing in the tree, seq from 1 again, another epoch; no record says so, the
+        leases and the waits under way are gone without a word"""
+        for wait in list(self._waiting.values()):
+            self._drop(wait)
         self.tree.clear()
         self._sent = {}
         for sink in self._sinks:
             sink[2] = 0
         self.leases = {}
+        self._waitn = 0
 
     def lose(self, n: int = 1) -> None:
         self._skip += n
@@ -2615,6 +3118,29 @@ class FakeGame:
     def event_sink(self, fn: Callable[[dict], Any]) -> None:
         self._event_sinks.append(fn)
 
+    def listen(self, topic: str, on: bool = True) -> None:
+        """someone listens for a bus topic (or no longer): kit.state.waited is sent only while someone does"""
+        (self.listening.add if on else self.listening.discard)(topic)
+
+    def events_of(self, topics, since: int = -1, wait: float = 0.0) -> dict:
+        """the bus events as Client.events gives them, for Game(game.call, game.events_of): {events: [{id, topic,
+        data}], next}; asking is listening. With none there yet the clock goes on by `wait` seconds (in steps of
+        TICK), as a long poll would let time pass"""
+        wanted = [topics] if isinstance(topics, str) else list(topics)
+        for topic in wanted:
+            self.listen(topic)
+        since = len(self.bus) if since is None or since < 0 else since
+
+        def page():
+            return [dict(id=i, topic=t, data=clone(d)) for i, (t, d) in enumerate(self.bus)
+                    if i >= since and t in wanted]
+        left = float(wait or 0)
+        while not page() and left > 1e-9:
+            step = min(TICK, left)
+            self.advance(step)
+            left -= step
+        return {"events": page(), "next": len(self.bus), "session": self.epoch}
+
     def attach(self, test) -> None:
         """an ExtensionTest: its extension's ext.call of the state layer's capabilities is answered here, and every
         record goes to its @ext.on functions that hear state:<a prefix of the record's path>"""
@@ -2623,13 +3149,15 @@ class FakeGame:
             test.answer(cap(name), lambda args, name=name: self.call(cap(name), args))
 
     def _item(self, rec: dict, prev: int) -> dict:
-        item = {"source": STATE_SOURCE, "kind": STATE_SOURCE, "topic": rec["path"], "data": dict(rec),
-                "time": round(time.time(), 3)}
+        item = dict(wired(rec), id=next(self._ids), source=STATE_SOURCE, time=int(time.time()))
         if self.epochs:
             item["epoch"] = self.epoch
         if self.prevs:
-            item["prev"] = prev                          # the seq sent before it to the same listener
-        return item
+            item["prev"] = prev                          # the seq its hear entry gave before
+        return item_as_sent(item)                        # (long texts cut, a large one without its tables)
+
+    def _emit(self, topic: str, data: dict) -> None:
+        self.bus.append((topic, wired(data)))
 
     def _wrote(self, rec: dict) -> None:
         path, seq = rec["path"], rec["seq"]
@@ -2638,10 +3166,11 @@ class FakeGame:
             self._skip -= 1
             self.lost.append(rec)
         else:
-            data = {"epoch": self.epoch, "items": [dict(rec)]}
+            data = {"epoch": self.epoch, "items": [wired(rec)]}
             if len(json.dumps(data)) > EVENT_BYTES:
                 data = {"epoch": self.epoch, "seq": seq, "more": True}
             self.events.append(data)
+            self._emit(STATE_EVENT, data)
             for fn in list(self._event_sinks):
                 fn(clone(data))
         for sink in list(self._sinks):
@@ -2650,16 +3179,26 @@ class FakeGame:
                 sink[2] = seq
                 if not lost:
                     fn(self._item(rec, prev))
-        if self.test is None or self.test.exited is not None:
-            return
-        for h in self.test.ext.describe().get("hears") or []:
-            entry = str(h.get("entry", ""))
-            source, _, what = entry.partition(":")
-            if source == STATE_SOURCE and (what == "*" or under(path, what[:-2] if what.endswith(".*") else what)):
-                prev, self._sent[entry] = self._sent.get(entry, 0), seq
-                if not lost:
-                    self.test.hear(entry, item=self._item(rec, prev))
-                break
+        if self.test is not None and self.test.exited is None:
+            heard = []
+            for h in self.test.ext.describe().get("hears") or []:
+                source, _, what = str(h.get("entry", "")).partition(":")
+                what = what[:-2] if what.endswith(".*") else what
+                if source == STATE_SOURCE and what and what not in heard:
+                    heard.append(what)
+            merged = [w for w in heard if not any(w != o and under(w, o) for o in heard)]     # as the game merges
+            for what in merged:
+                if under(path, what):
+                    entry = f"{STATE_SOURCE}:{what}"
+                    prev, self._sent[entry] = self._sent.get(entry, 0), seq
+                    if lost:
+                        pass
+                    elif getattr(self._calling, "n", 0):         # written by a capability the extension called: the
+                        self.test.notify("heard", dict(entry=entry, item=self._item(rec, prev)))    # item comes
+                    else:                                        # after the answer, as from the workshop (settle())
+                        self.test.hear(entry, item=self._item(rec, prev))
+                    break
+        self._judge()
 
     # ---- the capabilities
 
@@ -2673,8 +3212,8 @@ class FakeGame:
             self._answers[name] = value
 
     def call(self, name: str, args: Optional[dict] = None):
-        """a capability of the state layer by its id (lab.state.get): its answer, as JSON brings it. GameDown while
-        down; LookupError for another capability"""
+        """a capability of the state layer by its id (lab.state.get): its answer, as the link brings it. GameDown
+        while down; GameRefused for what the game refuses; LookupError for another capability"""
         args = dict(args or {})
         self.calls.append((name, args))
         if self.down:
@@ -2686,7 +3225,11 @@ class FakeGame:
         fn = getattr(self, "_cap_" + short.replace(".", "_"), None) if short in self.CAPS else None
         if fn is None:
             raise LookupError(f"no capability {name} (FakeGame has {', '.join(cap(c) for c in self.CAPS)})")
-        return json.loads(json.dumps(fn(args)))
+        self._calling.n = getattr(self._calling, "n", 0) + 1
+        try:
+            return json.loads(json.dumps(wired(fn(args))))
+        finally:
+            self._calling.n -= 1
 
     def asked(self, name: str) -> list:
         """the args of every call of the capability `name` (with or without the prefix) so far"""
@@ -2694,53 +3237,187 @@ class FakeGame:
         return [a for n, a in self.calls if n == name]
 
     def _cap_state_get(self, a: dict):
+        if (a.get("path") is None) == (a.get("prefix") is None):
+            raise GameRefused("give path (a cell) or prefix (a branch), one of them")
         if a.get("path") is not None:
-            return self.tree.get(a["path"])
-        prefix = a.get("prefix")
-        return self.tree.snapshot(prefix) if prefix is None or self.tree.has(prefix) else None
+            value = self.tree.get(a["path"], MISSING)
+            return {"none": True, "seq": self.seq} if value is MISSING else {"value": value, "seq": self.seq}
+        prefix = a["prefix"]
+        if prefix == "":
+            return {"tree": self.tree.snapshot(), "seq": self.seq}
+        if not self.tree.has(prefix):                    # a cell without a value: no tree; a branch: an empty one
+            return {"seq": self.seq} if machine_cell(prefix) else {"tree": {}, "seq": self.seq}
+        return {"tree": self.tree.snapshot(prefix), "seq": self.seq}
 
     def _cap_state_changes(self, a: dict):
-        if a.get("epoch") is not None and a["epoch"] != self.epoch:
-            return dict(self.tree.changes(0, a.get("prefixes")), reset=True)
-        return self.tree.changes(a.get("since") or 0, a.get("prefixes"))
+        since = a.get("since") or 0
+        reset = (a.get("epoch") is not None and a["epoch"] != self.epoch) or since > self.seq
+        out = self.tree.changes(0 if reset else since, a.get("prefixes"))
+        if out.get("lost"):
+            out["lost"] = 1                              # (how many more changed and are not kept: a count)
+        if reset:
+            out["reset"] = True
+        return out
 
     def _cap_state_watch(self, a: dict):
+        seconds = a.get("seconds")
+        seconds = self.WATCH if seconds is None else max(0.0, min(float(seconds), self.WATCH_MOST))
+        mine = self.leases.setdefault(a.get("who") or "", {})
         for prefix in a.get("prefixes") or ():
-            self.leases[prefix] = self.clock.now() + float(a.get("seconds") or 0)
-        return {"seq": self.seq, "epoch": self.epoch} if self.epochs else {"seq": self.seq}
+            if seconds > 0:
+                mine[prefix] = self.clock.now() + seconds
+            else:
+                mine.pop(prefix, None)
+        return {"seq": self.seq, "epoch": self.epoch}
+
+    def _seconds(self, a: dict) -> float:
+        timeout = a.get("timeout")
+        if timeout is not None and (not _number(timeout) or timeout < 0):
+            raise GameRefused(f"timeout is seconds, 0 or more ({WAIT_DEFAULT:g} when not given, at most {WAIT_MOST:g})")
+        return WAIT_DEFAULT if timeout is None else min(float(timeout), WAIT_MOST)
 
     def _cap_state_wait(self, a: dict):
-        if self.tree.holds(a.get("until")):
+        try:
+            cond = Cond(a.get("until"))
+        except ValueError as e:
+            raise GameRefused(f"until: {e}") from None
+        try:
+            fail = Cond(a["fail"]) if a.get("fail") is not None else None
+        except ValueError as e:
+            raise GameRefused(f"fail: {e}") from None
+        seconds = self._seconds(a)
+        if self.tree.holds(cond):                        # (changed and note: only what comes from now on)
             return {"ok": True, "seq": self.seq}
-        return {"wait": next(self._waits), "seq": self.seq}
+        if fail is not None and self.tree.holds(fail):
+            return {"ok": False, "seq": self.seq}
+        return self._wait_for(cond, fail, seconds)
+
+    def _wait_for(self, cond: Cond, fail: Optional[Cond], seconds: float, more=None) -> dict:
+        """a wait under way: {wait, seq}; its end is the bus event kit.state.waited (more(): what a machine's wait
+        adds to it, in place of the record)"""
+        self._waitn += 1
+        wait = {"id": self._waitn, "due": self.clock.now() + seconds, "tokens": []}
+        self._waiting[wait["id"]] = wait
+
+        def end(ok, res=None, timeout=False):
+            if self._waiting.pop(wait["id"], None) is None:
+                return
+            self._drop(wait)
+            data = {"wait": wait["id"], "ok": ok, "seq": self.seq, "epoch": self.epoch}
+            if timeout:
+                data["timeout"] = True
+            if more is not None:
+                data.update(more())
+            elif res and res.get("rec"):
+                data["rec"] = res["rec"]
+            if WAITED_EVENT in self.listening:           # (as the game: nobody listens, nothing is sent)
+                self._emit(WAITED_EVENT, data)
+        wait["end"] = end
+        wait["tokens"].append(self.tree.when(cond, lambda res: end(True, res)))
+        if fail is not None and wait["id"] in self._waiting:
+            wait["tokens"].append(self.tree.when(fail, lambda res: end(False, res)))
+        return {"wait": wait["id"], "seq": self.seq}
+
+    def _drop(self, wait: dict) -> None:
+        self._waiting.pop(wait["id"], None)
+        for token in wait["tokens"]:
+            self.tree.off(token)
+
+    def _judge(self) -> None:
+        """the waits whose time is up end with timeout"""
+        now = self.clock.now()
+        for wait in sorted(self._waiting.values(), key=lambda w: w["id"]):
+            if now >= wait["due"]:
+                wait["end"](False, None, True)
 
     def _machines(self) -> list:
         sm_branch = self.tree.snapshot("sm")
         return [(f"{ext}.{name}", node) for ext, names in sorted(sm_branch.items()) if isinstance(names, dict)
                 for name, node in sorted(names.items()) if isinstance(node, dict)]
 
+    def _machine(self, a: dict) -> tuple:
+        name = a.get("machine")
+        node = self.tree.snapshot(f"sm.{name}") if isinstance(name, str) and name else {}
+        if not isinstance(node, dict) or "run" not in node:
+            raise GameRefused(f"no machine {name} ({cap('sm.list')} lists them)")
+        return name, node
+
+    def _running(self, a: dict) -> tuple:
+        name, node = self._machine(a)
+        if node.get("phase") not in ACTIVE:
+            raise GameRefused(f"{name} is not running")
+        if a.get("run") is not None and a["run"] != node["run"]:
+            raise GameRefused(f"run {a['run']} of {name} is not its current run ({node['run']})")
+        return name, node
+
+    @staticmethod
+    def _info(name: str, node: dict) -> dict:
+        end = node.get("end") if isinstance(node.get("end"), dict) else {}
+        return dict({k: end[k] for k in ("reason", "detail", "result") if k in end}, machine=name, run=node["run"],
+                    phase=node.get("phase"))
+
     def _cap_sm_list(self, a: dict):
-        return [{"machine": name, "run": node.get("run"), "phase": node.get("phase"), "state": node.get("state")}
-                for name, node in self._machines()]
+        out = []
+        for name, node in self._machines():
+            end = node.get("end") if isinstance(node.get("end"), dict) else {}
+            row = {"machine": name, "title": name.split(".")[-1], "doc": "", "args": {}, "accepts": [], "states": [],
+                   "run": node.get("run"), "phase": node.get("phase"), "state": node.get("state"),
+                   "reason": end.get("reason"), "detail": end.get("detail")}
+            out.append({k: v for k, v in row.items() if v is not None})
+        return out
 
     def _cap_sm_status(self, a: dict):
-        path = f"sm.{a.get('machine')}"
-        return self.tree.snapshot(path) if self.tree.has(path) else None
+        name = a.get("machine")
+        node = self.tree.snapshot(f"sm.{name}") if isinstance(name, str) and name else {}
+        return dict(node if isinstance(node, dict) else {}, machine=name, seq=self.seq)
 
     def _cap_sm_pause(self, a: dict):
-        return {}
+        name, node = self._running(a)
+        if node["phase"] != "paused":
+            self.machine(name, "pause", phase="paused")
+        return {"run": node["run"], "phase": "paused"}
 
-    _cap_sm_cancel = _cap_sm_resume = _cap_sm_pause
+    def _cap_sm_cancel(self, a: dict):
+        name, node = self._running(a)
+        self.finish(name, "cancelled", detail="agent", by="cancel")
+        return {"run": node["run"], "phase": "cancelled"}
+
+    def _cap_sm_resume(self, a: dict):
+        """(a proposal in the game; here it runs at once, as one whose category the player lets go without asking)"""
+        name, node = self._running(a)
+        if node["phase"] != "paused":
+            raise GameRefused(f"{name} is not paused")
+        self.machine(name, "resume", phase="running")
+        return {"id": next(self._proposals), "state": "done", "auto": True, "source": "agent",
+                "steps": [{"cap": cap("sm.resume"), "args": a, "result": {"run": node["run"], "phase": "running"}}]}
 
     def _cap_sm_wait(self, a: dict):
-        node = self.tree.snapshot(f"sm.{a.get('machine')}")
-        if node.get("phase") in FINAL and a.get("run") in (None, node.get("run")):
-            return dict(node.get("end") or {}, ok=True, run=node.get("run"), phase=node.get("phase"))
-        return {"ok": False, "timeout": True}
+        name, node = self._machine(a)
+        run = a.get("run")
+        if run is None:
+            run = node["run"]
+        elif run > node["run"]:
+            raise GameRefused(f"{name} has no run {run} yet")
+        elif run < node["run"]:
+            raise GameRefused(f"run {run} of {name} is over and not kept (its current run is {node['run']})")
+        if node.get("phase") in FINAL:
+            return dict(self._info(name, node), ended=True)
+        seconds = self._seconds(a)
+        path = f"sm.{name}"
+
+        def more():
+            now = self.tree.snapshot(path)
+            if now.get("run") == run and now.get("phase") in FINAL:
+                return self._info(name, now)
+            return {"machine": name, "run": run}
+        return self._wait_for(Cond({"all": [{"path": f"{path}.run", "eq": run},
+                                            {"path": f"{path}.phase", "among": list(FINAL)}]}),
+                              Cond({"path": f"{path}.run", "ne": run}), seconds, more)
 
     def _cap_sm_post(self, a: dict):
+        name, node = self._running(a)
         self.posts.append(a)
-        return {}
+        return {"run": node["run"], "phase": node["phase"]}
 
     # ---- time
 
@@ -2763,7 +3440,9 @@ class FakeGame:
         self.add(*things)
 
     def settle(self) -> None:
-        """machines handle what is due, mirrors and executors tick, machines handle what that brought"""
+        """the waits whose time is up end, machines handle what is due, mirrors and executors tick, machines handle
+        what that brought"""
+        self._judge()
         machines = [t for t in self._things if callable(getattr(t, "settle", None))]
         for m in machines:
             m.settle()
@@ -2786,8 +3465,10 @@ class FakeGame:
 # ---- the namespaces of the design: lab.state.Mirror, lab.sm.Machine --------------------------------------------------
 
 state = types.SimpleNamespace(Mirror=Mirror, Tree=Tree, Store=Store, Cond=Cond, Game=Game, follow=follow,
-                              hear_entries=hear_entries, record_of=record_of, same=same, matches=matches, pick=pick,
-                              MISSING=MISSING, NONE=NONE, SOURCE=STATE_SOURCE, EVENT=STATE_EVENT)
+                              hear_entries=hear_entries, record_of=record_of, may_be_cut=may_be_cut,
+                              value_in=value_in, tree_in=tree_in, same=same, matches=matches, pick=pick,
+                              MISSING=MISSING, NONE=NONE, SOURCE=STATE_SOURCE, EVENT=STATE_EVENT,
+                              WAITED=WAITED_EVENT)
 sm = types.SimpleNamespace(Machine=Machine, MachineError=MachineError, MachineView=MachineView, Event=Event,
                            Executor=Executor, wait=wait, wait_for=wait_for, REASONS=REASONS, PHASES=PHASES,
                            ACTIVE=ACTIVE, FINAL=FINAL, BUDGET=BUDGET, SILENCE=SILENCE)

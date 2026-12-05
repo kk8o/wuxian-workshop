@@ -387,7 +387,7 @@ class FirstRead(unittest.TestCase):
         m.on_sync(infos.append)
         m.tick()
         self.assertEqual(game.calls, [
-            ("lab.state.watch", {"prefixes": [DRIVE], "seconds": 60.0}),
+            ("lab.state.watch", {"prefixes": [DRIVE], "seconds": 60.0, "who": m.who}),      # a lease of its own
             ("lab.state.get", {"prefix": DRIVE}),
             ("lab.state.changes", {"since": 4, "prefixes": [DRIVE]})])
         self.assertEqual((m.ready, m.stale, m.epoch, m.seq, m.reads), (True, False, 1, 4, 1))
@@ -396,7 +396,7 @@ class FirstRead(unittest.TestCase):
                                   "seq": 4}])
         m.tick()
         self.assertEqual(len(game.calls), 3)                                        # nothing is due
-        self.assertEqual(game.leases, {DRIVE: 60.0})
+        self.assertEqual(game.leases, {m.who: {DRIVE: 60.0}})
 
     def test_what_differs_is_told_as_records(self):
         game, m = pair(["sm.act", "ui"], feed=False)
@@ -528,8 +528,8 @@ class Gaps(unittest.TestCase):
         self.assertEqual(m.get(f"{DRIVE}.pub.keys"), {"W": True})
         game.advance(2.0)
         m.tick()
-        self.assertEqual(m.get(f"{DRIVE}.pub.keys"), {})
-        self.assertEqual(got, [(5, f"{DRIVE}.state", "turning"), (4, f"{DRIVE}.pub.keys", {})])   # each once
+        self.assertEqual(m.get(f"{DRIVE}.pub.keys"), [])                            # (an empty table, off the wire)
+        self.assertEqual(got, [(5, f"{DRIVE}.state", "turning"), (4, f"{DRIVE}.pub.keys", [])])   # each once
         self.other_branch()
         game.set(f"{DRIVE}.state", "walking")
         game.advance(2.0)                                                           # it found something: 2 s again
@@ -560,9 +560,9 @@ class Gaps(unittest.TestCase):
         m.tick()
         self.assertEqual(names(game, self.base), ["lab.state.changes", "lab.state.watch", "lab.state.get",
                                                   "lab.state.changes"])
-        self.assertEqual(m.snapshot(DRIVE), {"phase": "running", "pub": {"keys": {}}, "state": "turning", "beat": 1})
+        self.assertEqual(m.snapshot(DRIVE), {"phase": "running", "pub": {"keys": []}, "state": "turning", "beat": 1})
         self.assertEqual(got, [(f"{DRIVE}.beat", 1, None, None),
-                               (f"{DRIVE}.pub.keys", {}, None, True),               # (a cell is told whole)
+                               (f"{DRIVE}.pub.keys", [], None, True),               # (a cell is told whole)
                                (f"{DRIVE}.run", None, True, True), (f"{DRIVE}.state", "turning", None, True)])
         self.assertEqual([(i["full"], i["lost"], i["reload"]) for i in infos], [(True, True, False)])
         self.assertEqual(m.reads, 2)
@@ -590,9 +590,12 @@ class GapsForSure(unittest.TestCase):
         game.lose(1)
         game.set(f"{DRIVE}.pub.keys", {})
         self.assertEqual(m.get(f"{DRIVE}.pub.keys"), {"W": True})
+        got = []
+        m.on(DRIVE, lambda rec: got.append(rec["seq"]))
         game.beat("act.drive")                                                      # its prev never came
-        self.assertEqual(m.get(f"{DRIVE}.pub.keys"), {})
+        self.assertEqual(m.get(f"{DRIVE}.pub.keys"), [])
         self.assertEqual((names(game, self.base), m.gaps), (["lab.state.changes"], 1))
+        self.assertEqual(got, [game.seq - 1, game.seq])                             # told in the order they were written
 
 
 class Reloads(unittest.TestCase):
@@ -754,21 +757,52 @@ class Lease(unittest.TestCase):
             if len(game.asked("state.watch")) > before:
                 watches.append(game.clock.now())
         self.assertEqual(watches, [30.0, 60.0, 90.0])
-        self.assertEqual(set(names(game, 3)), {"lab.state.watch"})                  # it said its epoch: no more asked
-        self.assertEqual(game.leases[DRIVE], 150.0)
+        self.assertEqual(set(names(game, 3)), {"lab.state.watch"})                  # the tree stood still: no more asked
+        self.assertEqual(game.leases[m.who][DRIVE], 150.0)
+        self.assertEqual({a["who"] for a in game.asked("state.watch")}, {m.who})    # the same name each time
 
     def test_a_watch_that_names_no_epoch_is_followed_by_a_check(self):
         game, m = pair()
         game.set(f"{DRIVE}.run", 1)
+        game.answer("state.watch", lambda args: {"seq": game.seq})                  # (WuxianKit's names it)
         game.advance(30.0)
         m.tick()
         self.assertEqual(names(game, 3), ["lab.state.watch", "lab.state.changes"])
         self.assertEqual(game.calls[-1][1], {"since": 1, "prefixes": [DRIVE], "epoch": 1})
 
+    def test_a_record_nothing_followed_is_found_at_the_renewal(self):
+        game, m = pair(epochs=True, prevs=True)
+        game.machine("act.drive", run=1, phase="running", pub={"keys": {"W": True}})
+        base = len(game.calls)
+        game.lose(1)
+        game.set(f"{DRIVE}.pub.keys", {})                                           # lost, and nothing comes after it
+        game.advance(29.0, step=1.0)
+        m.tick()
+        self.assertEqual((len(game.calls), m.get(f"{DRIVE}.pub.keys")), (base, {"W": True}))
+        game.advance(1.0)
+        m.tick()                                                                    # the watch: the tree moved on
+        self.assertEqual(names(game, base), ["lab.state.watch", "lab.state.changes"])
+        self.assertEqual(m.get(f"{DRIVE}.pub.keys"), [])
+        game.advance(30.0)
+        m.tick()
+        self.assertEqual(names(game, base), ["lab.state.watch", "lab.state.changes", "lab.state.watch"])
+
+    def test_who(self):
+        game = lab.FakeGame()
+        a = lab.Mirror([DRIVE], call=game.call, clock=game.clock)
+        b = lab.Mirror([DRIVE], call=game.call, clock=game.clock, who="act:left-1")
+        self.assertRegex(a.who, r"^mirror\.\d+\.\d+$")
+        a.tick()
+        b.tick()
+        self.assertEqual(sorted(game.leases), sorted([a.who, "act:left-1"]))        # each its own lease
+        for bad in ("", "a b", "x" * 41, 5):
+            with self.assertRaises(ValueError):
+                lab.Mirror([DRIVE], who=bad)
+
     def test_no_lease(self):
         game, m = pair(lease=0)
         game.set(f"{DRIVE}.run", 1)
-        self.assertEqual(game.asked("state.watch"), [{"prefixes": [DRIVE], "seconds": 10.0}])    # around the read
+        self.assertEqual(game.asked("state.watch"), [{"prefixes": [DRIVE], "seconds": 10.0, "who": m.who}])
         game.advance(300.0)
         m.tick()
         self.assertEqual(len(game.calls), 3)
@@ -779,10 +813,10 @@ class Lease(unittest.TestCase):
         clock = lab.FakeClock(5000.0)
         m.use_clock(clock)
         m.tick()                                                                    # what was due is due now
-        self.assertEqual(names(game, 3), ["lab.state.watch", "lab.state.changes"])
+        self.assertEqual(names(game, 3), ["lab.state.watch"])
         clock.advance(29.0)
         m.tick()
-        self.assertEqual(len(game.calls), 5)
+        self.assertEqual(len(game.calls), 4)
 
 
 class Machines(unittest.TestCase):
@@ -945,7 +979,9 @@ class FollowingAnExtension(unittest.TestCase):
         self.assertEqual((self.m.ready, self.m.stale), (True, False))
         self.assertEqual([c["cap"] for c in self.t.calls],
                          ["lab.state.watch", "lab.state.get", "lab.state.get", "lab.state.changes"])
-        self.assertEqual(self.t.calls[0]["args"], {"prefixes": [DRIVE, "ui.window.MailFrame"], "seconds": 60.0})
+        self.assertEqual(self.t.calls[0]["args"], {"prefixes": [DRIVE, "ui.window.MailFrame"], "seconds": 60.0,
+                                                   "who": self.m.who})
+        self.assertRegex(self.m.who, r"^act\.\d+$")                                # the extension's id and a number
         self.assertEqual(self.m.snapshot(DRIVE), {"run": 1, "phase": "running"})
 
     def test_records_come_as_heard_items(self):
@@ -963,13 +999,14 @@ class FollowingAnExtension(unittest.TestCase):
         self.t.initialize()
         self.m.tick()
         rec = {"seq": 1, "t": 5.0, "by": "start", "path": f"{DRIVE}.phase", "to": "running"}
-        self.t.notify("heard", {"entry": "state:sm.act.drive",
-                                "item": {"source": "state", "kind": "state", "data": rec, "time": 1}})
-        self.t.notify("heard", {"entry": "state:sm.act.drive",                      # the prefix as its topic: too
-                                "item": {"source": "state", "topic": "sm.act.drive", "time": 1,
+        self.t.notify("heard", {"entry": "state:sm.act.drive",                      # as WuxianKit sends it: flat
+                                "item": dict(rec, id=7, source="state", time=1, epoch=1, prev=0)})
+        self.t.notify("heard", {"entry": "state:sm.act.drive",                      # a record in the item's data: too
+                                "item": {"source": "state", "time": 1,
                                          "data": dict(rec, seq=2, path=f"{DRIVE}.state", to="walking")}})
         self.t.settle()
         self.assertEqual(self.m.snapshot(DRIVE), {"phase": "running", "state": "walking"})
+        self.assertEqual(self.m.records(DRIVE)[0], rec)                             # the core's own fields left out
 
     def test_the_game_is_away(self):
         self.t.initialize()
@@ -996,25 +1033,39 @@ class FollowingAnExtension(unittest.TestCase):
 
     def test_the_other_capabilities(self):
         self.t.initialize()
-        remote = lab.Game(self.ext.call)
+        remote = lab.Game.of(self.ext)
         self.game.machine("act.drive", run=2, phase="done", state="walking", end={"reason": "done"})
-        self.assertEqual(remote.get(f"{DRIVE}.phase"), "done")
-        self.assertEqual(remote.get(prefix="sm.act"), {"drive": {"run": 2, "phase": "done", "state": "walking",
-                                                                 "end": {"reason": "done"}}})
-        self.assertIsNone(remote.get(prefix="sm.nothing"))
-        self.assertEqual(remote.machines(), [{"machine": "act.drive", "run": 2, "phase": "done", "state": "walking"}])
-        self.assertEqual(remote.status("act.drive")["run"], 2)
-        self.assertEqual(remote.wait_end("act.drive", run=2), {"ok": True, "run": 2, "phase": "done",
-                                                               "reason": "done"})
+        self.assertEqual(remote.get(f"{DRIVE}.phase"), {"value": "done", "seq": 4})         # as the game answers
+        self.assertEqual(remote.get(f"{DRIVE}.beat"), {"none": True, "seq": 4})
+        self.assertEqual(remote.get(prefix="sm.act"), {"seq": 4, "tree": {"drive": {
+            "run": 2, "phase": "done", "state": "walking", "end": {"reason": "done"}}}})
+        self.assertEqual(remote.get(prefix="sm.nothing"), {"tree": [], "seq": 4})           # (an empty Lua table)
+        self.assertEqual((remote.cell(f"{DRIVE}.phase"), remote.cell(f"{DRIVE}.beat"), remote.cell(f"{DRIVE}.beat", 0)),
+                         ("done", None, 0))
+        self.assertEqual((remote.branch("sm.act")["drive"]["run"], remote.branch("sm.nothing")), (2, {}))
+        row = remote.machines()[0]
+        self.assertEqual({k: row[k] for k in ("machine", "run", "phase", "state", "reason")},
+                         {"machine": "act.drive", "run": 2, "phase": "done", "state": "walking", "reason": "done"})
+        self.assertEqual({k: remote.status("act.drive")[k] for k in ("machine", "run", "seq")},
+                         {"machine": "act.drive", "run": 2, "seq": 4})
+        self.assertEqual(remote.wait_end("act.drive", run=2), {"ok": True, "machine": "act.drive", "run": 2,
+                                                               "phase": "done", "reason": "done"})
+        self.assertEqual(remote.wait_end("act.drive", run=2, block=False)["ended"], True)   # as it came
         self.assertEqual(remote.wait({"path": f"{DRIVE}.phase", "eq": "done"}), {"ok": True, "seq": 4})
-        self.assertEqual(remote.wait({"path": f"{DRIVE}.phase", "eq": "x"})["wait"], 1)
-        remote.post("act.drive", 2, "halted", {"why": "link"})
-        self.assertEqual(self.game.posts, [{"machine": "act.drive", "run": 2, "event": "halted",
+        self.assertEqual(remote.wait({"path": f"{DRIVE}.phase", "eq": "x"}, block=False), {"wait": 1, "seq": 4})
+        self.game.begin("act.drive", "walking")
+        self.assertEqual(remote.post("act.drive", 3, "halted", {"why": "link"}), {"run": 3, "phase": "running"})
+        self.assertEqual(self.game.posts, [{"machine": "act.drive", "run": 3, "event": "halted",
                                             "data": {"why": "link"}}])
-        for fn in (remote.pause, remote.cancel, remote.resume):
-            fn("act.drive")
-        self.assertEqual([n for n, _ in self.game.calls[-3:]], ["lab.sm.pause", "lab.sm.cancel", "lab.sm.resume"])
-        self.assertEqual(self.game.asked("sm.cancel"), [{"machine": "act.drive"}])
+        self.assertEqual(remote.pause("act.drive"), {"run": 3, "phase": "paused"})
+        self.assertEqual(remote.resume("act.drive", 3)["steps"][0]["result"], {"run": 3, "phase": "running"})
+        self.assertEqual(remote.cancel("act.drive", run=3), {"run": 3, "phase": "cancelled"})
+        self.assertEqual([n for n, _ in self.game.calls[-3:]], ["lab.sm.pause", "lab.sm.resume", "lab.sm.cancel"])
+        self.assertEqual(self.game.asked("sm.cancel"), [{"machine": "act.drive", "run": 3}])
+        self.assertEqual(self.game.tree.get(f"{DRIVE}.end"), {"reason": "cancelled", "detail": "agent"})
+        with self.assertRaises(wk.ExtensionError) as cm:                            # what the game refuses: its words
+            remote.pause("act.drive")
+        self.assertIn("act.drive is not running", cm.exception.message)
         with self.assertRaises(wk.ExtensionError):
             self.ext.call("lab.sm.nothing")
 
@@ -1042,8 +1093,9 @@ class FollowingAnExtension(unittest.TestCase):
         self.assertEqual(t.call("arrived", {"seconds": 5}), {"ok": True, "run": 1, "phase": "failed",
                                                              "reason": "blocked", "detail": "a wall"})
         game.advance(31.0)                                                          # taken: advance ticks it
-        self.assertEqual([c["cap"] for c in t.calls][-1], "lab.state.changes")      # (after the watch's renewal)
-        for word in ("lab.PREFIX", "lab.sm.Machine", "lab.sm.Executor", "lab.FakeGame", "kit.state", "reload"):
+        self.assertEqual([c["cap"] for c in t.calls][-1], "lab.state.watch")        # (the watch's renewal)
+        for word in ("lab.PREFIX", "lab.sm.Machine", "lab.sm.Executor", "lab.FakeGame", "kit.state", "reload",
+                     "lab.Game.of(ext)", "prev", "epoch", "cut: true", "kit.state.waited", "game.begin("):
             self.assertIn(word, text)
 
     def test_with_its_ticker_and_the_real_clock(self):

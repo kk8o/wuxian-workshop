@@ -187,23 +187,28 @@ for wake in app:                                       # 一直等到下一个�
 |---|---|
 | `lab.state.Mirror(prefixes, call)` | 游戏状态树若干前缀的只读副本。`feed(记录或条目)`、`feed_event(kit.state 事件的数据)`、`resync()`、`tick()`；`get(path)`（可以读到格里面的字段）、`snapshot(prefix)`、`on(prefix, fn)`、`when(cond, fn)`、`wait(cond, timeout)` 都在本机回答 |
 | `lab.state.follow(ext 或 client, prefixes)` | 接好线的镜像：扩展听来源 `state`（`@ext.on("state:<前缀>")`）、用 `ext.call` 读；`Client` 读总线事件 `kit.state`。自带每 0.25 秒一次的 `tick` 线程 |
-| `lab.state.Cond(spec)` | 条件：叶子 `{"path": …, "eq" / "ne" / "has" / "among" / "match" / "gt" / "lt" / "near"+"within" / "changed" / "note": …}`，组合 `all`、`any`、`none` |
+| `lab.state.Cond(spec)` | 条件：叶子 `{"path": …, "eq" / "ne" / "has" / "among" / "match" / "gt" / "lt" / "near"+"within" / "changed" / "note": …}`，组合 `{"all": […]}`、`{"any": […]}`、`{"none": 条件}`；`Cond.wire(spec)` 是游戏的能力收的写法 |
 | `lab.state.Tree()` | 本进程自己的状态树（本机机器写它；测试里的游戏） |
 | `lab.sm.Machine(spec)` | 本机的机器，语义同游戏里的：`enter` / `exit` / `on` / `every` / `after` / `when` / `activity`（生成器），自己的线程加信箱，一次一条；状态只在本机的 `m.tree` |
-| `lab.sm.Executor(store, machine, keys=, pulse=, release=)` | 执行器的纯逻辑：按 `pub.keys`、`pub.pulse.n` 对齐；`keys` 空、心跳 3 秒没变、机器不在跑、游戏重载时调 `release(原因)` |
-| `lab.Game(call)` | 各能力一个方法（`get`、`changes`、`watch`、`wait`、`machines`、`status`、`pause`、`cancel`、`resume`、`wait_end`、`post`） |
-| `lab.FakeGame(t)`、`lab.FakeClock()` | 测试用：假的游戏状态树与能力（配 `ExtensionTest`，或单独当 `Mirror` 的 `call`），假时钟；`game.take(镜像、机器、执行器)` 把被测代码自己建的接管过来（停掉 `follow` 的线程、换成假时钟），之后 `game.advance(秒)` 推时钟并替它们 tick |
+| `lab.sm.Executor(store, machine, keys=, pulse=, release=)` | 执行器的纯逻辑：按 `pub.keys`、`pub.pulse.n` 对齐；`keys` 空（`{}`、`[]`、没有这一格都算）、心跳 3 秒没变、机器不在跑、游戏重载时调 `release(原因)`。两次 run 之间不按上一次留下的键；新 run 的第一个脉冲即使和上一次的一模一样也算新的；整枝重读带回来的脉冲不打 |
+| `lab.Game(call, events=None)`、`lab.Game.of(ext 或 client)` | 各能力一个方法，答复就是游戏答的：`get(path)` 是 `{value, seq}` 或 `{none: true, seq}`，`get(prefix=…)` 是 `{tree, seq}`（`cell(path)`、`branch(prefix)` 只给值和那一枝）；`changes`、`watch(prefixes, seconds, who)`、`machines`、`status`、`pause` / `cancel` / `post`（答 `{run, phase}`）、`resume`（提案）。`wait(cond, timeout)`、`wait_end(machine, run, timeout)` 把游戏自己的等待看到结束：有 `events`（`Client.events`）时先订 `kit.state.waited` 再发起（游戏只发给在听的人），没有（本机扩展听不到总线事件）时每 0.5 秒再问一次；界面重载答 `{ok: False, reload: True}`；`block=False` 给能力的原样答复 |
+| `lab.FakeGame(t)`、`lab.FakeClock()` | 测试用：假的游戏状态树与能力，答复和条目的形状同 WuxianKit（配 `ExtensionTest`，或单独当 `Mirror` 的 `call`），假时钟；`game.begin(机器, 状态, pub=…)` / `game.finish(机器, 阶段)` 按游戏的写法写一次 run 的第一批和最后一批；`game.take(镜像、机器、执行器)` 把被测代码自己建的接管过来（停掉 `follow` 的线程、换成假时钟），之后 `game.advance(秒)` 推时钟并替它们 tick |
 
 镜像怎么保持正确：
 
-- 序号是整棵树的，只听几个前缀时序号天然有空缺。条目带 `prev`（游戏在这一路上发的前一条的序号）时，没见过 `prev` 就是确定的缺口，当场用 `changes(since)` 补读；不带 `prev` 时空缺只算「可能的缺口」，最多每 2 秒核对一次，连续没查到东西就拉长到 10 秒。
+- 来源 `state` 的条目就是记录本身，外加核心给的 `id`、`source`、`time` 和 `epoch`（界面会话）、`prev`（这一个听条目上发的前一条的序号，第一条是 0）。
+- 序号是整棵树的，只听几个前缀时序号天然有空缺，所以缺口按 `prev` 判断：没见过 `prev` 就是确定的缺口，先用 `changes(since)` 补读、再收这一条，副本按顺序走过漏掉的记录。别的监听者听了更宽的前缀时，工坊把听条目合并，`prev` 按合并后的条目数，镜像会看到一个自己不该有的 `prev`：这样的补读查不到东西，之后改成最多每 2 秒核对一次，连续没查到就拉长到 10 秒。不带 `prev` 的来路（总线事件 `kit.state`、手喂的记录）一直按这种「可能的缺口」处理。
+- 最后一条记录丢了、后面再没有记录时 `prev` 看不出来：每次续租（默认 30 秒）发现树的序号往前走了，就核对一次。
+- 条目有大小限制：文字超过 500 字节被截断（末尾是 `…`）、表超过 6 层被去掉，整条超过 1,700 字节时文字先截到 120 字节、还超就把表全部去掉，并带 `cut = true`。镜像遇到这样的记录（`lab.may_be_cut`）改用 `lab.state.get` 读这一格，通知出去的记录带 `reread: True`；`mirror.rereads` 是次数。
+- 空表在线上是 `[]`（Lua 的空表分不出列表和字典）。条件和执行器把 `{}`、`[]` 当成同一个空表；副本里存的是线上来的 `[]`。
+- 镜像的 `watch` 带自己的名字 `who`，租约是它自己的：默认 `mirror.<进程号>.<序号>`，`follow(ext, …)` 给的是 `<扩展编号>.<序号>`；要和别人共用一份就自己传 `who=`。镜像关掉时不退租，等它到期。
 - `more`、`lost`、`reset`、`epoch` 变了：当场读；`lost` / `reset` / 新 `epoch` 整枝重读（`watch` → 各前缀 `get` → `changes`），和旧副本不一样的格以带 `resync: true` 的记录通知订阅者。
 - `epoch` 变了（界面重载）：副本里还没结束的机器先在本机以 `phase = "failed"`、`end = {reason: "reload"}` 结束（记录带 `reload: true`），`on_sync` 收到 `{reload: True, ended: [...]}`。
 - 游戏不在：`mirror.stale`、`mirror.error`，按 1、2、5、10、30、60 秒重试。
 
 游戏问不了的时候（`follow` 给扩展接的线：initialize 还没答完）镜像什么都不问，也不算失败。
 
-测试在 `tests/sdk/test_lab_cond.py`、`test_lab_mirror.py`、`test_lab_machine.py`、`test_lab_executor.py`，除几个线程连通测试外全用假时钟。
+测试在 `tests/sdk/test_lab_cond.py`、`test_lab_mirror.py`、`test_lab_machine.py`、`test_lab_executor.py`、`test_lab_game.py`（按游戏真实的答复与条目），除几个线程连通测试外全用假时钟。和真的扩展框架对过的在 `tests/daemon/test_state_kit.py`、`test_state_process.py`：环境变量 `WUXIAN_KIT` 指向 WuxianKit 仓库时才跑，没有就跳过。
 
 ## 测试
 

@@ -227,7 +227,7 @@ class Following(Base):
         game.take(ex, machine)
         self.assertIs(ex.clock, game.clock)
         self.assertIs(machine.clock, game.clock)
-        tree.patch({f"{DRIVE}.phase": "running", f"{DRIVE}.pub.keys": {"W": True}})
+        tree.patch({f"{DRIVE}.run": 1, f"{DRIVE}.phase": "running", f"{DRIVE}.pub.keys": {"W": True}})
         game.advance(3.0, step=1.0)                                                 # its ticks come from advance
         self.assertEqual(self.took(), [("keys", {"W": True}), ("release", "silent")])
 
