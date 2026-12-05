@@ -26,6 +26,19 @@ class Defaults(unittest.TestCase):
         self.assertTrue(r.report_step("step_2"))
         self.assertFalse(r.report_step("Step"))
 
+    def test_the_ids_no_extension_can_have(self):
+        """extension.reserved as WuxianKit's table has it (Core/Kit.lua): app (the apps' wakes), lab (the lab's own
+        extension) and the state tree's branches state, sm and ui; a manifest that lists them is the one that counts"""
+        self.assertEqual(V.Rules()["extension.reserved"], ["app", "lab", "state", "sm", "ui"])
+        for eid in ("app", "lab", "state", "sm", "ui"):
+            problem = M.id_problem(eid)
+            self.assertIsNotNone(problem, eid)
+            self.assertIn("lab, state, sm, ui are reserved", problem["hint"])
+        self.assertIsNone(M.id_problem("states"))
+        M.use_kit({"extensions": [], "limits": {"extension.reserved": ["app", "plan"]}})     # another WuxianKit's list
+        self.assertIsNone(M.id_problem("ui"))
+        self.assertIsNotNone(M.id_problem("plan"))
+
     def test_limits_override_and_bad_ones_keep_the_default(self):
         r = V.Rules({"app.hear.max": 20, "app.id": "^[a-z]{1,4}$", "app.reserved": ["stop"], "option.max": 8.0,
                      "report.step": "(", "local.max": "many", "app.see.max": -1, "unknown.key": 3,

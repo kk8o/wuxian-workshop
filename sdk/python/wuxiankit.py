@@ -776,7 +776,8 @@ SPEC_HINT = ("string number boolean table any; a|b for either; words that are no
 LIMITS = {
     "name.bytes": 64,
     "extension.id": "[a-z][a-z0-9_]*",
-    "extension.reserved": ["app"],
+    # (app.<id> are the apps' wakes; lab is the lab's own extension; state, sm and ui are the state tree's)
+    "extension.reserved": ["app", "lab", "state", "sm", "ui"],
     "app.id": "[a-z][a-z0-9_]*", "app.id.bytes": 24,
     "app.reserved": ["help", "lang", "no", "yes"],          # (/wk's own words: the manifest fills them in)
     "app.title.bytes": 48, "app.hint.bytes": 120, "app.label.bytes": 24, "app.word.bytes": 32,
@@ -1746,24 +1747,6 @@ def hears_in(workshop) -> Optional[bool]:
     return None if m is None else tuple(int(n) for n in m.groups()) >= HEARS_WORKSHOP
 
 
-STATE_SOURCE = "state"                   # WuxianKit's state tree as a source (a preview: wuxiankit.lab)
-
-
-def _hears(what: str, source: str, item) -> bool:
-    """hear_matches, and for the source `state`: what is a path prefix, and it hears the record (the item's data)
-    whose path is that prefix or below it (state:sm.act.drive hears sm.act.drive.phase)"""
-    if hear_matches(what, source, item):
-        return True
-    if source != STATE_SOURCE or not isinstance(item, dict) or item.get("source") != source:
-        return False
-    data = item.get("data")
-    path = data.get("path") if isinstance(data, dict) else None
-    if not isinstance(path, str):
-        path = item.get("topic")
-    prefix = what[:-2] if what.endswith(".*") else what
-    return isinstance(path, str) and (path == prefix or path.startswith(prefix + "."))
-
-
 def _first_paragraph(doc: Optional[str]) -> str:
     return " ".join((inspect.cleandoc(doc or "").split("\n\n") or [""])[0].split())
 
@@ -2123,7 +2106,7 @@ class Extension:
         if not isinstance(item, dict):
             return []
         return [i for i, h in enumerate(self._ons)
-                if any(_hears(what, source, item) for _, source, what in h["entries"]) and holds(h["when"], item)]
+                if any(hear_matches(what, source, item) for _, source, what in h["entries"]) and holds(h["when"], item)]
 
     def report(self, app: str, key: str, state: str, *, step: Optional[str] = None, text: Optional[str] = None,
                done: Optional[float] = None, total: Optional[float] = None, retry: Optional[float] = None,
@@ -2922,8 +2905,10 @@ class ExtensionTest:
         function that hears it, in this thread, in the order they were declared: what they return, a list (what one
         raises comes out here). The item is made from entry: {source, data (default {}), time} with topic and kind for
         game (game:combat.start: topic combat, kind combat.start), topic for bus, channel for chat, kind
-        <source>.<what> for the rest (route:step: route.step; voice:said: voice.said); or give item (an entry with *
-        needs one), which entry must hear. A function whose when does not hold is not called ([] when none is);
+        <source>.<what> for the rest (route:step: route.step; voice:said: voice.said); of the state tree's source it
+        is a record of the cell at that path, data's fields its own (hear("state:sm.act.drive.phase", {"seq": 7,
+        "to": "running"}): {source, path, seq, to, time}); or give item (an entry with * needs one), which entry
+        must hear. A function whose when does not hold is not called ([] when none is);
         AssertionError when no function's entries hear it at all. initialize runs first when it has not; what the
         functions told meanwhile (a source's emit) is in events when this returns. (The notification itself, as the
         workshop sends it: notify("heard", {"entry": ..., "item": {...}}), then settle())"""
@@ -2941,19 +2926,23 @@ class ExtensionTest:
                 item["topic"] = what
             elif source == "chat":
                 item["channel"] = what
+            elif source == STATE_SOURCE:                 # the state tree's: the record's fields are the item's own
+                item.update(dict(data or {}), source=source, path=what)
             else:
                 item["kind"] = f"{source}.{what}"
-            item.update(data=dict(data or {}), time=round(time.time(), 3))
+            if source != STATE_SOURCE:
+                item["data"] = dict(data or {})
+            item["time"] = round(time.time(), 3)
         else:
             item = json.loads(json.dumps(item))
             item.setdefault("source", source)
             if data is not None:
                 item.setdefault("data", data)
             item.setdefault("time", round(time.time(), 3))
-        if not _hears(what, source, item):
+        if not hear_matches(what, source, item):
             raise AssertionError(f"hear: {entry} does not hear the item {item!r}")
         hearing = [h for h in self.ext._ons
-                   if any(_hears(w, s, item) for _, s, w in h["entries"])]
+                   if any(hear_matches(w, s, item) for _, s, w in h["entries"])]
         if not hearing:
             told = sorted({e for h in self.ext._ons for e, _, _ in h["entries"]})
             raise AssertionError(f"hear: no @ext.on function hears {entry} (they hear: {', '.join(told) or 'nothing'})")

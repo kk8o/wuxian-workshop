@@ -228,13 +228,17 @@ class TestHear(Base):
                                                         {"entry": "state:ui.window.AuctionHouseFrame"},
                                                         {"entry": "state:ui.window"}, {"entry": "state:ui.Window"}])
         self.assertEqual(wk.check_description("pd", self.ext.describe())[1], [])
-        self.assertEqual(self.t.hear("state:ui.window.MailFrame.open", {"to": True}), ["frames", "window"])
-        self.assertEqual(got[0]["kind"], "state.ui.window.MailFrame.open")
-        record = {"source": "state", "kind": "state.change", "data": {"path": "ui.window.AuctionHouseFrame.state.results",
-                                                                     "to": 3}}
+        self.assertEqual(self.t.hear("state:ui.window.MailFrame.open", {"seq": 7, "to": True}), ["frames", "window"])
+        self.assertEqual({k: got[0][k] for k in ("source", "path", "seq", "to")},     # a record of that cell, flat as
+                         {"source": "state", "path": "ui.window.MailFrame.open", "seq": 7, "to": True})   # the game's
+        self.assertNotIn("data", got[0])
+        record = {"source": "state", "seq": 8, "path": "ui.window.AuctionHouseFrame.state.results", "to": 3,
+                  "epoch": 1, "prev": 7}                                    # WuxianKit's item: the path at its top
         self.assertEqual(self.t.hear("state:ui.window.AuctionHouseFrame", item=record), ["frames", "window"])
-        self.assertEqual(self.t.hear("state:ui.window", item=dict(record, data={"path": "ui.window.BankFrame"})),
+        self.assertEqual(self.t.hear("state:ui.window", item=dict(record, path="ui.window.BankFrame.open")),
                          ["window"])
+        inside = {"source": "state", "kind": "state.change", "data": {"path": "ui.window.BankFrame", "to": 3}}
+        self.assertEqual(self.t.hear("state:ui.window", item=inside), ["window"])    # (a path in its data: heard too)
         for bad in ("state:*", "state:ui..x", "state:ui.Mail-Frame", "state:a.b.c.d.e.f.g.h.i", "state:" + "a" * 121):
             with self.assertRaises(ValueError, msg=bad) as cm:
                 self.ext.on(bad)

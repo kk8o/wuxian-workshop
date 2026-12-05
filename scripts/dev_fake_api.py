@@ -776,7 +776,7 @@ class Fake:
                 why="exited with code 1 after 0.4 s: ModuleNotFoundError: No module named 'httpx'",
                 caps=[cap("text", "see", "翻译一段", "Translates text.", {"text": "string", "to": "zh | en"}, 60)],
                 broken="ModuleNotFoundError: No module named 'httpx'"),
-            ext("lab", "实验", "off", enabled=False, described=False),
+            ext("bench", "实验", "off", enabled=False, described=False),     # (not "lab": WuxianKit keeps that id)
             ext("facts", "图鉴速查", "stopped", start="workshop", described=False, approval="needed", since=now - 90,
                 adds=dict(guild=dict(wake=dict(call="facts.lookup", timeout=3.0), skill=r"skills\guild-chat.md"),
                           companion=dict(skill=r"skills\companion.md")),
@@ -1120,7 +1120,7 @@ class Fake:
         """a new entry: no capabilities yet, not running, waiting for the player unless the setting allows it. where:
         game (no command; its addon is the WuxianKit extension <id>), local or both (its addon is <id>_game); None: both
         with addons, else local. The game lists what its addons bring after it starts again"""
-        seed = self.local_seed()["lab"]
+        seed = self.local_seed()["bench"]
         where = where or ("both" if addons else "local")
         e = dict(seed, id=eid, title=title, path=path, enabled=True, state="stopped", since=time.time(),
                  approval="needed", addons=[dict(folder=f, version=v, state=s) for f, v, s in addons], where=where,

@@ -38,7 +38,8 @@ SPEC_HINT = ("string number boolean table any; a|b for either; words that are no
 LIMITS = {
     "name.bytes": 64,
     "extension.id": "[a-z][a-z0-9_]*",
-    "extension.reserved": ["app"],
+    # (app.<id> are the apps' wakes; lab is the lab's own extension; state, sm and ui are the state tree's)
+    "extension.reserved": ["app", "lab", "state", "sm", "ui"],
     "app.id": "[a-z][a-z0-9_]*", "app.id.bytes": 24,
     "app.reserved": ["help", "lang", "no", "yes"],          # (/wk's own words: the manifest fills them in)
     "app.title.bytes": 48, "app.hint.bytes": 120, "app.label.bytes": 24, "app.word.bytes": 32,
