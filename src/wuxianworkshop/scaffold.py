@@ -838,8 +838,9 @@ ext:See("where", { title = L"WHERE", doc = "Returns where the player is: {zone, 
 ext:Event("moved", { doc = "The player entered another zone or subzone: {zone, subzone}",
 \tdata = { zone = "string", subzone = "string" } })
 
--- game events reach the extension while it is on. ext:On adds a handler each time it is called and a hot load runs
--- this file again, so the handlers are added once and call what the latest run left in ns
+-- game events reach the extension while it is on. A hot load runs this file again: WuxianKit 0.10.5 and later replaces
+-- the handlers of the last run, an older one adds more, so the guard adds them once and they call what the latest run
+-- left in ns (harmless from 0.10.5 on)
 function ns.Moved(self)
 \tself:Emit("moved", Where())
 end
