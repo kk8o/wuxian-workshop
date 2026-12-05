@@ -5,9 +5,11 @@ computer go to the process as heard {entry, item}, nothing after it stopped, its
 reactions' app opened again when its 12 hours expired."""
 import json
 import unittest
+from unittest import mock
 
-from tests.daemon.test_local_api import SOURCES_MANIFEST, LocalDaemon
+from tests.daemon.test_local_api import SOURCES_MANIFEST, LocalDaemon, kit_refuses
 from tests.local.util import until
+from wuxianworkshop.local.manifest import use_kit
 
 HEARS = [{"entry": "bus:path.arrived"}, {"entry": "hx:said", "when": {"data.text": "hi"}}]
 
@@ -143,6 +145,39 @@ class Hears(LocalDaemon, unittest.TestCase):
         self.assertIn("the game does not hear game:combat.begin", json.dumps(logs, ensure_ascii=False))
         self.ok("POST", "/api/local/stop", {"id": "hx"})
         self.assertTrue(until(lambda: "hears_refused" not in self.row()))
+
+    def test_a_source_the_game_gets_while_it_runs_is_heard_then(self):
+        """the player switches the lab module state on while the extension runs: WuxianKit's manifest lists the source
+        `state` from then on (kit.changed: the views read it again), and the entry that was left out is asked for,
+        with no restart of the extension and no reload"""
+        self.svc.kitside.kit_manifest_known = lambda: SOURCES_MANIFEST
+        self.addCleanup(use_kit, None)                                    # (the rules it takes with the manifest)
+        self.addCleanup(setattr, self.svc, "kit_sources", None)
+        self.svc.kit_manifest_used(SOURCES_MANIFEST)
+        self.add("hx", hears=[{"entry": "bus:path.arrived"}, {"entry": "state:sm.act.drive"}])
+        self.ok("POST", "/api/local/call", {"cap": "hx.echo", "args": {"text": ""}})
+        self.assertTrue(until(lambda: self.hearing() == ["bus:path.arrived"]), self.kit.calls)
+        self.assertTrue(until(lambda: "hears_refused" in self.row()))
+        self.assertIn("lab module state", self.row()["hears_refused"][0]["why"])
+        on = dict(SOURCES_MANIFEST, revision="r5", extensions=[
+            dict(e, sources=e["sources"] + [{"name": "state", "values": ["sm", "ui"]}]) if e["id"] == "kit" else e
+            for e in SOURCES_MANIFEST["extensions"]])
+        self.svc.kitside.kit_manifest_known = lambda: on
+        takes = lambda entry: None if entry.startswith("state:") else kit_refuses(entry)     # the game has it now
+        with mock.patch("tests.daemon.test_local_api.kit_refuses", takes):
+            self.svc.kit_manifest_used(on)                                # as a view of WuxianKit takes it
+            self.assertTrue(until(lambda: self.hearing() == ["bus:path.arrived", "state:sm.act.drive"]), self.kit.calls)
+            self.assertTrue(until(lambda: "hears_refused" not in self.row()))
+            beat = {"id": 3, "source": "state", "time": 1, "seq": 9, "t": 12.5, "by": "beat", "epoch": 1000,
+                    "prev": 8, "path": "sm.act.drive.beat", "to": 4}       # the item as WuxianKit sends it: flat
+            self.items({"id": 2, "source": "state", "time": 1, "seq": 8, "path": "sm.act.turn.beat", "to": 1,
+                        "epoch": 1000, "prev": 0}, beat)
+            self.assertTrue(until(lambda: len(self.heard()) == 1))
+            self.assertEqual(self.heard(), [{"entry": "state:sm.act.drive", "item": beat}])
+            opened = len(self.kit.asked("kit.app.open"))
+            self.svc.kit_manifest_used(dict(on, revision="r6"))           # another revision, the same sources:
+            self.ok("GET", "/api/local")                                  # nothing is asked again
+            self.assertEqual(len(self.kit.asked("kit.app.open")), opened)
 
     def test_a_refusal_without_a_catalog_leaves_out_that_extension(self):
         self.ok("POST", "/api/reactions/set", {"hear": "game:quest", "call": "sense.bags"})

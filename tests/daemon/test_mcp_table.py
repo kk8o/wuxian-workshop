@@ -691,7 +691,7 @@ class Options(unittest.TestCase):
         self.assertTrue(tools["local_extensions"].annotations.read_only_hint)
         self.assertFalse([n for n in tools if "approv" in n or "allow" in n])
         about = tools["local_extensions"].description
-        for word in kit_docs.STATES + ("since", "why", "command", "approval", "adds"):
+        for word in kit_docs.STATES + ("since", "why", "command", "approval", "adds", "lab_unmet", "absent"):
             self.assertIn(word, about)
         self.assertNotIn("failed:", about)
         self.assertIn("not_allowed", tools["extension_set"].description)

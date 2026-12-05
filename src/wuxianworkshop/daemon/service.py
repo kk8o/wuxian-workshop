@@ -176,6 +176,7 @@ class Service:
         self.local_mcp = None        # the daemon's own /mcp server (set by the server): its connections, its WuxianKit tools
         self.mcp_lazy = None         # the server.LazyMcp that builds it after the daemon listens (None: no MCP)
         self.kit_cache = KitCache(self.ui_session)   # what every view of WuxianKit asks, asked of the game once
+        self.kit_sources = None      # the sources of the WuxianKit manifest last in force, as text (kit_manifest_used)
         self.started = time.time()
         self.pending = {}            # job id -> (asyncio loop, future) of a run / load waiting for its RUN result
         self.describing = {}         # (UI session, addon, brief) -> the addon_api answer on its way: callers share it
@@ -389,7 +390,14 @@ class Service:
     # its backend; mcp/kit.py KitTools too)
 
     def kit_manifest_used(self, manifest):
+        """(a view of WuxianKit) the manifest in force is this one. When the sources it lists are other ones than
+        the last one's (an extension switched in the game; a lab module on: the state tree's source `state`), the
+        reactions look again at what the game hears: an entry they left out because the game had no such source
+        is asked for now, without waiting for the extension to start again or the UI to reload"""
         self.kitside.kit_manifest_used(manifest)
+        before, self.kit_sources = self.kit_sources, json.dumps(catalog_of(manifest), sort_keys=True)
+        if before is not None and before != self.kit_sources:
+            self.soon(self.reactor.refresh())
 
     def mcp_report(self, body):
         return self.access.mcp_report(body)

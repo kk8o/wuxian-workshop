@@ -860,22 +860,22 @@ def build_server(backend, name="wuxian"):
 
     @mcp.tool(annotations=READ_ONLY)
     async def local_extensions() -> dict[str, Any]:
-        """The extensions registered with 无限工坊, with revision (one more with every change) and home (the
-        extensions folder). Each: id, title, version,
-        author, homepage, path, origin (home: in the extensions folder; linked: registered where it is), enabled,
-        where (local: a process on this computer; game: in the game only, as addons; both), start (use: it starts at
-        its first call; workshop: with 无限工坊), state (off, stopped, starting, running, hung: it answers nothing,
-        its next call starts it afresh; stopping, exited: it ended by itself; backoff: it failed to start, 无限工坊
-        tries again later; game: no process, the game runs it) with since and why, pid, command (what it runs),
-        approval (ok; needed or changed: only the player approves it, see approval_note), requires and unmet
-        ([{what: workshop | kit, needs, has}]: a version it requires and does not find; without the workshop's it does
-        not start), addons (its game addons: [{folder, version, state}], state current, missing or differs
-        (extension_install or extension_load installs it), foreign (the game has another addon of that name: left
-        alone), listed (a catalog addon's folder name: never installed, rename it),
-        broken, unknown (no game folder known)), game ({extensions, state}: how the game lists its addons'
-        WuxianKit extensions) and player ({action, text}: what only the player can do now, or null; see
-        extension_wait), capabilities (their wk_ tools: wk_<id>_<name>), sources, options (with value), apps, skills,
-        adds (what it adds to apps: {app: {wake, skill}}), hears and heard ({count, dropped}: what its @ext.on got)."""
+        """The extensions registered with 无限工坊, with revision (it counts the changes) and home (the
+        extensions folder). Each: id, title, version, author, homepage, path, origin (home: in the extensions
+        folder; linked: registered where it is), enabled, where (local: a process on this computer; game: in the
+        game only, as addons; both), start (use: at its first call; workshop: with 无限工坊), state (off, stopped,
+        starting, running, hung: it answers nothing, the next call restarts it; stopping, exited: by itself;
+        backoff: it failed to start, tried again later; game: no process, the game runs it) with since and
+        why, pid, command, approval (ok; needed or changed: only the player approves it, see approval_note),
+        requires and unmet ([{what: workshop | kit, needs, has}]: a required version not found; without the
+        workshop's it does not start), lab and lab_unmet ([{id, needs, has, why: off | old | absent}]: the lab
+        modules (a preview) it uses, and those the game lacks: the player's switch in /wk), addons ([{folder,
+        version, state}], state current, missing or differs (extension_install or extension_load installs it),
+        foreign (another addon of that name: left alone), listed (a catalog addon's folder name: rename it),
+        broken, unknown (no game folder)), game ({extensions, state}: how the game lists its addons' WuxianKit
+        extensions) and player ({action, text}: what only the player can do now, or null; see extension_wait),
+        capabilities (their tools: wk_<id>_<name>), sources, options (with value), apps, skills, adds (to apps:
+        {app: {wake, skill}}), hears and heard ({count, dropped}: what @ext.on got)."""
         return await noted(await call(backend.local_extensions()))
 
     @mcp.tool(annotations=WRITES)
