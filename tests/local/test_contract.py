@@ -761,6 +761,20 @@ class Lab(Folder):
         self.assertEqual([p["where"] for p in found], ["initialize: hears: state:ui.bags"], found)
         self.assertEqual(self.found(self.manifest(start="workshop", lab={"state": 1}), described), [])
 
+    def test_a_path_with_capitals_and_one_the_tree_cannot_have(self):
+        self.write("main.py", 'from wuxiankit import Extension\next = Extension()\n\n\n'
+                              '@ext.on("state:ui.window.MailFrame.open", "state:ui.window.AuctionHouseFrame.*")\n'
+                              'def frames(item):\n    pass\n\n\n'
+                              '@ext.on("state:ui.window.Mail-Frame")\ndef never(item):\n    pass\n')
+        found = self.found(self.manifest(lab={"state": 1}))
+        self.assertEqual([p["where"] for p in found], ["main.py:10: state:ui.window.Mail-Frame"], found)
+        self.assertIn("'state:ui.window.Mail-Frame' is no path of the state tree", found[0]["message"])
+        self.assertIn("state:ui.window.MailFrame", found[0]["hint"])
+        found = self.found(self.manifest())                               # not declared: said of the first, once
+        self.assertEqual([p["where"] for p in found], ["main.py:5: state:ui.window.MailFrame.open",
+                                                       "main.py:10: state:ui.window.Mail-Frame"], found)
+        self.assertIn("which the manifest does not declare", found[0]["message"])
+
     def test_a_hear_of_the_manifests_apps(self):
         apps = [{"app": "watch", "title": "观察", "prompt": "watch", "hear": ["game:combat", "state:ui.auction"],
                  "reactions": [{"hear": "state:machine.fish", "call": "pmini.go"}]}]

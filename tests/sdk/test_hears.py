@@ -216,6 +216,34 @@ class TestHear(Base):
         self.assertIsNotNone(self.t.described)                    # initialize ran first
         self.assertIn({"entry": "route:step"}, self.t.described["hears"])
 
+    def test_the_state_tree_by_a_path(self):
+        """state:<path>: the path as the tree writes it (capitals too), heard with all under it; the rule is the
+        workshop's own (the shared block), so what the SDK takes the workshop takes"""
+        got = []
+        self.ext.on("state:ui.window.MailFrame.open", "state:ui.window.AuctionHouseFrame.*")(
+            lambda item: got.append(item) or "frames")
+        self.ext.on("state:ui.window")(lambda item: "window")
+        self.ext.on("state:ui.Window")(lambda item: "other case")
+        self.assertEqual(self.ext.describe()["hears"], [{"entry": "state:ui.window.MailFrame.open"},
+                                                        {"entry": "state:ui.window.AuctionHouseFrame"},
+                                                        {"entry": "state:ui.window"}, {"entry": "state:ui.Window"}])
+        self.assertEqual(wk.check_description("pd", self.ext.describe())[1], [])
+        self.assertEqual(self.t.hear("state:ui.window.MailFrame.open", {"to": True}), ["frames", "window"])
+        self.assertEqual(got[0]["kind"], "state.ui.window.MailFrame.open")
+        record = {"source": "state", "kind": "state.change", "data": {"path": "ui.window.AuctionHouseFrame.state.results",
+                                                                     "to": 3}}
+        self.assertEqual(self.t.hear("state:ui.window.AuctionHouseFrame", item=record), ["frames", "window"])
+        self.assertEqual(self.t.hear("state:ui.window", item=dict(record, data={"path": "ui.window.BankFrame"})),
+                         ["window"])
+        for bad in ("state:*", "state:ui..x", "state:ui.Mail-Frame", "state:a.b.c.d.e.f.g.h.i", "state:" + "a" * 121):
+            with self.assertRaises(ValueError, msg=bad) as cm:
+                self.ext.on(bad)
+            self.assertIn("is no path of the state tree", str(cm.exception))
+        with self.assertRaises(ValueError):
+            self.ext.on("game:Combat")                            # the other sources: lowercase, as before
+        self.assertEqual((wk.hear_split("state:ui.window.MailFrame.*"), wk.STATE_PATH.pattern),
+                         (("state", "ui.window.MailFrame"), r"^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+){0,7}\Z"))
+
     def test_item_given_when_and_errors(self):
         self.ext.on("bus:path.*", when={"data.ok": True})(lambda item: item["topic"])
         self.assertEqual(self.t.hear("bus:path.*", item=bus("path.stuck", ok=True)), ["path.stuck"])

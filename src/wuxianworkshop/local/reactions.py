@@ -31,7 +31,9 @@ first one not acknowledged, while they flow), and while the link stands by an ev
 (a few slots; bursts within REOPEN share one). The app has no lease, so no heartbeat: it takes one call into the game
 (one slot) each time the union changes, after each UI reload and when it expired (12 hours). A union over the
 kit's limit of one app's hear (app.hear.max, 16) is not refused: plan_hears merges it (bus entries by prefix, a source's
-kinds into their topic: the manifest's kinds, GAME_KINDS for an older WuxianKit's game) and, still over, shares it out among several such apps (HEAR_APPS: one more call each, no more per
+kinds into their topic: the manifest's kinds, GAME_KINDS for an older WuxianKit's game; the state tree's paths by
+whole segments, as they are written: state:ui.window.MailFrame.open and state:ui.window.AuctionHouseFrame into
+state:ui.window) and, still over, shares it out among several such apps (HEAR_APPS: one more call each, no more per
 event). WuxianKit refuses an app's whole hear for one entry it does not take: what its manifest says the game takes
 (catalog_of, entry_refused) is checked first, and an entry it would refuse stays out, told to whose it is; a refusal all
 the same is narrowed down one listener at a time (_tell_game).
@@ -209,8 +211,13 @@ def entry_refused(entry, catalog):
         return why
     source, what = split(entry)
     if source not in catalog:
+        if source == V.STATE_SOURCE:
+            return (f"{entry}: the game has no source state now: it is the lab module state's (a preview), which "
+                    f"only the player switches on, in the game (/wk, its settings, 实验室)")
         return (f"{entry}: no source {source} in the game (WuxianKit has {', '.join(sorted(catalog))}) nor an "
                 f"extension {source} on this computer")
+    if source == V.STATE_SOURCE:                 # a path of the state tree: no list of values says which there are
+        return None
     values, kinds = _source_of(catalog, source)
     if what == "*" or (values is None and kinds is None):
         return None
@@ -237,14 +244,17 @@ def _packs(union, most, kinds):
     bus:path.*; the topic itself stays: path.* does not hear it); a source's kinds (kinds: kinds_of, game's at least)
     into their topic when that topic or another of its kinds is there, the others as they are; a source other than
     bus whole (an item two apps heard would come twice; one over most is <source>:*). What <source>:* hears already
-    goes"""
+    goes. The state tree's paths by their first segment as bus's (_state_packs): by whole segments, their case kept,
+    and never state:*"""
     by = {}
     for entry in union:
         source, what = split(entry)
         by.setdefault(source, set()).add(what)
     packs = []
     for source, whats in sorted(by.items()):
-        if "*" in whats:
+        if source == V.STATE_SOURCE:
+            packs += _state_packs(whats)
+        elif "*" in whats:
             packs.append([f"{source}:*"])
         elif source == "bus":
             segments = {}
@@ -267,6 +277,28 @@ def _packs(union, most, kinds):
     return packs
 
 
+def _state_packs(paths):
+    """the state tree's paths heard, in packs by their first segment (a branch of the tree: ui, sm, an extension's):
+    a path that another one hears already goes (ui.window.MailFrame.open under ui.window), and what is left of a
+    branch, when more than one, becomes the longest path they share (ui.window.MailFrame.open and
+    ui.window.AuctionHouseFrame: ui.window; at least the branch). Whole segments only, their case as written: MailFrame
+    and Mailbox share nothing, ui.window and ui.Window neither"""
+    kept = sorted(p for p in paths if not any(q != p and V.state_under(q, p) for q in paths))
+    branches = {}
+    for p in kept:
+        branches.setdefault(p.split(".", 1)[0], []).append(p.split("."))
+    packs = []
+    for branch, group in sorted(branches.items()):
+        shared = group[0]
+        for parts in group[1:]:
+            n = 0
+            while n < min(len(shared), len(parts)) and shared[n] == parts[n]:
+                n += 1
+            shared = shared[:n]
+        packs.append([f"{V.STATE_SOURCE}:{'.'.join(shared)}"])
+    return packs
+
+
 def plan_hears(entries, most=None, apps=None, kinds=None):
     """The union of game entries as the temporary apps hear them: a list of shares, one per app (HEAR_APPS in order),
     each a sorted list of at most most entries (rules()'s app.hear.max), at most apps shares (app.temp.max); [] when
@@ -276,7 +308,7 @@ def plan_hears(entries, most=None, apps=None, kinds=None):
     again, so a wider entry only brings more items to drop. ReactionError when even that does not fit."""
     most = rules()["app.hear.max"] if most is None else most
     apps = min(rules()["app.temp.max"], len(HEAR_APPS)) if apps is None else min(apps, len(HEAR_APPS))
-    union = sorted({e for e in entries or () if split(e)})
+    union = sorted({":".join(parts) for parts in map(split, entries or ()) if parts})   # (as split keeps an entry)
     if not union:
         return []
     if len(union) <= most:
@@ -741,11 +773,13 @@ class Reactions:
             raise ReactionError("hear is one entry (a string), not a list: set one reaction per source, such as "
                                 "\"game:combat.start\"")
         parts = split(hear)
+        if not parts and isinstance(hear, str) and hear.startswith(V.STATE_SOURCE + ":"):
+            raise ReactionError(V.hear_problem(hear))
         if not parts:
             raise ReactionError("hear is one entry <source>:<what>, as an app's hear writes it: game:combat (a topic), "
                                 "game:combat.start (a kind), game:* (all), route:step, chat:guild, bus:demo.* or a "
                                 "source of an extension on this computer such as voice:said (what: lowercase letters, "
-                                "digits, _ and dots, or *)")
+                                "digits, _ and dots, or *); the state tree by a path, state:ui.window.MailFrame")
         why = V.hear_problem(hear)
         if why:
             raise ReactionError(why)

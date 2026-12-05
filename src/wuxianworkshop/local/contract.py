@@ -39,8 +39,8 @@ from pathlib import Path
 
 from . import manifest as M
 from . import pack as K
-from .validate import (LAB_FIELD, LAB_ID, LAB_PREFIX, json_type, lab_hear_module, lab_module, lab_unmet, lab_unmet_text,
-                       parse_spec, problem)
+from .validate import (LAB_FIELD, LAB_ID, LAB_PREFIX, hear_problem, json_type, lab_hear_module, lab_module, lab_unmet,
+                       lab_unmet_text, parse_spec, problem)
 
 SNAPSHOT = "files.json"            # what changed() compares with, in the extension's state folder
 LIST_MOST = 20                     # entries of one list of changed at most (counts gives the whole number)
@@ -725,13 +725,20 @@ def manifest_hears(m):
 
 def lab_hear_problems(m, sources, described, local_ids, lab):
     """the hears of a lab module's source (state:<path prefix>: the module state's) whose module the manifest does
-    not declare: one warning a module, none for one a call was said of. A local extension of the source's name is
-    that source: nothing is said"""
-    out = []
+    not declare: one warning a module, none for one a call was said of; and each whose path is none the state tree
+    can have (validate.hear_problem: segments of letters, digits and _, capitals as the tree writes them). A local
+    extension of the source's name is that source: nothing is said"""
+    out, bad = [], set()
     for entry, where in hear_entries(sources, described) + manifest_hears(m):
         module = lab_hear_module(entry)
-        if module is None or entry.split(":", 1)[0] in local_ids or module in lab["declared"] \
-                or module in lab["said"]:
+        if module is None or entry.split(":", 1)[0] in local_ids:
+            continue
+        why = hear_problem(entry)                           # a path the state tree cannot have: never heard
+        if why and entry not in bad:
+            bad.add(entry)
+            out.append(problem("warning", f"{where}: {entry[:80]}", why, "write the path as the state tree has it, "
+                                                                         "such as state:ui.window.MailFrame"))
+        if module in lab["declared"] or module in lab["said"]:
             continue
         lab["said"].add(module)
         out.append(lab_undeclared(f"{where}: {entry}", f"{entry} hears the state tree, which is", module))

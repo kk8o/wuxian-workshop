@@ -687,6 +687,12 @@ def check_apps(apps, where, out):
             out.append(problem("error", f"{at}.hear", "hear is a list of entries <source>:<what>",
                                '["game:combat", "route:*"]'))
             continue
+        heard = [state_hear(h) for h in a.get("hear") or []]            # the state tree's entries as kept
+        if None in heard:
+            n = heard.index(None)
+            out.append(problem("error", f"{at}.hear[{n}]", V.hear_problem(a["hear"][n].strip()),
+                               '"state:ui.window.MailFrame"'))
+            continue
         most = {"hear": rules()["app.hear.max"], "see": rules()["app.see.max"]}
         over = [k for k, n in most.items() if isinstance(a.get(k), list) and len(a[k]) > n]
         if over:
@@ -729,6 +735,8 @@ def check_apps(apps, where, out):
             continue
         seen.add(aid)
         app = dict(a, app=aid, title=title, reactions=reactions)
+        if a.get("hear") is not None:
+            app["hear"] = heard
         if link is None:
             app.pop("link", None)
         if driver != "local":                      # "agent" is the default: left out
@@ -737,6 +745,16 @@ def check_apps(apps, where, out):
             app["controls"] = controls
         kept.append(app)
     return kept
+
+
+def state_hear(entry):
+    """(check_apps) an app's hear entry as kept: one of the state tree's (state:<path>) as validate.hear_split keeps
+    it (the path's case as written, a trailing .* left off), None when its path is none; any other as it is written
+    (WuxianKit checks those when the app is declared)"""
+    if not entry.strip().startswith(V.STATE_SOURCE + ":"):
+        return entry
+    parts = V.hear_split(entry.strip())
+    return f"{parts[0]}:{parts[1]}" if parts else None
 
 
 def check_reactions(reactions, where, out):
@@ -780,6 +798,8 @@ def reaction_of(spec):
     out = {}
     hear = spec.get("hear")
     parts = R.split(hear) if not isinstance(hear, list) else None
+    if not parts and isinstance(hear, str) and hear.startswith(V.STATE_SOURCE + ":"):
+        return None, V.hear_problem(hear)
     if not parts:
         return None, ("hear is one entry <source>:<what> (a string, not a list), such as \"game:combat.start\", "
                       "\"route:step\" or a source of an extension on this computer (\"voice:said\")")

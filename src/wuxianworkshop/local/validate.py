@@ -287,17 +287,59 @@ WHEN_VALUES = 16                       # values of one condition's list
 HEARS_MOST = 16                        # the hears of one extension's description
 HEAR_HINT = ("one entry <source>:<what>: game:combat (a topic), game:combat.start (a kind), game:* (all), route:step, "
              "chat:guild, bus:path.arrived, bus:path.* (a prefix) or a source of an extension on this computer such as "
-             "voice:said (what: lowercase letters, digits, _ and dots, or *)")
+             "voice:said (what: lowercase letters, digits, _ and dots, or *); the state tree by a path, "
+             "state:ui.window.MailFrame (its segments as the tree writes them, capitals too)")
+# the state tree's source (the lab module state's, a preview): heard by a path prefix, state:ui.window.MailFrame: that
+# path and all under it. A path is segments of letters, digits and _ joined by dots, their case as the tree writes it
+# (a frame's name: MailFrame), at most STATE_SEGMENTS of them and STATE_PATH_BYTES bytes. A trailing .* says the same
+# and is left off; there is no state:* (the whole tree is heard by its branches: state:ui, state:sm)
+STATE_SOURCE = "state"
+STATE_SEGMENTS = 8
+STATE_PATH_BYTES = 120
+STATE_PATH = re.compile(r"^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+){0,%d}\Z" % (STATE_SEGMENTS - 1))
+STATE_HINT = ("the state source is heard by a path of the state tree, which hears that path and all under it: "
+              f"segments of letters, digits and _ joined by dots, written as the tree writes them (capitals too), at "
+              f"most {STATE_SEGMENTS} segments and {STATE_PATH_BYTES} bytes, such as state:ui.window.MailFrame or "
+              f"state:sm.act.drive (a trailing .* means the same; not *: hear a branch, state:ui)")
 WHEN_HINT = ("when is an object of conditions on the item heard, each a dotted path into it and the value it must "
              "have, or a list of values (any of them): {\"data.unit.classification\": [\"elite\", \"rareelite\"], "
              "\"kind\": \"combat.start\"}; all must hold")
 
 
+def state_prefix(what):
+    """the path a state: entry hears by, as kept (a trailing .* left off: the path hears all under it anyway), or
+    None when what is no path of the state tree"""
+    if not isinstance(what, str):
+        return None
+    path = what[:-2] if what.endswith(".*") else what
+    return path if STATE_PATH.match(path) and len(path) <= STATE_PATH_BYTES else None
+
+
+def state_under(prefix, path):
+    """whether a path of the state tree is `prefix` or lies under it: by whole segments, their case as written
+    (ui.window hears ui.window.MailFrame, not ui.windows nor ui.Window)"""
+    return isinstance(path, str) and (path == prefix or path.startswith(prefix + "."))
+
+
+def state_paths(item):
+    """the paths an item of the state source may say its record's path in: its path, its data's path, its topic,
+    and its kind (with or without the source's prefix)"""
+    data = item.get("data")
+    names = [item.get("path"), data.get("path") if isinstance(data, dict) else None, item.get("topic"), item.get("kind")]
+    names = [n for n in names if isinstance(n, str) and n]
+    return names + [n[len(STATE_SOURCE) + 1:] for n in names if n.startswith(STATE_SOURCE + ".")]
+
+
 def hear_split(entry):
-    """a hear entry's (source, what), or None"""
+    """a hear entry's (source, what), or None. Of the state source what is a path of the state tree as kept
+    (state_prefix: capitals as written, a trailing .* left off); of any other, lowercase names joined by dots, with
+    .* after a prefix, or *"""
     if not isinstance(entry, str) or ":" not in entry:
         return None
     source, what = entry.split(":", 1)
+    if source == STATE_SOURCE:
+        path = state_prefix(what)
+        return (source, path) if path else None
     return (source, what) if HEAR_SOURCE.match(source) and what and HEAR_WHAT.match(what) else None
 
 
@@ -310,6 +352,8 @@ def hear_problem(entry):
     app.*. What a source of the game takes besides (game's topics and kinds, chat's channels) only the game knows"""
     parts = hear_split(entry)
     if not parts:
+        if isinstance(entry, str) and entry.startswith(STATE_SOURCE + ":"):
+            return f"{entry[:80]!r} is no path of the state tree: {STATE_HINT}"
         return f"{entry!r} is no hear entry"
     source, what = parts
     if source == "bus" and (what == "*" or not re.match(r"[a-z]", what)):
@@ -322,9 +366,13 @@ def hear_problem(entry):
 def hear_matches(what, source, item):
     """whether hear entry <source>:<what> hears item: * hears all of the source; else what is the item's topic, kind,
     kind without the source's prefix (route.step: step; voice.said: said) or chat channel; <prefix>.* hears what starts
-    with <prefix>."""
+    with <prefix>. Of the state source what is a path: it hears an item whose record is of that path or of one under
+    it (state_under: whole segments, case as written; state_paths: where the item says the path)."""
     if not isinstance(item, dict) or item.get("source") != source:
         return False
+    if source == STATE_SOURCE:
+        prefix = state_prefix(what)
+        return prefix is not None and any(state_under(prefix, p) for p in state_paths(item))
     if what == "*":
         return True
     names = set()

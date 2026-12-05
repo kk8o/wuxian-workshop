@@ -538,6 +538,11 @@ An extension that uses a module says so, with the lowest version of the module i
 - `extension_check` and `extension_load` warn of: a call of `lab.<module>.<name>` or an `@ext.on("state:...")`
   whose module the manifest's `lab` does not name; `WuxianKit:Lab("<module>")` in an addon's Lua without the module
   in that addon's `X-Wuxian-Lab`; a declared module that is off, too old or absent in the game as it was last read.
+- `state:<path>` is heard by a path of the state tree: segments of letters, digits and `_` joined by dots,
+  written as the tree writes them, capitals too (`@ext.on("state:ui.window.MailFrame.open")`), at most 8 segments
+  and 120 bytes. It hears that path and everything under it (`state:ui.window` hears every window), by whole
+  segments and with the case as written; a trailing `.*` means the same and is left off. There is no `state:*`:
+  hear a branch (`state:ui`, `state:sm`). Every other source keeps its lowercase names.
 - The App lists the modules on its Settings (设置) page under 实验室, read only.
 
 ### The game half
