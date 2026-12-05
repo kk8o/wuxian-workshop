@@ -1,7 +1,8 @@
 """The local extensions as the clients use them (Service.localext; local/host.py runs them): their capabilities called
 (local_call, also the game's WuxianKit's see / keep / point ones), the extension_* operations of the HTTP routes and
 MCP tools, the host's calls back (an item of a source, a call an extension makes), and the reactions (local/reactions.py)
-with the temporary app "reactions" through which they hear the game.
+with the temporary app "reactions" through which they hear the game, and so do the extensions that hear while they run
+(their hears, the SDK's @ext.on: the engine's listeners, Host.hearing and Host.heard).
 
 Needs: the journal, the local host, the notes, the reactions, the local apps (their reconcile and drive), the kit side,
 Agent 接入 (the page's view of WuxianKit), and the service's call_exposed / link_is_up / load / soon (late lookups), the
@@ -457,8 +458,9 @@ class LocalExt:
         return (await self.local_call(cap, args, None, caller))["result"]
 
     async def reactions_hear(self, entries):
-        """(the reactions) the game sources they hear changed: the temporary app "reactions" opened with them as its
-        hear (kit.app.open; again at each kit.ready), stopped when there are none. The game away: owed, and done
+        """(the reactions) the game sources they and the listening extensions hear changed: the temporary app
+        "reactions" opened with them as its hear (kit.app.open, one call: no lease, no heartbeat; again at each
+        kit.ready and when it expired), stopped when there are none. The game away: owed, and done
         when the link is back (link_came_up) or at its kit.ready. WuxianKit's refusal is an ApiError not_heard with
         its words"""
         self.reaction_hears = [e for e in entries or [] if isinstance(e, str)]

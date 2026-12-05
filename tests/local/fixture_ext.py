@@ -21,6 +21,9 @@ wakes it is handed (the request wake {app, wake}) and answers {}; a wake whose f
 answered with an error, "slow" after 1.5 s, "die" not at all (it exits with code 4), "never" not at all (it goes on).
 With apps it declares two more capabilities: wakes {} (see: the wakes it got, in order) and tell {report} (keep: tells
 the report notification with that object as it is).
+
+What it hears: FIXTURE_HEARS (JSON, a list) is what its initialize answers as hears. It keeps the notifications heard
+{entry, item} it is told, in order; with hears it declares the capability heard {} (see: them).
 """
 import json
 import os
@@ -35,6 +38,8 @@ waiting = {}
 EXTRA = {word.strip() for word in os.environ.get("FIXTURE_EXTRA", "").split(",") if word.strip()}
 state.update(cancelled=[], deadlines={}, deaf=False, wakes=[])
 APPS = [word.strip() for word in os.environ.get("FIXTURE_APPS", "").split(",") if word.strip()]
+HEARS = json.loads(os.environ.get("FIXTURE_HEARS") or "null")
+state["heard"] = []
 
 
 def send(msg):
@@ -89,6 +94,10 @@ if APPS:
         {"name": "wakes", "kind": "see", "title": "唤醒", "doc": "the wakes it got", "args": {}},
         {"name": "tell", "kind": "keep", "title": "上报", "doc": "tells a report", "args": {"report": "table"}},
     ])
+
+
+if HEARS is not None:
+    CAPS.append({"name": "heard", "kind": "see", "title": "听到", "doc": "the heard notifications it got", "args": {}})
 
 
 def wake(rid, params):
@@ -178,6 +187,10 @@ def call(rid, name, args, caller):
         os._exit(3)
     if name == "wakes" and APPS:
         return answer(rid, list(state["wakes"]))
+    if name == "heard" and HEARS is not None:
+        with lock:
+            heard = list(state["heard"])
+        return answer(rid, heard)
     if name == "tell" and APPS:
         send({"jsonrpc": "2.0", "method": "report", "params": args.get("report")})
         return answer(rid, {"told": True})
@@ -218,7 +231,8 @@ def main():
             answer(rid, {"protocol": 2, "capabilities": CAPS,
                          "sources": [{"name": "said", "title": "说完", "doc": "a line was said"}],
                          "options": [{"name": "volume", "kind": "number", "title": "音量", "default": 50, "min": 0,
-                                      "max": 100}], **({"apps": APPS} if APPS else {})})
+                                      "max": 100}], **({"apps": APPS} if APPS else {}),
+                         **({"hears": HEARS} if HEARS is not None else {})})
         elif method == "call":
             threading.Thread(target=call, args=(rid, params.get("name"), params.get("args") or {},
                                                 params.get("caller")), daemon=True).start()
@@ -237,6 +251,9 @@ def main():
                 answer(rid, {})
         elif method == "cancel":
             state["cancelled"].append(params.get("id"))
+        elif method == "heard":
+            with lock:
+                state["heard"].append(params)
 
 
 if __name__ == "__main__":

@@ -306,6 +306,7 @@ class Proc(Wire):
         self.pinging = False                        # (the host's) a ping waits for its answer
         self.sources = None                         # (the host's) the names of the sources it described
         self.apps = None                            # (the host's) the ids of the apps it said its program drives
+        self.hears = None                           # (the host's) what it said it hears while it runs: [{entry, when?}]
         self.events = None                          # (the host's) [the events it may tell now, when that was counted]
         self.lost, self.lost_said = 0, None         # (the host's) its events dropped since its output said so; when
         self.odd = set()                            # the streams that were said not to be UTF-8

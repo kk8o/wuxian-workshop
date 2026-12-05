@@ -13,11 +13,12 @@ from unittest import mock
 FIXTURE = Path(__file__).with_name("fixture_ext.py")
 
 
-def make_extension(folder, eid, mode="", tests=None, extra=None, drives=None, **fields):
+def make_extension(folder, eid, mode="", tests=None, extra=None, drives=None, hears=None, **fields):
     """an extension folder: wuxian-extension.json (run ["python", "main.py"], env FIXTURE_MODE), main.py (the fixture),
     AGENT.md; tests: {file name: text} in tests/. fields go into the manifest (None leaves one out). extra: the
     fixture's FIXTURE_EXTRA (words with commas between them), None leaves it out. drives: the app ids the fixture
-    says it drives (FIXTURE_APPS); None: those of the manifest's apps with driver "local", as a program should"""
+    says it drives (FIXTURE_APPS); None: those of the manifest's apps with driver "local", as a program should.
+    hears: what its initialize answers as hears (FIXTURE_HEARS); None: none"""
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(FIXTURE, folder / "main.py")
@@ -30,6 +31,8 @@ def make_extension(folder, eid, mode="", tests=None, extra=None, drives=None, **
         drives = [a.get("app") for a in fields.get("apps") or [] if isinstance(a, dict) and a.get("driver") == "local"]
     if drives:
         manifest["env"]["FIXTURE_APPS"] = ",".join(drives)
+    if hears is not None:
+        manifest["env"]["FIXTURE_HEARS"] = json.dumps(hears)
     manifest.update(fields)
     manifest = {k: v for k, v in manifest.items() if v is not None}
     (folder / "wuxian-extension.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")

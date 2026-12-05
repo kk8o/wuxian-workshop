@@ -213,7 +213,10 @@ class Service:
                                verdict=lambda eid: self.version_report.local_verdict(eid))   # local/host.py
         self.reactor = Reactions(lambda *a: self.localext.reaction_call(*a), lambda *a: self.localext.reactions_hear(*a),
                                  lambda cap: self.localext.cap_kind(cap), note=note,
-                                 local_sources=lambda: set(self.local.ids()))
+                                 local_sources=lambda: set(self.local.ids()),
+                                 listeners=lambda: self.local.hearing(),       # the extensions' own hears (@ext.on)
+                                 heard=lambda eid, entry, item: self.local.heard(eid, entry, item),
+                                 tell=lambda eid, text: self.local.tell(eid, text))
         self.notes = Notes(lambda app: self.local.adds(app), lambda *a, **k: self.localext.local_call(*a, **k),
                            self.wake_heard, self.soon,
                            control=lambda app, cmd: self.local.control_call(app, cmd),
@@ -1453,9 +1456,10 @@ class Service:
     def kit_event(self, topic, data):
         """(any thread) WuxianKit's events for the local side: kit.ready (a login or a reload: it says its version;
         the extensions' apps are reconciled, the reactions' temporary app opened again), app.reactions (what that
-        app heard: each item to the reactions), kit.app (an app started: the reactions its manifest declares are set,
-        it holds the link when it wants it live, its activity goes to the reactions; stopped: the reactions it owns
-        go, it lets go of the link), kit.option (an app's activity changed: to the reactions), kit.local.option (the
+        app heard: each item to the reactions, and to the local extensions that hear it), kit.app (an app started:
+        the reactions its manifest declares are set, it holds the link when it wants it live, its activity goes to
+        the reactions; stopped: the reactions it owns go, it lets go of the link; the reactions' own app that
+        expired is opened again), kit.option (an app's activity changed: to the reactions), kit.local.option (the
         player changed a local extension's option in the /wk window: local_option). The wakes of the apps (app.<id>)
         and kit.app also go to the drive: those of an app a local extension's program drives are its to feed"""
         apps = self.apps
@@ -1477,6 +1481,8 @@ class Service:
                 self.soon(apps.app_runs(data["app"], data["on"], link=data.get("link"), pace=data.get("pace")))
             elif not data["on"]:
                 self.localext.reactions_open = False
+                if data.get("why") == "expired":  # its 12 hours are over: what is heard is heard on (a slot a time)
+                    self.soon(self.localext.reactions_hear_again())
         elif topic == "kit.option" and isinstance(data, dict) and isinstance(data.get("app"), str) \
                 and data.get("name") == "activity":
             self.soon(apps.app_paced(data["app"], data.get("value")))

@@ -53,7 +53,10 @@ name of a capability of this extension's own that the workshop calls when the pl
 object, at most CONTROL_ARGS_MAX bytes of JSON; {} when none) as its arguments.
 
 The description (initialize's answer): {protocol: 2, capabilities: [cap], sources: [src], options: [opt], apps: [the
-ids of the apps its program drives: the manifest's apps with driver "local", no more and no less (driven_problem)]};
+ids of the apps its program drives: the manifest's apps with driver "local", no more and no less (driven_problem)],
+hears?: [{entry, when?}]: what it hears while its process runs (the SDK's @ext.on; at most HEARS_MOST, each entry and
+when as a reaction's hear and when are written, checked by the same rules: validate.check_hears; left out when it hears
+nothing)};
 cap = {name, kind: see | keep | point, title, doc, args: {name: spec}, timeout?: seconds (default 30, at most 600)}; a
 name is dotted parts (pool.list), its tool wk_<id>_<name with _ for the dots> at most 48 characters and no other
 capability's; an argument's spec as WuxianKit's capabilities write it (mcp/kit_table.py schema()): string number boolean table
@@ -72,7 +75,7 @@ from pathlib import Path
 from . import reactions as R
 from . import validate as V
 from .validate import (APP_ID_HINT, ARG_NAME, ARG_NAME_HINT, CAP_NAME, CAP_NAME_HINT, CAP_NAME_MAX,  # noqa: F401
-                       DEFAULTS, KINDS, rules,
+                       DEFAULTS, HEAR_HINT, HEARS_MOST, KINDS, check_hears, rules,
                        LATER_KINDS, OPTION_KINDS, OPTION_NAME, OPTION_NAME_HINT, PROTOCOL, SOURCE_NAME, SOURCE_NAME_HINT,
                        SPEC_HINT, TEXT_MOST, TIMEOUT_DEFAULT, TIMEOUT_MOST, TITLE_MAX, TOOL_NAME_MAX, TYPES, arg_problem,
                        cap_name_problem, check_capability, check_description, check_option, check_report, check_source,

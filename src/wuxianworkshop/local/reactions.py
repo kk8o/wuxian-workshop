@@ -23,8 +23,19 @@ combat.start; route: kind route.step, no topic; chat: the message, channel guild
 source on this computer, {source: "voice", kind: "voice.said", data, time}.
 
 Hearing: the game's sources are heard through one app the daemon opens (kit hear entries); hear(entries) is called with
-the union of the reactions' game entries whenever it changes ([]: nothing to hear). Sources on this computer (the names
-local_sources() gives: the extensions' ids) are not in it: the daemon hands their items to item() itself.
+the union of the game entries of the reactions and of the listeners whenever it changes ([]: nothing to hear). Sources
+on this computer (the names local_sources() gives: the extensions' ids) are not in it: the daemon hands their items to
+item() itself. What the game gives through that app comes up the link as events, frames on the screen that take no
+mailbox slot each: the App acknowledges them together (transport/link.py: a packet some ack_lazy, 10 s, after the
+first one not acknowledged, while they flow), and while the link stands by an event that finds no session opens one
+(a few slots; bursts within REOPEN share one). The app has no lease, so no heartbeat: it takes one call into the game
+(one slot) each time the union changes, after each UI reload and when it expired (12 hours).
+
+Listeners: the local extensions that hear while their process runs (their description's hears [{entry, when?}], the
+SDK's @ext.on; listeners() gives them, read again at each refresh()): their entries join the union, and an item that
+one of an extension's hears hears (and whose when holds) goes to heard(eid, entry, item) once per extension (entry: the
+first hear that matched); no cooldown, no capability called: the host tells the process (Host.heard: at most 600 a
+minute). When the game does not take the union, tell(eid, line) says so to each listener with a game entry.
 
 An app's own reactions: what a local extension's manifest declares for its app (apps[].reactions: the same fields
 without id and owner) is set while that app runs (app_started: owner the app, ids <app>.1, <app>.2, ...) and goes when
@@ -47,6 +58,7 @@ import json
 import re
 import time
 
+from . import validate as V
 from .validate import rules
 
 MAX_REACTIONS = 32                              # the reactions the agent set (an app's own are not counted)
@@ -55,8 +67,8 @@ MAX_RUNNING = 16                                # calls of all reactions at once
 MAX_PER_MINUTE = 240                            # calls of one reaction within a minute
 DEFAULT_COOLDOWN = 10
 MAX_COOLDOWN = 86400
-MAX_WHEN = 8
-MAX_VALUES = 16
+MAX_WHEN = V.WHEN_MOST
+MAX_VALUES = V.WHEN_VALUES
 MAX_NOTE = 200
 MAX_ARGS = 4096                                 # bytes of the args as JSON, roughly
 MAX_ERROR = 300
@@ -64,11 +76,11 @@ KINDS = ("see", "keep", "point")
 ACTIVITIES = ("quiet", "normal", "lively")      # WuxianKit's activities of an app (of its pace), from less to more
 
 ID = re.compile(r"^[A-Za-z0-9_.-]{1,32}\Z")
-SOURCE = re.compile(r"^[a-z][a-z0-9_]{0,23}\Z")
-WHAT = re.compile(r"^(\*|[a-z0-9_]+(\.[a-z0-9_]+)*(\.\*)?)\Z")
+SOURCE = V.HEAR_SOURCE                          # a hear entry's source and what (validate.py: the SDK's @ext.on too)
+WHAT = V.HEAR_WHAT
 CAP = re.compile(r"^[a-z][a-z0-9_]*(\.[a-z0-9_]+)+\Z")
 ARG = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,31}\Z")
-PATH = re.compile(r"^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+){0,7}\Z")
+PATH = V.WHEN_PATH
 FIELDS = ("id", "owner", "hear", "when", "call", "args", "item", "cooldown", "activity", "note")
 DECLARED = ("hear", "when", "call", "args", "item", "cooldown", "activity", "note")   # what an app's manifest says of one
 EXAMPLE = ('{"hear": "game:combat.start", "when": {"data.unit.classification": ["elite", "rareelite"]}, '
@@ -85,73 +97,18 @@ async def maybe(value):
 
 
 def split(entry):
-    """a hear entry's (source, what), or None"""
-    if not isinstance(entry, str) or ":" not in entry:
-        return None
-    source, what = entry.split(":", 1)
-    return (source, what) if SOURCE.match(source) and what and WHAT.match(what) else None
+    """a hear entry's (source, what), or None (validate.py's hear_split: the SDK's @ext.on checks the same)"""
+    return V.hear_split(entry)
 
 
 def matches(what, source, item):
-    """whether hear entry <source>:<what> hears item: * hears all of the source; else what is the item's topic, kind,
-    kind without the source's prefix (route.step: step; voice.said: said) or chat channel; <prefix>.* hears what starts
-    with <prefix>."""
-    if not isinstance(item, dict) or item.get("source") != source:
-        return False
-    if what == "*":
-        return True
-    names = set()
-    for key in ("topic", "kind", "channel"):
-        value = item.get(key)
-        if isinstance(value, str) and value:
-            names.add(value)
-            if value.startswith(source + "."):
-                names.add(value[len(source) + 1:])
-    if what.endswith(".*"):
-        prefix = what[:-1]                      # "demo." of "demo.*"
-        return any(n.startswith(prefix) for n in names)
-    return what in names
+    """whether hear entry <source>:<what> hears item (validate.py's hear_matches): * hears all of the source; else what
+    is the item's topic, kind, kind without the source's prefix (route.step: step; voice.said: said) or chat channel;
+    <prefix>.* hears what starts with <prefix>."""
+    return V.hear_matches(what, source, item)
 
 
-MISSING = object()
-
-
-def pick(item, path):
-    """the value at a dotted path of item (a digit steps into a list, 1 the first), or MISSING"""
-    value = item
-    for part in path.split("."):
-        if isinstance(value, dict) and part in value:
-            value = value[part]
-        elif isinstance(value, list) and part.isdigit() and 1 <= int(part) <= len(value):
-            value = value[int(part) - 1]
-        else:
-            return MISSING
-    return value
-
-
-def same(a, b):
-    """equal as JSON values are (true is no 1)"""
-    if isinstance(a, bool) or isinstance(b, bool):
-        return isinstance(a, bool) and isinstance(b, bool) and a == b
-    return a == b
-
-
-def holds(when, item):
-    """whether every condition of when holds for item"""
-    for path, want in (when or {}).items():
-        value = pick(item, path)
-        if value is MISSING:
-            return False
-        if isinstance(want, list):
-            if not any(same(value, w) for w in want):
-                return False
-        elif not same(value, want):
-            return False
-    return True
-
-
-def scalar(value):
-    return value is None or isinstance(value, (str, bool, int, float))
+MISSING, pick, same, holds, scalar = V.MISSING, V.pick, V.same, V.holds, V.scalar      # (validate.py's, one text)
 
 
 def message_of(error):
@@ -175,11 +132,16 @@ class Reactions:
     kind_of(cap_id) -> "see" | "keep" | "point" | "say" | "do" | None (no such capability); may be async.
     now() -> seconds (time.time). note(text): a line for the daemon's log (a call or hear that failed), optional.
     local_sources() -> the source names on this computer (the local extensions' ids), whose entries hear() does not
-    get; optional (none: every source is the game's). When that set changes, refresh() tells hear the new union."""
+    get; optional (none: every source is the game's). When that set changes, refresh() tells hear the new union.
+    listeners() -> {extension id: [{entry, when?}]} of the extensions that hear now; heard(eid, entry, item) (may be
+    async) takes an item for one; tell(eid, line): a line for its output. All three optional"""
 
-    def __init__(self, call, hear, kind_of, now=time.time, note=None, local_sources=None):
+    def __init__(self, call, hear, kind_of, now=time.time, note=None, local_sources=None, listeners=None, heard=None,
+                 tell=None):
         self._call, self._hear, self._kind_of, self._now = call, hear, kind_of, now
         self._note, self._local = note, local_sources
+        self._listeners, self._heard_by, self._tell = listeners, heard, tell
+        self._listening = {}                     # eid -> [(entry, source, what, when)], as listeners() last said
         self._rows = {}                          # id -> row, in the order they were set
         self._next = 0
         self._heard = []                         # the union hear() was last told
@@ -287,8 +249,13 @@ class Reactions:
         return dict(self._activities)
 
     async def refresh(self) -> None:
-        """the sources on this computer changed (an extension added or removed): hear the new union of game entries"""
+        """the local extensions changed (one added, removed, started or stopped): the listeners and the sources on this
+        computer are read again, and hear is told the new union of game entries"""
         await self._rehear()
+
+    def listening(self) -> dict:
+        """{extension id: [entry]} of the listeners as last read"""
+        return {eid: [h[0] for h in hears] for eid, hears in self._listening.items()}
 
     # -- items ---------------------------------------------------------------------------------------------------------
 
@@ -298,6 +265,7 @@ class Reactions:
         times within a minute, and not while MAX_RUNNING calls run"""
         if not isinstance(item, dict) or not isinstance(item.get("source"), str):
             return
+        await self._to_listeners(item)
         now = self._now()
         if self._crowded and len(self._tasks) < MAX_RUNNING:
             self._crowded = False
@@ -333,6 +301,20 @@ class Reactions:
             self._tasks.add(task)
             task.add_done_callback(self._tasks.discard)
 
+    async def _to_listeners(self, item):
+        """the item to each listener that hears it: once per extension, with the first of its hears that matched"""
+        if not self._heard_by:
+            return
+        for eid, hears in list(self._listening.items()):
+            entry = next((e for e, source, what, when in hears if matches(what, source, item) and holds(when, item)),
+                         None)
+            if entry is None:
+                continue
+            try:
+                await maybe(self._heard_by(eid, entry, copy.deepcopy(item)))
+            except Exception as e:               # noqa: BLE001 - one listener's trouble is no other's
+                self._say(f"reactions: telling {eid} what it heard failed: {message_of(e)}")
+
     async def drain(self) -> None:
         """waits until the calls started so far are done"""
         while self._tasks:
@@ -367,11 +349,34 @@ class Reactions:
         source = split(entry)[0]
         return source not in (self._locals() if local is None else local)
 
+    def _read_listeners(self):
+        """listeners() as kept: {eid: [(entry, source, what, when)]}, only the hears that read"""
+        try:
+            given = self._listeners() if self._listeners else {}
+        except Exception as e:                   # noqa: BLE001
+            self._say(f"reactions: listeners failed: {message_of(e)}")
+            return self._listening
+        out = {}
+        for eid, hears in (given or {}).items():
+            kept = []
+            for h in hears or ():
+                parts = split(h.get("entry")) if isinstance(h, dict) else None
+                when, why = V.when_problem(h.get("when")) if parts else (None, "no entry")
+                if parts and not why:
+                    kept.append((f"{parts[0]}:{parts[1]}", parts[0], parts[1], when))
+            if kept and isinstance(eid, str):
+                out[eid] = kept
+        return out
+
     async def _rehear(self):
-        """tells hear() the union of game entries when it changed; a failure is kept on the game reactions"""
+        """tells hear() the union of game entries (the reactions' and the listeners') when it changed; a failure is
+        kept on the game reactions and told to the listeners with a game entry"""
         async with self._lock:
             local = self._locals()
-            union = sorted({r["hear"] for r in self._rows.values() if self._is_game(r["hear"], local)})
+            self._listening = self._read_listeners()
+            union = {r["hear"] for r in self._rows.values() if self._is_game(r["hear"], local)}
+            union |= {h[0] for hears in self._listening.values() for h in hears if h[1] not in local}
+            union = sorted(union)
             if union == self._heard and self._hear_error is None:
                 return
             try:
@@ -379,6 +384,13 @@ class Reactions:
             except Exception as e:               # noqa: BLE001
                 self._hear_error = message_of(e)
                 self._say(f"reactions: hear {union} failed: {self._hear_error}")
+                for eid, hears in self._listening.items():
+                    games = [h[0] for h in hears if h[1] not in local]
+                    if games and self._tell:
+                        try:
+                            self._tell(eid, f"the game does not hear {', '.join(games)} now: {self._hear_error}")
+                        except Exception:        # noqa: BLE001 - a line never breaks the hearing
+                            pass
             else:
                 self._heard, self._hear_error = union, None
             for r in self._rows.values():
@@ -510,31 +522,11 @@ class Reactions:
 
     @staticmethod
     def _check_when(when):
-        if when is None:
-            return None
-        how = ("when is an object of conditions on the item heard, each a dotted path into it and the value it must "
-               "have, or a list of values (any of them): {\"data.unit.classification\": [\"elite\", \"rareelite\"], "
-               "\"kind\": \"combat.start\"}; all must hold")
-        if not isinstance(when, dict):
-            raise ReactionError(how)
-        if len(when) > MAX_WHEN:
-            raise ReactionError(f"when has at most {MAX_WHEN} conditions")
-        out = {}
-        for path, want in when.items():
-            if not isinstance(path, str) or not PATH.match(path):
-                raise ReactionError(f"{path!r} is no path: {how}. A path is names (and list positions from 1) joined by "
-                                    f"dots, starting from the item: data.<field>, kind, topic, source")
-            if isinstance(want, list):
-                if not want or len(want) > MAX_VALUES or not all(scalar(w) for w in want):
-                    raise ReactionError(f"when.{path}: a list is 1 to {MAX_VALUES} values (text, numbers, true / "
-                                        f"false or null), any of which holds")
-                out[path] = list(want)
-            elif scalar(want):
-                out[path] = want
-            else:
-                raise ReactionError(f"when.{path} is a value (text, a number, true / false or null) or a list of "
-                                    f"them, not an object: name the field inside with a longer path")
-        return out or None
+        """a spec's when as kept (validate.py's when_problem: the SDK's @ext.on checks the same); ReactionError"""
+        clean, why = V.when_problem(when)
+        if why:
+            raise ReactionError(why)
+        return clean
 
     @staticmethod
     def _row(r):
