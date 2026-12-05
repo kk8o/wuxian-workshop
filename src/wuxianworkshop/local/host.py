@@ -10,6 +10,7 @@ is made of is beside it:
     rpc.py        the protocol on its pipe (JSON-RPC 2.0, UTF-8, one object per line): requests, answers, errors
     logs.py       its output, <state>\extensions\<id>\output.log (stderr, stdout that is no protocol, the host's lines)
     check.py      check: a process of its own started and initialized, the extension's tests
+    contract.py   its calls held against the capabilities known; what changed since its last load
 
 The registry's revision goes up by one with every change (a registration, a start or a stop, another description) and is
 told to on_change(revision) and the subscribers (subscribe).
@@ -81,6 +82,7 @@ from ..paths import extensions_home, state_dir
 from ..paths import home as workshop_home
 from . import adds as A
 from . import check as C
+from . import contract as CT
 from . import gameside as G
 from . import home as H
 from . import manifest as M
@@ -196,11 +198,13 @@ class Host:
     game_side(): what the game says of its side now, {online: the link is up, extensions: {id: {addon, state,
     version, gate, unmet, built, floor}} as the WuxianKit manifest known now lists them}, or None (a row's game and
     player are made of it); verdict(id): the version report's sentence for that local extension (compat: its item's
-    text) or None, asked only for a game half WuxianKit did not load for its version (player update)"""
+    text) or None, asked only for a game half WuxianKit did not load for its version (player update); kit_manifest():
+    the game's WuxianKit manifest known now (the one saved last while the game is not online) or None, what an
+    extension's calls are checked against (contract.py)"""
 
     def __init__(self, root=None, *, version=__version__, note=None, on_event=None, on_call=None, on_change=None,
                  python=None, sdk=None, auto=None, home=None, taken=None, kit_version=None, addons_dir=None,
-                 interface=None, game_side=None, on_report=None, verdict=None):
+                 interface=None, game_side=None, on_report=None, verdict=None, kit_manifest=None):
         self.root = Path(root) if root is not None else state_dir()
         self.version = version
         self.note = note or (lambda text: None)
@@ -214,6 +218,7 @@ class Host:
         self.interface = interface or (lambda: None)
         self.game_side = game_side or (lambda: None)
         self.verdict = verdict or (lambda eid: None)
+        self.kit_manifest = kit_manifest or (lambda: None)
         self.looked = None            # when discover() last looked at the home folder (time.monotonic())
         self.passed = {}              # a folder there that was not registered (its path, case folded) -> why, as noted
         self.sdk = Path(sdk) if sdk is not None else sdk_dir()
@@ -1182,6 +1187,7 @@ class Host:
         extension_exists (409) when another folder has the id"""
         folder = str(folder)
         key = os.path.normcase(folder)
+        new = False
         with self.lock:
             data = self.load()
             same = next((e for e in data["extensions"] if os.path.normcase(e["path"]) == key), None)
@@ -1203,6 +1209,9 @@ class Host:
                 self.save(data)
                 self.note(f"local extension {m['id']}: {how} ({folder})"
                           + (": the player approves it on the Extensions page before anything of it runs" if ask else ""))
+                new = True
+        if new:                                        # what its first extension_load compares with (changed)
+            CT.remember(self.root, e["id"], folder, m)
         self.changed()
         return self.entry(e["id"])
 
@@ -2180,20 +2189,23 @@ class Host:
         return C.run_tests(self, m)
 
     def load_(self, eid):
-        """extension_load: checked, then (re)started: {row, check, addons, restart, hint}. One in the game only has
-        no process: its manifest is checked and its addons installed (the daemon then loads them into the running
-        game). A manifest that cannot be
+        """extension_load: checked, then (re)started: {row, check, addons, restart, hint, changed}. One in the game
+        only has no process: its manifest is checked and its addons installed (the daemon then loads them into the
+        running game). A manifest that cannot be
         used leaves a running one as it is. An explicit start: its failed starts are forgotten. Its game addons are
         installed first where the game has none or another version (loaded_addons): addons [{folder, state:
         installed | current, was, version, kept}] ([]: it has none), restart (the game has to start again to see
         them) and hint (what to do, or None). ApiError needs_approval before the player allowed its command,
-        requires_unmet when it needs a newer workshop than this one"""
+        requires_unmet when it needs a newer workshop than this one. Its calls are checked against the capabilities
+        known (check.contract_problems: warnings). changed: what changed since its last load or its registration
+        (contract.changed: its files, its capabilities; None the first time, and when its manifest cannot be used)"""
         e = self.entry(eid)
         eid = e["id"]
+        before_caps = CT.capabilities_of(e.get("described"))
         if not e["enabled"]:
             raise ApiError(409, "off", f"{eid} is off: extension_set {{\"id\": \"{eid}\", \"enabled\": true}} first")
         m, problems = M.check_manifest(e["path"])
-        caps, game = [], dict(addons=[], restart=False, hint=None)
+        caps, game, described = [], dict(addons=[], restart=False, hint=None), None
         if m is not None and m["id"] != eid:
             problems.append(M.problem("error", f"{M.MANIFEST}: id", f"the id is {m['id']} now, registered as {eid}",
                                       f"extension_remove {eid}, then extension_add the folder again"))
@@ -2203,8 +2215,10 @@ class Host:
             self.allow(e)
             game = self.loaded_addons(e, m, problems)
             self.stop(eid, quiet=True)                 # (a process it had while its manifest still said run)
+            problems += C.contract_problems(self, m, None)
             check = dict(ok=not M.errors_in(problems), problems=problems, capabilities=[])
-            return dict(row=self.get(eid), check=check, **game)
+            return dict(row=self.get(eid), check=check, **game,
+                        changed=CT.changed(self.root, eid, m["folder"], m, CT.lua_capabilities(m)))
         if m is not None:
             self.require(m)                            # requires_unmet: it cannot run here
             self.allow(e)                              # needs_approval before anything of it runs
@@ -2213,8 +2227,9 @@ class Host:
             try:
                 proc = self.ensure(eid, "extension_load", fresh=True).result(INIT_TIMEOUT + 10)
                 e = self.entry(eid)
-                caps = [c["id"] for c in (e.get("described") or {}).get("capabilities") or []]
-                _, more = M.check_description(eid, dict(protocol=M.PROTOCOL, **(e.get("described") or {})))
+                described = e.get("described")
+                caps = [c["id"] for c in (described or {}).get("capabilities") or []]
+                _, more = M.check_description(eid, dict(protocol=M.PROTOCOL, **(described or {})))
                 problems += [p for p in more if p["level"] == "warning"]
                 del proc
             except Down as d:
@@ -2226,6 +2241,7 @@ class Host:
             except ApiError as a:
                 problems.append(M.problem("error", "start", a.message, ""))
             problems += M.adds_problems(m, self.entry(eid).get("described"))
+            problems += C.contract_problems(self, m, described)
         check = dict(ok=False, problems=problems, capabilities=caps)
         if m is not None:
             tests = self.run_tests(m)
@@ -2236,7 +2252,9 @@ class Host:
                                               if tests["ran"] else "the tests did not run",
                                               "tests.output says which and why"))
         check["ok"] = not M.errors_in(problems)
-        return dict(row=self.get(eid), check=check, **game)
+        changed = None if m is None else CT.changed(self.root, eid, m["folder"], m, CT.capabilities_of(described),
+                                                    before_caps)
+        return dict(row=self.get(eid), check=check, **game, changed=changed)
 
     # --- output
 

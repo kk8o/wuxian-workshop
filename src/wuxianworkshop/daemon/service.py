@@ -209,6 +209,7 @@ class Service:
                                addons_dir=self.game_addons_known,
                                interface=self.client_interface_known,
                                game_side=lambda: self.kitside.game_side_known(),
+                               kit_manifest=lambda: self.kitside.kit_manifest_known(),
                                on_report=lambda eid, report: self.apps.local_report(eid, report),
                                verdict=lambda eid: self.version_report.local_verdict(eid))   # local/host.py
         self.reactor = Reactions(lambda *a: self.localext.reaction_call(*a), lambda *a: self.localext.reactions_hear(*a),

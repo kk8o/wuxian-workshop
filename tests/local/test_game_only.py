@@ -382,7 +382,7 @@ class Lifecycle(GameCase):
     def test_load_installs_and_starts_nothing(self):
         _, folder = self.game_only()
         res = self.host.load_("loot_peek")
-        self.assertEqual(sorted(res), ["addons", "check", "hint", "restart", "row"])
+        self.assertEqual(sorted(res), ["addons", "changed", "check", "hint", "restart", "row"])
         self.assertEqual(res["check"], dict(ok=True, problems=[], capabilities=[]))
         self.assertEqual([(a["folder"], a["state"], a["was"]) for a in res["addons"]], [(ADDON, "installed", "missing")])
         self.assertTrue(res["restart"])
@@ -392,6 +392,7 @@ class Lifecycle(GameCase):
         put(G.source(folder, ADDON), "core.lua", "print('again')\n")                 # changed: the next load brings it
         res = self.host.load_("loot_peek")
         self.assertEqual([(a["state"], a["was"]) for a in res["addons"]], [("installed", "differs")])
+        self.assertEqual(res["changed"]["files"]["modified"], [f"addons/{ADDON}/core.lua"])
         self.assertEqual((self.addons / ADDON / "core.lua").read_text(encoding="utf-8"), "print('again')\n")
         self.assertEqual([a["state"] for a in self.host.load_("loot_peek")["addons"]], ["current"])
 

@@ -942,7 +942,10 @@ def build_server(backend, name="wuxian"):
         player has allowed the extension to run, with requires_unmet when it requires a newer 无限工坊. One in the
         game only (where game) has no process: its manifest and Lua are checked (a syntax error: check_failed, nothing
         installed), its addons are installed and run in the running game at once
-        (loaded: [{folder, ok, error, check}]); row.player says what is left for the player."""
+        (loaded: [{folder, ok, error, check}]); row.player says what is left for the player. changed: what changed
+        since its last load (or since it was added): files {added, removed, modified} (paths in its folder),
+        capabilities {added, removed, changed: [{id, what: kind | doc | args}]} (null when not known), counts (the
+        whole length of a list cut at 20); changed is null on its first load."""
         return await noted(await call(backend.extension_load(id)))
 
     @mcp.tool(annotations=WRITES)

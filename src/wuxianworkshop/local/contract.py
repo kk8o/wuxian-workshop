@@ -1,0 +1,776 @@
+r"""The calls an extension makes, checked before they run (extension_check and extension_load): its Python sources are
+read (ast; tests/ and what a package leaves out are not) for the `.call("<extension>.<name>", {...})` of an
+`Extension(...)` it made, and each is held against the capabilities known: the game's WuxianKit's (its manifest, as the
+daemon last read it: kit_manifest()), the game half in the extension's own addons/ (its Lua read here:
+Kit:Extension("id") and ext:See / Keep / Point / Say / Do with their args, ext:Event and ext:Emit for the topics), and
+the other local extensions (as they described themselves). Every finding is a warning (manifest.problem): nothing here
+keeps an extension from loading.
+
+    calls      a capability nobody has; an argument it does not declare; one it needs that the call leaves out; a
+               literal value of another type, or a word its enumeration does not have ("resume" for "go|pause|stop").
+               Where the table is not whole (the game is not online), what could not be checked is said in one
+               warning, never reported as missing
+    polls      a loop that calls the game and sleeps less than POLL_UNDER seconds a round, both written in the loop
+               itself (a function it calls is not followed): each call takes one of the game's mailbox slots (MAILBOX
+               a game process), so the game half should Emit and the extension hear
+    hears      bus:<x>.<topic> (the description's hears [{entry, when?}] when it has them, and the @ext.on("...") of
+               the sources) for a topic the game's extension x does not declare
+    commands   an argument of the extension's own Lua named like a command (ENUM_NAMES) declared as a bare "string"
+
+changed() tells extension_load what changed since the extension was last loaded (or registered): its files by their
+SHA-256 (as a package takes them: pack.kept) and its capabilities by kind, doc and args. What it compares with is kept
+in <state>\extensions\<id>\SNAPSHOT. Standard library only.
+"""
+import ast
+import hashlib
+import json
+import os
+import re
+import time
+from pathlib import Path
+
+from . import manifest as M
+from . import pack as K
+from .validate import json_type, parse_spec, problem
+
+SNAPSHOT = "files.json"            # what changed() compares with, in the extension's state folder
+LIST_MOST = 20                     # entries of one list of changed at most (counts gives the whole number)
+POLL_UNDER = 2.0                   # seconds: a loop that calls the game and sleeps less is a poll
+MAILBOX = 4096                     # mailbox slots of one game process: one call to the game takes one
+SOURCE_MOST = 1 << 20              # bytes of a Python or Lua file read at most
+SOURCES_MOST = 400                 # files of each kind read at most
+ENUM_NAMES = ("cmd", "command", "mode", "action", "op")
+LUA_KINDS = {"See": "see", "Keep": "keep", "Point": "point", "Say": "say", "Do": "do"}
+UNKNOWN = object()                 # a value the source does not give as a literal
+OFFLINE = ("the game is not online", "start the game (in the world), then run extension_check again")
+NO_TABLE = ("the game's WuxianKit table is not known yet", "run extension_check again in a minute")
+NOT_DESCRIBED = ("this extension did not describe itself (its start failed)", "fix its start first")
+
+
+# --- what is known ---------------------------------------------------------------------------------------------------
+
+def arg_specs(args):
+    """{name: parsed spec} of a declaration's args (a Lua table may come as []); None when they are not known"""
+    if args is None:
+        return None
+    if isinstance(args, list):
+        args = {}
+    if not isinstance(args, dict):
+        return None
+    out = {}
+    for name, spec in args.items():
+        try:
+            out[name] = parse_spec(spec)
+        except ValueError:                         # a spec that cannot be read: the manifest's checks say so
+            continue
+    return out
+
+
+class Known:
+    """the capabilities and event topics of one extension, and where they were read (game, addons, local, own): caps
+    {cap id: {kind, args, at?}} (None: not known; args None: not known), topics a set (None: not known)"""
+
+    def __init__(self, eid, where, caps=None, topics=None):
+        self.eid, self.where, self.caps, self.topics = eid, where, caps, topics
+
+
+def game_known(manifest):
+    """{id: Known} of the game's WuxianKit manifest"""
+    out = {}
+    for ext in (manifest or {}).get("extensions") or []:
+        if not isinstance(ext, dict) or not isinstance(ext.get("id"), str):
+            continue
+        caps = {c["id"]: dict(kind=c.get("kind"), args=c.get("args") if c.get("args") is not None else {},
+                              proposes=bool(c.get("proposes")))
+                for c in ext.get("capabilities") or [] if isinstance(c, dict) and isinstance(c.get("id"), str)}
+        topics = {v["topic"] for v in ext.get("events") or []
+                  if isinstance(v, dict) and isinstance(v.get("topic"), str)}
+        out[ext["id"]] = Known(ext["id"], "game", caps, topics)
+    return out
+
+
+def described_caps(described):
+    """{cap id: {kind, args}} of a local extension's description, None when there is none"""
+    if not isinstance(described, dict):
+        return None
+    return {c["id"]: dict(kind=c.get("kind"), args=c.get("args") or {})
+            for c in described.get("capabilities") or [] if isinstance(c, dict) and isinstance(c.get("id"), str)}
+
+
+def local_known(entries, own):
+    """{id: Known} of the registered local extensions but `own` (caps None: one that has not described itself yet)"""
+    return {e["id"]: Known(e["id"], "local", described_caps(e.get("described")))
+            for e in entries or [] if isinstance(e, dict) and isinstance(e.get("id"), str) and e["id"] != own}
+
+
+def own_known(eid, described):
+    """the Known of the extension itself, by its own description (caps None when it has none)"""
+    return Known(eid, "own", described_caps(described))
+
+
+# --- the game half's Lua ---------------------------------------------------------------------------------------------
+
+LUA_TOKEN = re.compile(r"""
+    (?P<comment>--\[(?P<ceq>=*)\[.*?\](?P=ceq)\]|--[^\n]*)
+  | (?P<long>\[(?P<leq>=*)\[.*?\](?P=leq)\])
+  | (?P<str>"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')
+  | (?P<name>[A-Za-z_][A-Za-z0-9_]*)
+  | (?P<num>\d+(?:\.\d+)?)
+  | (?P<punct>\.\.\.|\.\.|==|~=|<=|>=|[^\s])
+""", re.S | re.X)
+
+
+def lua_tokens(text):
+    """[(kind, value, line)] of a Lua source: names, strings (their text, escapes kept as written), numbers and
+    punctuation; comments left out"""
+    out, line, at = [], 1, 0
+    for m in LUA_TOKEN.finditer(text):
+        line += text.count("\n", at, m.start())
+        at = m.start()
+        kind = next(k for k in ("comment", "long", "str", "name", "num", "punct") if m.group(k) is not None)
+        if kind == "comment":
+            continue
+        value = m.group()
+        if kind == "str":
+            value = value[1:-1]
+        elif kind == "long":
+            kind, value = "str", re.sub(r"^\[=*\[\n?|\]=*\]$", "", value)
+        out.append((kind, value, line))
+    return out
+
+
+def lua_close(toks, i):
+    """the index of the } that closes the { at toks[i]"""
+    depth = 0
+    for j in range(i, len(toks)):
+        if toks[j][0] == "punct" and toks[j][1] == "{":
+            depth += 1
+        elif toks[j][0] == "punct" and toks[j][1] == "}":
+            depth -= 1
+            if depth == 0:
+                return j
+    return len(toks) - 1
+
+
+def lua_fields(toks, i, j):
+    """{key: (index of its value's first token)} of the fields at the top of the table toks[i..j] ({ ... })"""
+    out, depth, k = {}, 0, i + 1
+    while k < j:
+        kind, value, _ = toks[k]
+        if kind == "punct" and value in "{([":
+            if depth == 0 and value == "[" and k + 3 < j and toks[k + 1][0] == "str" and toks[k + 2][1] == "]" \
+                    and toks[k + 3][1] == "=":
+                out[toks[k + 1][1]] = k + 4
+                k += 4
+                continue
+            depth += 1
+        elif kind == "punct" and value in "})]":
+            depth -= 1
+        elif depth == 0 and kind == "name" and k + 1 < j and toks[k + 1][1] == "=" and \
+                (k == i + 1 or toks[k - 1][1] in (",", ";")):
+            out[value] = k + 2
+        k += 1
+    return out
+
+
+def lua_args(toks, k, j):
+    """{name: spec} of an args table at toks[k], None when it is no table of strings written out"""
+    if k >= j or toks[k][1] != "{":
+        return None
+    end = lua_close(toks, k)
+    out = {}
+    for name, v in lua_fields(toks, k, end).items():
+        if toks[v][0] != "str":
+            return None
+        out[name] = toks[v][1]
+    return out
+
+
+def lua_known(folder, addons):
+    """({id: Known} of the WuxianKit extensions the addons in addons/ declare, [(where, cap id, arg name, spec)] of
+    their declared args) as read from their Lua; where: the file's path relative to the extension's folder and the
+    line"""
+    out, decls, files = {}, [], []
+    for name in addons or []:
+        base = Path(folder) / M.ADDONS_DIR / name
+        if base.is_dir():
+            files += sorted(p for p in base.rglob("*.lua") if p.is_file())
+    parsed = []
+    for path in files[:SOURCES_MOST]:
+        try:
+            if path.stat().st_size > SOURCE_MOST:
+                continue
+            text = path.read_text(encoding="utf-8-sig", errors="replace")
+        except OSError:
+            continue
+        parsed.append((path.relative_to(folder).as_posix(), lua_tokens(text)))
+    binds, all_ids = [], []
+    for rel, toks in parsed:                                # every Kit:Extension("id"), and what it is bound to
+        bound = {}
+        for i in range(len(toks) - 3):
+            if not (toks[i][:2] == ("punct", ":") and toks[i + 1][:2] == ("name", "Extension") and
+                    toks[i + 2][1] == "(" and toks[i + 3][0] == "str"):
+                continue
+            if toks[i + 3][1] not in all_ids:
+                all_ids.append(toks[i + 3][1])
+            k = i - 1                                       # back over Kit / WuxianKit / ns.Kit
+            while k > 0 and (toks[k][0] == "name" or toks[k][1] == "."):
+                k -= 1
+            if k >= 1 and toks[k][1] == "=" and toks[k - 1][0] == "name":
+                bound[toks[k - 1][1]] = toks[i + 3][1]
+        binds.append(bound)
+    anywhere = {}                                           # a name bound in one file (ext, P.ext) in all of them
+    for bound in binds:
+        for var, eid in bound.items():
+            anywhere.setdefault(var, eid)
+    for (rel, toks), own in zip(parsed, binds):
+        bound = dict(anywhere, **own)
+        ids = set(own.values()) or (set(all_ids) if len(all_ids) == 1 else set())
+        if len(ids) == 1:                                   # self in its functions is that extension
+            bound.setdefault("self", next(iter(ids)))
+        for i in range(1, len(toks) - 3):
+            if not (toks[i][:2] == ("punct", ":") and toks[i - 1][0] == "name" and toks[i + 2][1] == "("
+                    and toks[i + 3][0] == "str"):
+                continue
+            var, method, word, line = toks[i - 1][1], toks[i + 1][1], toks[i + 3][1], toks[i + 3][2]
+            eid = bound.get(var)
+            if eid is None or method not in LUA_KINDS and method not in ("Event", "Emit"):
+                continue
+            known = out.setdefault(eid, Known(eid, "addons", {}, set()))
+            if method in ("Event", "Emit"):
+                known.topics.add(f"{eid}.{word}")
+                continue
+            cap, args = f"{eid}.{word}", {}
+            if i + 5 < len(toks) and toks[i + 4][1] == "," and toks[i + 5][1] == "{":
+                end = lua_close(toks, i + 5)
+                fields = lua_fields(toks, i + 5, end)
+                args = lua_args(toks, fields["args"], end) if "args" in fields else {}
+            elif i + 4 < len(toks) and toks[i + 4][1] != ")":
+                args = None                                 # a spec made elsewhere: its args are not known here
+            known.caps[cap] = dict(kind=LUA_KINDS[method], args=args, at=f"{rel}:{line}")
+            for aname, spec in (args or {}).items():
+                decls.append((f"{rel}:{line}", cap, aname, spec))
+    for eid in all_ids:                                     # declared, with nothing read of it yet
+        out.setdefault(eid, Known(eid, "addons", {}, set()))
+    return out, decls
+
+
+def enum_problems(decls):
+    """the args of the extension's own Lua named like a command and declared as a bare string"""
+    out = []
+    for at, cap, aname, spec in decls:
+        low = aname.lower()
+        if spec in ("string", "string?") and (low in ENUM_NAMES or low.endswith(tuple("_" + n for n in ENUM_NAMES))):
+            out.append(problem(
+                "warning", f"{at}: {cap} args.{aname}",
+                f"{aname} is declared as a bare \"string\": any word passes, also one the code does not handle, and "
+                f"the call then does nothing",
+                f"write the words it takes as an enumeration ({aname} = \"go|pause|stop"
+                f"{'?' if spec.endswith('?') else ''}\"): WuxianKit refuses any other word at the call, and extension_check sees a wrong one in the code"))
+    return out
+
+
+# --- the Python sources ----------------------------------------------------------------------------------------------
+
+def python_files(folder, m):
+    """[(path relative to the folder, Path)] of the extension's Python sources a package takes, but tests/ and
+    addons/"""
+    try:
+        files, _ = K.kept(folder, (m.get("pack") or {}).get("exclude") or ())
+    except OSError:
+        return []
+    out = [(rel, p) for rel, p in files if rel.lower().endswith(".py")
+           and not rel.lower().startswith(("tests/", M.ADDONS_DIR + "/"))]
+    return out[:SOURCES_MOST]
+
+
+def dotted(node):
+    """a.b.c of a Name or Attribute chain, else None"""
+    parts = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if isinstance(node, ast.Name):
+        parts.append(node.id)
+        return ".".join(reversed(parts))
+    return None
+
+
+class Source:
+    """one Python file read: its Extension objects (exts: the dotted names bound to Extension(...)), its calls of
+    them (calls: [(node, the capability when written as a literal, else None; the args node or None)]), its
+    module-level number constants (numbers) and the hear entries of its ext.on("...") (hears: [(entry, line)])"""
+
+    def __init__(self, rel, tree):
+        self.rel, self.tree = rel, tree
+        classes, modules = {"Extension"}, {"wuxiankit"}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module == "wuxiankit":
+                classes |= {a.asname or a.name for a in node.names if a.name == "Extension"}
+            elif isinstance(node, ast.Import):
+                modules |= {a.asname or a.name for a in node.names if a.name == "wuxiankit"}
+        made = {*classes, *(f"{mod}.Extension" for mod in modules)}
+        self.exts = set()
+        for node in ast.walk(tree):
+            value = getattr(node, "value", None)
+            if isinstance(node, (ast.Assign, ast.AnnAssign)) and isinstance(value, ast.Call) \
+                    and dotted(value.func) in made:
+                for target in (node.targets if isinstance(node, ast.Assign) else [node.target]):
+                    if dotted(target):
+                        self.exts.add(dotted(target))
+        self.numbers = {}                                   # module-level NAME = <number>
+        for node in tree.body:
+            if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                v = number(node.value, {})
+                if v is not None:
+                    self.numbers[node.targets[0].id] = v
+        self.calls, self.hears = [], []
+        for node in ast.walk(tree):
+            if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                    and dotted(node.func.value) in self.exts):
+                continue
+            if node.func.attr == "call":
+                cap = arg_of(node, 0, "cap")
+                args = arg_of(node, 1, "args")
+                literal = cap.value if isinstance(cap, ast.Constant) and isinstance(cap.value, str) else None
+                self.calls.append((node, literal, args))
+            elif node.func.attr == "on":
+                entry = arg_of(node, 0, "entry")
+                if isinstance(entry, ast.Constant) and isinstance(entry.value, str):
+                    self.hears.append((entry.value, node.lineno))
+
+    def at(self, node):
+        return f"{self.rel}:{node.lineno}"
+
+
+def arg_of(call, i, name):
+    """a call's argument by position or keyword, None when not given"""
+    if len(call.args) > i and not any(isinstance(a, ast.Starred) for a in call.args[:i + 1]):
+        return call.args[i]
+    return next((k.value for k in call.keywords if k.arg == name), None)
+
+
+def number(node, names):
+    """the smallest number of seconds an expression can be, when the source writes it out: a number, a module
+    constant, + - * / of those, either branch of `a if c else b`; None otherwise"""
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+        return float(node.value)
+    if isinstance(node, ast.Name):
+        return names.get(node.id)
+    if isinstance(node, ast.IfExp):
+        both = [v for v in (number(node.body, names), number(node.orelse, names)) if v is not None]
+        return min(both) if both else None
+    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div)):
+        a, b = number(node.left, names), number(node.right, names)
+        if a is None or b is None:
+            return None
+        if isinstance(node.op, ast.Div):
+            return a / b if b else None
+        return a + b if isinstance(node.op, ast.Add) else a - b if isinstance(node.op, ast.Sub) else a * b
+    return None
+
+
+def literal_type(node):
+    """(JSON type, value) of an argument written as a literal: value UNKNOWN when only its type is written (an
+    f-string, a list); (None, UNKNOWN) when the source does not say"""
+    if isinstance(node, ast.Constant):
+        return json_type(node.value), node.value
+    if isinstance(node, ast.JoinedStr):
+        return "string", UNKNOWN
+    if isinstance(node, (ast.Dict, ast.List, ast.Tuple, ast.Set, ast.DictComp, ast.ListComp)):
+        return "table", UNKNOWN
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub) and isinstance(node.operand, ast.Constant) \
+            and json_type(node.operand.value) == "number":
+        return "number", -node.operand.value
+    return None, UNKNOWN
+
+
+def lexical(nodes):
+    """every node under these, not into functions, lambdas or classes defined there"""
+    defs = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
+    stack = [n for n in nodes if not isinstance(n, defs)]
+    while stack:
+        node = stack.pop()
+        yield node
+        stack += [child for child in ast.iter_child_nodes(node) if not isinstance(child, defs)]
+
+
+def sleep_of(node, src):
+    """the seconds a call sleeps or waits, when it is time.sleep(x), sleep(x), <x>.sleep(x) or <event>.wait(x) with x
+    written out; else None"""
+    if not isinstance(node, ast.Call):
+        return None
+    name = node.func.attr if isinstance(node.func, ast.Attribute) else node.func.id if isinstance(node.func, ast.Name) \
+        else None
+    if name == "sleep":
+        x = arg_of(node, 0, "seconds") or arg_of(node, 0, "secs")
+    elif name == "wait" and isinstance(node.func, ast.Attribute):
+        x = arg_of(node, 0, "timeout")
+    else:
+        return None
+    return None if x is None else number(x, src.numbers)
+
+
+# --- the checks ------------------------------------------------------------------------------------------------------
+
+def call_problems(src, node, cap, args, table):
+    """what is wrong with one call whose capability was found: its kind, and its literal arguments against the
+    declaration ({kind, args})"""
+    out, at = [], f"{src.at(node)}: {cap}"
+    kind = "do" if table.get("proposes") else table.get("kind")
+    if kind in ("say", "do"):
+        out.append(problem("warning", at, f"{cap} is a {kind} capability (a proposal the player confirms): ext.call "
+                                          f"refuses it (not_allowed)",
+                           "ext.call reaches see, keep and point capabilities; a proposal is the agent's to make"))
+        return out
+    specs = arg_specs(table.get("args"))
+    if specs is None:
+        return out
+    if args is None:
+        given, whole = {}, True
+    elif isinstance(args, ast.Dict):
+        given, whole = {}, True
+        for k, v in zip(args.keys, args.values):
+            if k is None:                                   # **more: what else comes is not known
+                whole = False
+            elif isinstance(k, ast.Constant) and isinstance(k.value, str):
+                given[k.value] = v
+            else:
+                whole = False
+    elif isinstance(args, ast.Constant) and args.value is None:
+        given, whole = {}, True
+    else:
+        return out                                          # args made elsewhere: nothing to read here
+    takes = ", ".join(f"{n} ({s['text']})" for n, s in sorted(specs.items())) or "no arguments"
+    where = f" ({table['at']})" if table.get("at") else ""
+    refused = "the call is refused (bad_args)"
+    for name, v in given.items():
+        if isinstance(v, ast.Constant) and v.value is None:
+            continue                                        # null counts as left out
+        spec = specs.get(name)
+        if spec is None:
+            if whole:
+                out.append(problem("warning", at, f"{cap} takes no argument {name} (it takes {takes}{where}): "
+                                                  f"{refused}", f"leave {name} out, or declare it in {cap}'s args"))
+            continue
+        got, value = literal_type(v)
+        if got is None:
+            continue
+        if "types" in spec:
+            if "any" not in spec["types"] and got not in spec["types"]:
+                out.append(problem("warning", at, f"{cap}: {name} is a {' or '.join(spec['types'])}, not a {got}"
+                                                  f"{where}: {refused}", f"pass {name} as a {spec['types'][0]}"))
+        elif got != "string" or (value is not UNKNOWN and value not in spec["enum"]):
+            shown = json.dumps(value, ensure_ascii=False, default=str) if value is not UNKNOWN else f"a {got}"
+            out.append(problem("warning", at, f"{cap}: {name} is one of {'|'.join(spec['enum'])}, not {shown}{where}: "
+                                              f"{refused}",
+                               f"pass one of {', '.join(spec['enum'])}, or add the word to the declaration (and what "
+                               f"the capability does with it)"))
+    if whole:
+        for name, spec in sorted(specs.items()):
+            if not spec["optional"] and (name not in given or
+                                         isinstance(given[name], ast.Constant) and given[name].value is None):
+                out.append(problem("warning", at, f"{cap}: {name} is missing ({spec['text']}{where}): {refused}",
+                                   f"pass {name}"))
+    return out
+
+
+def problems(m, described=None, *, kit=None, online=False, entries=()):
+    """the warnings of the extension's calls, polls and hears (see the module's text), and of its own Lua's command
+    arguments. m: its manifest (check_manifest); described: its own description when known; kit: the game's WuxianKit
+    manifest known now (None: none), online: whether the game is online now (else kit is the one saved when it was);
+    entries: the registry's entries (the other local extensions)"""
+    folder, eid = Path(m["folder"]), m["id"]
+    lua, decls = lua_known(folder, m.get("addons"))
+    out = enum_problems(decls)
+    if not m.get("run"):
+        return out
+    game = game_known(kit) if isinstance(kit, dict) else {}
+    local = local_known(entries, eid)
+    own = own_known(eid, described)
+    sources = []
+    for rel, path in python_files(folder, m):
+        try:
+            if path.stat().st_size > SOURCE_MOST:
+                continue
+            sources.append(Source(rel, ast.parse(path.read_bytes(), filename=rel)))
+        except (OSError, SyntaxError, ValueError, RecursionError):
+            continue                                        # (a syntax error: its start says so)
+    unchecked = {}                                          # why -> [cap]
+    for src in sources:
+        for node, cap, args in src.calls:
+            if cap is None:
+                continue
+            x = cap.split(".", 1)[0]
+            if x == eid:
+                found, why = own, None if own.caps is not None else NOT_DESCRIBED
+            elif x in local:
+                found = local[x]
+                why = None if found.caps is not None else (
+                    f"the local extension {x} has not run yet, so its capabilities are not known",
+                    f"extension_load {x} once, then check this one again")
+            elif x in lua:
+                found, why = lua[x], None
+            elif x in game:
+                found = game[x]
+                why = None if online else OFFLINE
+            else:
+                found = None
+                why = None if online and isinstance(kit, dict) else OFFLINE if not online else NO_TABLE
+            table = (found.caps or {}).get(cap) if found is not None else None
+            if table is not None:
+                out += call_problems(src, node, cap, args, table)
+            elif why is not None:
+                unchecked.setdefault(why, []).append(cap)
+            else:
+                out.append(missing(src, node, cap, x, found))
+    for (why, hint), caps in unchecked.items():
+        names = sorted(set(caps))
+        against = ["this extension's addons/ Lua" if lua else None, "the local extensions" if local else None,
+                   "the WuxianKit table saved when the game was last online" if isinstance(kit, dict) and not online
+                   else None]
+        said = ", ".join(a for a in against if a)
+        said = f"compared only with {said}" if said else "compared with no table at all"
+        more = f" and {len(names) - LIST_MOST} more" if len(names) > LIST_MOST else ""
+        out.append(problem("warning", "calls", f"not checked: {why}, so {', '.join(names[:LIST_MOST])}{more} were "
+                                               f"{said}; whether they exist and take these arguments is not known",
+                           hint))
+    local_ids = set(local) | {eid}
+    for src in sources:
+        out += poll_problems(src, local_ids)
+    out += hear_problems(sources, described, game, lua, online)
+    return out
+
+
+def missing(src, node, cap, x, found):
+    """the warning of a call of a capability that is not there, found: the Known of its extension (None: no extension
+    x is known anywhere)"""
+    at = f"{src.at(node)}: {cap}"
+    if found is None:
+        return problem("warning", at, f"no capability {cap}: no extension {x} in the game's WuxianKit (online now), in "
+                                      f"this extension's addons/ or among the local extensions: the call is refused "
+                                      f"(no_capability)",
+                       "call a capability that is there (wk_docs and local_extensions list them), or declare it")
+    has = sorted(c.split(".", 1)[1] for c in (found.caps or {}))
+    there = {"game": "the game's WuxianKit (online now)", "addons": "this extension's addons/ Lua",
+             "local": f"the local extension {x}", "own": "this extension's description"}[found.where]
+    return problem("warning", at, f"{x} has no capability {cap.split('.', 1)[1]} ({there}; it has: "
+                                  f"{', '.join(has[:LIST_MOST]) or 'none'}): the call is refused (no_capability)",
+                   "call one it has, or declare this one there")
+
+
+def poll_problems(src, local_ids):
+    """the loops that call the game and sleep less than POLL_UNDER seconds a round, as written in the loop itself"""
+    found = []
+    for loop in ast.walk(src.tree):
+        if not isinstance(loop, (ast.While, ast.For, ast.AsyncFor)):
+            continue
+        calls, naps = [], []
+        for node in lexical(loop.body):
+            if not isinstance(node, ast.Call):
+                continue
+            hit = next(((n, cap) for n, cap, _ in src.calls if n is node and cap), None)
+            if hit is not None and hit[1].split(".", 1)[0] not in local_ids:
+                calls.append(hit)
+            seconds = sleep_of(node, src)
+            if seconds is not None and 0 <= seconds < POLL_UNDER:
+                naps.append((node, seconds))
+        if calls and naps:
+            found.append((loop, calls, naps))
+    inner = {id(loop) for loop, *_ in found}
+    out = []
+    for loop, calls, naps in found:
+        if any(id(n) in inner for n in ast.walk(loop) if n is not loop):
+            continue                                        # a loop inside it says it already
+        caps = sorted({cap for _, cap in calls})
+        seconds = min(s for _, s in naps)
+        per_round = len(calls)
+        minutes = MAILBOX * seconds / per_round / 60
+        target = caps[0].split(".", 1)[0]
+        out.append(problem(
+            "warning", f"{src.at(loop)}: poll",
+            f"this loop calls {', '.join(caps)} in the game and sleeps {seconds:g} s a round (line "
+            f"{min(n.lineno for n, _ in naps)}): each call to the game takes one mailbox slot, a game process has "
+            f"{MAILBOX}, so at this pace they are gone in about {max(1, round(minutes))} minutes or a little more "
+            f"(mailbox_full: a poll every 0.3 s lasts some 20 to 43 minutes)",
+            f"let the game half say when the state changes: self:Emit(\"<topic>\", data) there (declared with "
+            f"ext:Event), and hear it here with @ext.on(\"bus:{target}.<topic>\"); a call is fine for a single read, "
+            f"or with {POLL_UNDER:g} s and more between rounds"))
+    return out
+
+
+def hear_entries(sources, described):
+    """[(entry, where)] of the hear entries the extension declares: the description's hears ([{entry, when?}]),
+    and the @ext.on("...") its sources write"""
+    out = []
+    for h in (described or {}).get("hears") or [] if isinstance(described, dict) else []:
+        entry = h.get("entry") if isinstance(h, dict) else h if isinstance(h, str) else None
+        if isinstance(entry, str):
+            out.append((entry, "initialize: hears"))
+    for src in sources:
+        out += [(entry, f"{src.rel}:{line}") for entry, line in src.hears]
+    seen, unique = set(), []
+    for entry, where in out:
+        if entry not in seen:
+            seen.add(entry)
+            unique.append((entry, where))
+    return unique
+
+
+def hear_problems(sources, described, game, lua, online):
+    """the bus:<x>.<topic> hears whose topic the game's extension x does not declare"""
+    out = []
+    for entry, where in hear_entries(sources, described):
+        if not entry.startswith("bus:") or "." not in entry[4:]:
+            continue
+        topic = entry[4:]
+        x = topic.split(".", 1)[0]
+        tables = [k for k in (lua.get(x), game.get(x)) if k is not None and k.topics is not None]
+        if not tables:
+            continue
+        topics = set().union(*(k.topics for k in tables))
+        if topic in topics:
+            continue
+        said = "its addons/ Lua" if lua.get(x) is not None else (
+            "the game's WuxianKit" if online else "the WuxianKit table saved when the game was last online")
+        out.append(problem("warning", f"{where}: {entry}",
+                           f"{x} declares no event {topic} ({said}; it has: "
+                           f"{', '.join(sorted(topics)[:LIST_MOST]) or 'none'}): a misspelt topic is never heard",
+                           f"hear one of those, or declare it there with ext:Event(\"{topic.split('.', 1)[1]}\", ...) "
+                           f"and Emit it"))
+    return out
+
+
+# --- what changed since the last load --------------------------------------------------------------------------------
+
+def snapshot_path(root, eid):
+    return Path(root) / "extensions" / eid / SNAPSHOT
+
+
+def read_snapshot(root, eid):
+    """{at, files: {rel: [size, mtime_ns, sha256]}, capabilities: {id: {kind, doc, args}} | None}, or None"""
+    try:
+        data = json.loads(snapshot_path(root, eid).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("files"), dict):
+        return None
+    return data
+
+
+def file_hashes(folder, m, old=None):
+    """{rel: [size, mtime_ns, sha256]} of the files a package takes; a file of the same size and time as in old is
+    not read again"""
+    old = old or {}
+    try:
+        files, _ = K.kept(folder, (m.get("pack") or {}).get("exclude") or ())
+    except OSError:
+        return {}
+    out = {}
+    for rel, path in files:
+        try:
+            st = path.stat()
+            was = old.get(rel)
+            if isinstance(was, list) and len(was) == 3 and was[0] == st.st_size and was[1] == st.st_mtime_ns:
+                out[rel] = was
+                continue
+            h = hashlib.sha256()
+            with open(path, "rb") as f:
+                for block in iter(lambda: f.read(1 << 20), b""):
+                    h.update(block)
+            out[rel] = [st.st_size, st.st_mtime_ns, h.hexdigest()]
+        except OSError:
+            continue
+    return out
+
+
+def capabilities_of(described):
+    """{id: {kind, doc, args}} of a description, None when there is none"""
+    if not isinstance(described, dict):
+        return None
+    return {c["id"]: dict(kind=c.get("kind"), doc=c.get("doc") or "", args=c.get("args") or {})
+            for c in described.get("capabilities") or [] if isinstance(c, dict) and isinstance(c.get("id"), str)}
+
+
+def lua_capabilities(m):
+    """{id: {kind, doc: "", args}} of the capabilities an extension's own addons declare (one in the game only)"""
+    lua, _ = lua_known(Path(m["folder"]), m.get("addons"))
+    return {cid: dict(kind=c["kind"], doc="", args=c["args"] if c["args"] is not None else {})
+            for k in lua.values() for cid, c in k.caps.items()}
+
+
+def cut(items):
+    """(the first LIST_MOST of a sorted list, its length)"""
+    items = sorted(items)
+    return items[:LIST_MOST], len(items)
+
+
+def write_snapshot(root, eid, files, caps):
+    try:
+        path = snapshot_path(root, eid)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(dict(at=time.time(), files=files, capabilities=caps), ensure_ascii=False),
+                       encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def remember(root, eid, folder, m, caps=None):
+    """the extension's files (and its capabilities, when known; else the ones remembered) kept as what the next load
+    compares with (a registration, a first load); never raises"""
+    try:
+        old = read_snapshot(root, eid) or {}
+        write_snapshot(root, eid, file_hashes(folder, m, old.get("files")),
+                       caps if caps is not None else old.get("capabilities"))
+    except Exception:
+        pass
+
+
+def changed(root, eid, folder, m, caps, before_caps=None):
+    """what changed since the extension was last loaded or registered: {since, files: {added, removed, modified},
+    capabilities: {added, removed, changed: [{id, what}]} | None, counts?: {list: its whole length} for a list cut at
+    LIST_MOST}; None when nothing was remembered (its first load). caps: its capabilities now (None: not known, the
+    start failed); before_caps: the ones it described before this load, when the snapshot has none. The files and caps
+    of now are remembered for the next load"""
+    before = read_snapshot(root, eid)
+    if before is None:
+        remember(root, eid, folder, m, caps)
+        return None
+    files = file_hashes(folder, m, before.get("files"))
+    was = before["files"]
+    counts = {}
+    lists = dict(added=[r for r in files if r not in was], removed=[r for r in was if r not in files],
+                 modified=[r for r in files if r in was and isinstance(was[r], list) and was[r][2:] != files[r][2:]])
+    out_files = {}
+    for k, v in lists.items():
+        out_files[k], n = cut(v)
+        if n > LIST_MOST:
+            counts[f"files.{k}"] = n
+    old_caps = before.get("capabilities") if isinstance(before.get("capabilities"), dict) else before_caps
+    if caps is None or not isinstance(old_caps, dict):
+        out_caps = None
+    else:
+        what = {}
+        for cid in set(caps) & set(old_caps):
+            fields = [f for f in ("kind", "doc", "args") if (caps[cid] or {}).get(f) != (old_caps[cid] or {}).get(f)]
+            if fields:
+                what[cid] = fields
+        out_caps = {}
+        for k, v in (("added", [c for c in caps if c not in old_caps]),
+                     ("removed", [c for c in old_caps if c not in caps])):
+            out_caps[k], n = cut(v)
+            if n > LIST_MOST:
+                counts[f"capabilities.{k}"] = n
+        ids, n = cut(what)
+        out_caps["changed"] = [dict(id=c, what=what[c]) for c in ids]
+        if n > LIST_MOST:
+            counts["capabilities.changed"] = n
+    write_snapshot(root, eid, files, caps if caps is not None else old_caps)
+    since = before.get("at")
+    out = dict(since=time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(since)) if isinstance(since, (int, float))
+               else None, files=out_files, capabilities=out_caps)
+    if counts:
+        out["counts"] = counts
+    return out

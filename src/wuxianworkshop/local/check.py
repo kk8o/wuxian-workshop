@@ -12,7 +12,8 @@ lets the workshop approve commands by itself (host.auto()).
 
 The functions take the host (host.py Host) for what is the host's: the registry, how a process is started (spawn,
 environment, interpreter) and initialize. extension_load (Host.load_) is the same checks around a restart of the
-registered one, and uses run_tests and check_description from here. Standard library only.
+registered one, and uses run_tests and check_description from here. Both hold the extension's calls against the
+capabilities known (contract.py: contract_problems, warnings only). Standard library only.
 """
 import os
 import re
@@ -21,6 +22,7 @@ import tempfile
 from pathlib import Path
 
 from ..daemon.api import ApiError
+from . import contract as CT
 from . import manifest as M
 from .logs import Output, clock, tail
 from .process import CREATE_NO_WINDOW, DATA_ENV, WINDOWS
@@ -107,6 +109,7 @@ def check(host, ident):
         addon_problems(host, m, problems)
     if m is not None and not m["run"]:                     # in the game only: no process, no tests of a process
         taken_by_another(host, m, folder, problems)
+        problems += contract_problems(host, m, None)
         return dict(ok=not M.errors_in(problems), problems=problems, capabilities=[], where="game",
                     addons=[dict(folder=name, path=str(Path(m["folder"]) / M.ADDONS_DIR / name)) for name in m["addons"]])
     if m is not None:
@@ -154,6 +157,7 @@ def check(host, ident):
             out.close()
     if m is not None:
         problems += M.adds_problems(m, described if described is not None else (e or {}).get("described"))
+        problems += contract_problems(host, m, described)
     result = dict(ok=False, problems=problems, capabilities=caps)
     if runs is not None:
         result["running"] = runs.pid
@@ -167,6 +171,21 @@ def check(host, ident):
                                           "tests.output says which and why"))
     result["ok"] = not M.errors_in(problems)
     return result
+
+
+def contract_problems(host, m, described):
+    """the warnings of the extension's calls, polls and hears (contract.problems), held against what is known now:
+    the game's WuxianKit manifest (host.kit_manifest(); the one saved last while the game is not online), its own
+    addons/ Lua and the registered local extensions; never raises"""
+    try:
+        try:
+            kit = host.kit_manifest()
+        except Exception:
+            kit = None
+        return CT.problems(m, described, kit=kit if isinstance(kit, dict) else None, online=host.side()["online"],
+                           entries=host.load()["extensions"])
+    except Exception as e:                                 # a check of its own that broke: said, nothing kept back
+        return [M.problem("warning", "calls", f"the calls were not checked: {type(e).__name__}: {e}", "")]
 
 
 def driven_problem(m, desc, problems):
