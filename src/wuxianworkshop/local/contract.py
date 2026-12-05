@@ -18,6 +18,11 @@ keeps an extension from loading.
                the sources) for a topic the game's extension x does not declare
     commands   an argument named like a command (ENUM_NAMES) declared as a bare "string": in the extension's own Lua
                where it is declared, in the game's table at the first call of the capability
+    lab        (a preview) what is a lab module's and not declared: a call of lab.<module>.<name> or a hear of
+               state:<path> (the module state's) without the module in the manifest's lab; WuxianKit:Lab("<module>")
+               in an addon's Lua without it in that addon's .toc (## X-Wuxian-Lab). And, when the game's modules are
+               known (kit.lab.list, as the daemon last read it), each declared module the game does not give now: off,
+               older than declared, or not there. Each module is said once
 
 changed() tells extension_load what changed since the extension was last loaded (or registered): its files by their
 SHA-256 (as a package takes them: pack.kept) and its capabilities by kind, doc and args. What it compares with is kept
@@ -34,7 +39,8 @@ from pathlib import Path
 
 from . import manifest as M
 from . import pack as K
-from .validate import json_type, parse_spec, problem
+from .validate import (LAB_FIELD, LAB_ID, LAB_PREFIX, json_type, lab_hear_module, lab_module, lab_unmet, lab_unmet_text,
+                       parse_spec, problem)
 
 SNAPSHOT = "files.json"            # what changed() compares with, in the extension's state folder
 LIST_MOST = 20                     # entries of one list of changed at most (counts gives the whole number)
@@ -52,6 +58,7 @@ UNKNOWN = object()                 # a value the source does not give as a liter
 OFFLINE = ("the game is not online", "start the game (in the world), then run extension_check again")
 NO_TABLE = ("the game's WuxianKit table is not known yet", "run extension_check again in a minute")
 NOT_DESCRIBED = ("this extension did not describe itself (its start failed)", "fix its start first")
+LAB_SWITCH = "only the player switches a lab module on, in the game (/wk, its settings, 实验室)"
 
 
 # --- what is known ---------------------------------------------------------------------------------------------------
@@ -231,12 +238,13 @@ def lua_args(toks, k, j, matches):
     return out
 
 
-def lua_known(folder, addons, deadline=None, failed=None):
+def lua_known(folder, addons, deadline=None, failed=None, labs=None):
     """({id: Known} of the WuxianKit extensions the addons in addons/ declare, [(where, cap id, arg name, spec)] of
     their declared args) as read from their Lua; where: the file's path relative to the extension's folder and the
     line. A Known's dynamic (dynamic_topics): it declares a capability (an event) under a name that is not written out
     (a variable, a loop), so what it has is more than what was read. A file that cannot be read is left out, and
-    appended to failed as (its path, the exception) when given"""
+    appended to failed as (its path, the exception) when given. labs: when given, every <x>:Lab("<module>") the Lua
+    writes out is appended to it as (the file's path, the line, the module)"""
     out, decls, files = {}, [], []
     for name in addons or []:
         base = Path(folder) / M.ADDONS_DIR / name
@@ -263,6 +271,9 @@ def lua_known(folder, addons, deadline=None, failed=None):
         for i in range(len(toks) - 3):
             if i % 4096 == 0:
                 due(deadline)
+            if labs is not None and toks[i][:2] == ("punct", ":") and toks[i + 1][:2] == ("name", "Lab") \
+                    and toks[i + 2][1] == "(" and toks[i + 3][0] == "str" and LAB_ID.match(toks[i + 3][1]):
+                labs.append((rel, toks[i + 3][2], toks[i + 3][1]))
             if not (toks[i][:2] == ("punct", ":") and toks[i + 1][:2] == ("name", "Extension") and
                     toks[i + 2][1] == "(" and toks[i + 3][0] == "str"):
                 continue
@@ -579,15 +590,17 @@ def call_problems(src, node, cap, args, table, game=None):
     return out
 
 
-def problems(m, described=None, *, kit=None, online=False, entries=(), seconds=CHECK_SECONDS):
-    """the warnings of the extension's calls, polls and hears (see the module's text), and of its own Lua's command
-    arguments. m: its manifest (check_manifest); described: its own description when known; kit: the game's WuxianKit
-    manifest known now (None: none), online: whether the game is online now (else kit is the one saved when it was);
-    entries: the registry's entries (the other local extensions). A file that cannot be read for them is one warning,
-    the others are checked; checks that take more than `seconds` stop there, with a warning that says so"""
+def problems(m, described=None, *, kit=None, online=False, entries=(), seconds=CHECK_SECONDS, lab=None):
+    """the warnings of the extension's calls, polls and hears (see the module's text), of its own Lua's command
+    arguments and of the lab modules it uses. m: its manifest (check_manifest); described: its own description when
+    known; kit: the game's WuxianKit manifest known now (None: none), online: whether the game is online now (else kit
+    is the one saved when it was); entries: the registry's entries (the other local extensions); lab: the game's lab
+    modules as the daemon last read them (validate.lab_modules' rows; None: not known). A file that cannot be read
+    for them is one warning, the others are checked; checks that take more than `seconds` stop there, with a warning
+    that says so"""
     out = []
     try:
-        checked(m, described, kit, online, entries, time.monotonic() + seconds if seconds else None, out)
+        checked(m, described, kit, online, entries, time.monotonic() + seconds if seconds else None, out, lab)
     except TimeUp:
         out.append(problem("warning", "calls", f"not finished: the checks of the calls took more than {seconds:g} s, "
                                                f"the warnings before this one are what they found until then",
@@ -616,15 +629,127 @@ def unreadable(rel, e):
                                    f"files were checked", "")
 
 
-def checked(m, described, kit, online, entries, deadline, out):
+def lab_lua_problems(folder, addons, labs, deadline=None):
+    """the <x>:Lab("<module>") of an addon's Lua (lua_known's labs) whose module that addon's .toc does not declare:
+    one warning for each addon and module, at the first place"""
+    out, tocs, said = [], {}, set()
+    names = {name.lower(): name for name in addons or ()}
+    for n, (rel, line, module) in enumerate(labs):
+        if n % 4096 == 0:
+            due(deadline)
+        parts = rel.split("/")
+        name = names.get(parts[1].lower()) if len(parts) > 2 else None
+        if name is None or (name, module) in said:
+            continue
+        said.add((name, module))
+        if name not in tocs:
+            tocs[name] = M.addon_lab(folder, name)
+        if module in tocs[name]:
+            continue
+        has = ", ".join(f"{k} {v}" for k, v in sorted(tocs[name].items()))
+        out.append(problem(
+            "warning", f"{rel}:{line}: Lab(\"{module}\")",
+            f"{name} uses the lab module {module} (a preview), which its .toc does not declare"
+            + (f" (it declares {has})" if has else ""),
+            f"write ## {LAB_FIELD}: {', '.join(x for x in (has, f'{module} 1') if x)} in {name}'s .toc (each "
+            f"module and the lowest version of it the addon works with): WuxianKit then says on the extension's "
+            f"row when the module is off. WuxianKit:Lab answers nil while it is: the code handles that"))
+    return out
+
+
+def lab_unmet_problems(m, modules):
+    """each lab module the extension declares (its manifest's lab, its addons' .toc) that the game does not give now
+    (validate.lab_unmet): one warning a module; [] while the game's modules are not known"""
+    if modules is None:
+        return []
+    out, said = [], set()
+    declared = [(f"{M.MANIFEST}: lab", m.get("lab") or {})]
+    declared += [(f"{M.ADDONS_DIR}/{name}: {LAB_FIELD}", M.addon_lab(m["folder"], name))
+                 for name in m.get("addons") or ()]
+    for where, lab in declared:
+        for u in lab_unmet(lab, modules):
+            if u["id"] in said:
+                continue
+            said.add(u["id"])
+            out.append(problem(
+                "warning", f"{where}.{u['id']}" if where.startswith(M.MANIFEST) else f"{where} {u['id']}",
+                f"{m['id']} {lab_unmet_text(u)} (the game's WuxianKit as it was last read)",
+                ("tell the player; " if u["why"] == "off" else "the player updates WuxianKit; ")
+                + "until then WuxianKit:Lab answers nil and a call of its capabilities is refused: the code handles "
+                  "that"))
+    return out
+
+
+def lab_known(game):
+    """the Known of the lab modules' capabilities in the game's table (lab.<module>.<name>, whichever extension of
+    the table lists them); None when it has none"""
+    caps = {}
+    for k in game.values():
+        caps.update({c: t for c, t in (k.caps or {}).items() if lab_module(c)})
+    return Known(LAB_PREFIX, "game", caps, set()) if caps else None
+
+
+def lab_undeclared(where, what, module):
+    """the warning of a use of a lab module (what: a sentence's start) the manifest's lab does not name"""
+    return problem("warning", where, f"{what} the lab module {module} (a preview), which the manifest does not "
+                                     f"declare",
+                   f"add \"lab\": {{\"{module}\": 1}} to {M.MANIFEST} (the module and the lowest version of it the "
+                   f"extension works with): the workshop then says when the module is off. {LAB_SWITCH}")
+
+
+def lab_missing(src, node, cap, module, modules):
+    """the warning of a call of a lab module's capability the game's table (online now) does not have"""
+    row = next((r for r in modules or () if r.get("id") == module), None)
+    name = cap.split(".", 2)[2]
+    if modules is not None and row is None:
+        why = f"the game's WuxianKit has no lab module {module}"
+    elif row is not None and row.get("on"):
+        why = f"the lab module {module} is on and has no capability {name}"
+    else:
+        why = f"the lab module {module} is off{'' if row is not None else f', or has no capability {name}'}"
+    return problem("warning", f"{src.at(node)}: {cap}",
+                   f"no capability {cap} in the game's WuxianKit (online now): {why}: the call is refused "
+                   f"(no_capability)",
+                   f"{LAB_SWITCH}; the code handles the refusal. wk_docs lists a module's capabilities once it is on")
+
+
+def manifest_hears(m):
+    """[(entry, where)] of the hear entries a manifest writes: its apps' hear and their reactions' hear"""
+    out = []
+    for i, a in enumerate(m.get("apps") or []):
+        out += [(h, f"{M.MANIFEST}: apps[{i}].hear") for h in a.get("hear") or [] if isinstance(h, str)]
+        out += [(r["hear"], f"{M.MANIFEST}: apps[{i}].reactions[{j}].hear")
+                for j, r in enumerate(a.get("reactions") or []) if isinstance(r.get("hear"), str)]
+    return out
+
+
+def lab_hear_problems(m, sources, described, local_ids, lab):
+    """the hears of a lab module's source (state:<path prefix>: the module state's) whose module the manifest does
+    not declare: one warning a module, none for one a call was said of. A local extension of the source's name is
+    that source: nothing is said"""
+    out = []
+    for entry, where in hear_entries(sources, described) + manifest_hears(m):
+        module = lab_hear_module(entry)
+        if module is None or entry.split(":", 1)[0] in local_ids or module in lab["declared"] \
+                or module in lab["said"]:
+            continue
+        lab["said"].add(module)
+        out.append(lab_undeclared(f"{where}: {entry}", f"{entry} hears the state tree, which is", module))
+    return out
+
+
+def checked(m, described, kit, online, entries, deadline, out, modules=None):
     """problems()' work: the warnings appended to out as they are found"""
     folder, eid = Path(m["folder"]), m["id"]
-    failed = []
-    lua, decls = lua_known(folder, m.get("addons"), deadline, failed)
+    failed, labs = [], []
+    lua, decls = lua_known(folder, m.get("addons"), deadline, failed, labs)
     out += [unreadable(rel, e) for rel, e in failed]
     out += enum_problems(decls)
+    out += lab_lua_problems(folder, m.get("addons"), labs, deadline)
+    out += lab_unmet_problems(m, modules)
     if not m.get("run"):
         return
+    lab = dict(declared=m.get("lab") or {}, said=set(), modules=modules)
     game = game_known(kit) if isinstance(kit, dict) else {}
     local = local_known(entries, eid)
     own = own_known(eid, described)
@@ -643,7 +768,7 @@ def checked(m, described, kit, online, entries, deadline, out):
     bare = set()                                            # the game's capabilities whose bare commands were said
     for src in sources:
         try:
-            out += source_calls(src, eid, own, local, lua, game, kit, online, bare, unchecked, deadline)
+            out += source_calls(src, eid, own, local, lua, game, kit, online, bare, unchecked, deadline, lab)
         except TimeUp:
             raise
         except Exception as e:
@@ -669,16 +794,36 @@ def checked(m, described, kit, online, entries, deadline, out):
         except Exception as e:
             out.append(unreadable(src.rel, e))
     out += hear_problems(sources, described, game, lua, online)
+    out += lab_hear_problems(m, sources, described, local_ids, lab)
 
 
-def source_calls(src, eid, own, local, lua, game, kit, online, bare, unchecked, deadline):
-    """the warnings of one file's calls; what cannot be checked goes into unchecked"""
+def source_calls(src, eid, own, local, lua, game, kit, online, bare, unchecked, deadline, lab=None):
+    """the warnings of one file's calls; what cannot be checked goes into unchecked. lab: {declared: the manifest's
+    lab, said: the modules a warning named already, modules: the game's as last read or None}: a call of a lab
+    module's capability (lab.<module>.<name>, unless an extension on this computer is named lab) is held against the
+    declaration, then against the game's table whichever extension of it lists the capability"""
     out = []
     for node, cap, args in src.calls:
         due(deadline)
         if cap is None:
             continue
         x = cap.split(".", 1)[0]
+        module = lab_module(cap) if lab is not None and x != eid and x not in local and x not in lua else None
+        if module is not None:
+            if module not in lab["declared"] and module not in lab["said"]:
+                lab["said"].add(module)
+                out.append(lab_undeclared(f"{src.at(node)}: {cap}", f"{cap} is a capability of", module))
+            found = lab_known(game)
+            table = (found.caps or {}).get(cap) if found is not None else None
+            if table is not None:
+                out += call_problems(src, node, cap, args, table, bare)
+            elif not online:
+                unchecked.setdefault(OFFLINE, []).append(cap)
+            elif not isinstance(kit, dict):
+                unchecked.setdefault(NO_TABLE, []).append(cap)
+            else:
+                out.append(lab_missing(src, node, cap, module, lab.get("modules")))
+            continue
         if x == eid:
             found, why = own, None if own.caps is not None else NOT_DESCRIBED
         elif x in local:

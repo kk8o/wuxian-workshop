@@ -1016,6 +1016,7 @@
               <p class="lx-risk" x-text="lxRiskLine(lxCur)"></p>
             </div>
             <div class="xp-note" :class="{ bad: lxBlocked(lxCur) }" x-show="lxUnmet(lxCur)" x-text="lxUnmet(lxCur)"></div>
+            <div class="xp-note" x-show="lxLab(lxCur)" x-text="lxLab(lxCur)"></div>
             <div class="xp-note bad" x-show="lxCur.error && !lxBlocked(lxCur)" x-text="lxCur.error"></div>
             <div class="xp-note" :class="{ bad: lx.note && lx.note.bad }" x-show="lx.note" x-text="lx.note && lx.note.text"></div>
             <div class="xp-note" x-show="lxPlayer(lxCur) && !lxNeeds(lxCur)">
@@ -1901,6 +1902,23 @@
               <div class="md notes selectable" x-show="upd?.notes && ['available', 'downloading', 'ready'].includes(upd?.state)" x-html="md(upd?.notes)"></div>
               <p class="muted small" x-show="upd && !upd.supported" x-text="upd?.reason"></p>
               <p class="muted small">程序更新会带着插件的更新：游戏关着时自动装进游戏，开着时等你退出游戏再装。关闭窗口只是隐藏到托盘；从托盘菜单「退出」才会停止本机服务（Agent 和命令行也就连不上了）。</p>
+            </div>
+          </div>
+          <!-- 实验室: the lab modules of the game's WuxianKit (a preview), read only: no control here changes a switch -->
+          <div class="panel" id="settings-lab">
+            <div class="panel-head">实验室<div class="spacer"></div><span class="muted small" x-show="labNote" x-text="labNote"></span>
+              <button class="btn tiny" type="button" :disabled="lab.busy" @click="loadLab(true)" x-text="lab.busy ? t('读取中…') : t('刷新')"></button></div>
+            <p class="muted small panel-note">预览模块在游戏的 /wk 设置中开关，此处只读</p>
+            <p class="muted small pad" x-show="labEmpty" x-text="labEmpty"></p>
+            <div class="lab-list" x-show="labRows.length">
+              <template x-for="m in labRows" :key="m.id">
+                <div class="lab-row" :title="m.why">
+                  <b class="mono" x-text="m.id"></b>
+                  <span class="lab-title" x-text="m.title"></span>
+                  <span class="muted small" x-text="m.meta"></span>
+                  <span class="pill" :class="m.cls" x-text="m.text"></span>
+                </div>
+              </template>
             </div>
           </div>
         </div>

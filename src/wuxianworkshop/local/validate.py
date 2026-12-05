@@ -782,4 +782,145 @@ def check_report(report):
             return None, f"data: a JSON object of at most {r['report.data.bytes']} bytes"
         out["data"] = data
     return out, None
+
+
+# --- the lab (preview): WuxianKit's preview modules (state, sm), off until the player switches them on in the game
+# (/wk, its settings; neither the workshop nor an agent can). An extension says which it uses and the lowest version
+# of each: "lab": {"state": 1, "sm": 1} in a local extension's manifest, ## X-Wuxian-Lab: state 1, sm 1 in a game
+# addon's .toc. A module's capabilities are lab.<module>.<name> while it is a preview (kit.<module>.* once it
+# graduates), and the hear source state:<path prefix> is the module state's
+
+LAB_ID = re.compile(r"^[a-z][a-z0-9_]*\Z")       # a module's id
+LAB_ID_MAX = 24                                  # characters
+LAB_MOST = 16                                    # modules one extension declares at most
+LAB_VERSION_MOST = 999999
+LAB_FIELD = "X-Wuxian-Lab"                       # the .toc's field
+LAB_PREFIX = "lab"                               # lab.<module>.<name>: a module's capability
+LAB_HEARS = {"state": "state"}                   # a hear source that is a module's -> the module
+LAB_LIST = "kit.lab.list"                        # WuxianKit's read of its modules
+LAB_ROWS_MOST = 64                               # modules of kit.lab.list kept at most
+LAB_SPACE = " \t\n\v\f\r"                        # what parts the words of a .toc item: ASCII, as Lua's %s
+LAB_HINT = ('{"state": 1, "sm": 1}: module id -> the lowest version of it the extension works with, a whole number '
+            'from 1; an id is lowercase letters, digits and _, a letter first (a preview: the player switches the '
+            'modules on in the game, /wk, its settings)')
+
+
+def lab_version(v):
+    """whether v is a module's version: a whole number from 1"""
+    return isinstance(v, int) and not isinstance(v, bool) and 1 <= v <= LAB_VERSION_MOST
+
+
+def check_lab(raw, out, where="lab"):
+    """a manifest's lab as kept: {module id: lowest version}, by id; {} when it gives none. A bad one is an error in
+    out, and left out"""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        out.append(problem("error", where, "lab is the lab modules the extension uses, an object", LAB_HINT))
+        return {}
+    if len(raw) > LAB_MOST:
+        out.append(problem("error", where, f"at most {LAB_MOST} lab modules (it gave {len(raw)})",
+                           "name only the modules it uses"))
+        return {}
+    kept = {}
+    for name in sorted(raw, key=str):
+        version = raw[name]
+        if not isinstance(name, str) or not LAB_ID.match(name) or len(name) > LAB_ID_MAX:
+            out.append(problem("error", f"{where}.{name}", f"{name!r} is no lab module's id", LAB_HINT))
+        elif not lab_version(version):
+            out.append(problem("error", f"{where}.{name}", f"{version!r} is no version of a lab module",
+                               f"a whole number from 1, not in quotes: \"{name}\": 1"))
+        else:
+            kept[name] = version
+    return kept
+
+
+def parse_lab(text):
+    """a .toc's X-Wuxian-Lab ("state 1, sm 1") -> {module id: lowest version}; the items that do not parse are left
+    out, a module given twice keeps the higher version"""
+    out = {}
+    for item in str(text or "").split(","):
+        words = [w for w in re.split(f"[{LAB_SPACE}]+", item.strip(LAB_SPACE)) if w]
+        if len(words) != 2 or not LAB_ID.match(words[0]) or len(words[0]) > LAB_ID_MAX \
+                or not re.match(r"^[0-9]{1,6}\Z", words[1]) or int(words[1]) < 1:
+            continue
+        out[words[0]] = max(out.get(words[0], 0), int(words[1]))
+    return out
+
+
+def lab_module(cap):
+    """the lab module a capability id is of (lab.state.get: state), or None"""
+    parts = cap.split(".") if isinstance(cap, str) else []
+    return parts[1] if len(parts) >= 3 and parts[0] == LAB_PREFIX and LAB_ID.match(parts[1]) else None
+
+
+def lab_hear_module(entry):
+    """the lab module a hear entry's source is of (state:ui.auction: state), or None"""
+    if not isinstance(entry, str) or ":" not in entry:
+        return None
+    return LAB_HEARS.get(entry.split(":", 1)[0])
+
+
+def lab_text(value, most):
+    """(lab_modules) a text of the game's as kept: one line, cut to `most` characters; "" when it is no text"""
+    return " ".join(value.split())[:most] if isinstance(value, str) else ""
+
+
+def lab_modules(answer):
+    """kit.lab.list's answer as kept: [{id, version, status, title, why, users, decide_by, on, pending_off, needs}], a
+    row for each module with an id (version: a whole number from 1, else None; on and pending_off: true or false;
+    users and needs: lists of texts; the rest texts, "" when not given), at most LAB_ROWS_MOST. None when the answer
+    is no list (an empty Lua table comes as {}: none)"""
+    if answer == {}:
+        answer = []
+    if not isinstance(answer, list):
+        return None
+    out, seen = [], set()
+    for row in answer:
+        mid = row.get("id") if isinstance(row, dict) else None
+        if not isinstance(mid, str) or not LAB_ID.match(mid) or len(mid) > LAB_ID_MAX or mid in seen:
+            continue
+        seen.add(mid)
+        version = row.get("version")
+        if isinstance(version, float) and version == int(version):
+            version = int(version)
+        words = {k: [lab_text(x, 64) for x in row.get(k) if isinstance(x, str) and x.strip()][:LAB_MOST]
+                 if isinstance(row.get(k), list) else [] for k in ("users", "needs")}
+        out.append(dict(id=mid, version=version if lab_version(version) else None,
+                        status=lab_text(row.get("status"), 24), title=lab_text(row.get("title"), 60),
+                        why=lab_text(row.get("why"), 240), users=words["users"],
+                        decide_by=lab_text(row.get("decide_by"), 24), on=row.get("on") is True,
+                        pending_off=row.get("pending_off") is True, needs=words["needs"]))
+        if len(out) >= LAB_ROWS_MOST:
+            break
+    return out
+
+
+def lab_unmet(declared, modules):
+    """what of the lab modules an extension declares ({id: lowest version}) the game does not give now: [{id, needs,
+    has, why}], by id; why "absent" (its WuxianKit has no such module), "off" (the player has not switched it on) or
+    "old" (it is on, in a version below needs); has: the module's version there, None when it has none. modules:
+    lab_modules()'s rows; None (not known: the game was not asked, or its WuxianKit has no lab): nothing is unmet"""
+    if modules is None:
+        return []
+    rows = {r["id"]: r for r in modules if isinstance(r, dict) and isinstance(r.get("id"), str)}
+    out = []
+    for mid in sorted(declared or {}):
+        needs, row = declared[mid], rows.get(mid)
+        has = row.get("version") if row else None
+        why = "absent" if row is None else "off" if not row.get("on") else \
+            "old" if lab_version(has) and has < needs else None
+        if why:
+            out.append(dict(id=mid, needs=needs, has=has, why=why))
+    return out
+
+
+def lab_unmet_text(u):
+    """one of lab_unmet's rows in words, "needs the lab module ..." (English: agents read it)"""
+    name = f"needs the lab module {u['id']} {u['needs']}"
+    if u.get("why") == "absent":
+        return f"{name}, which the game's WuxianKit does not have"
+    if u.get("why") == "old":
+        return f"{name}; the game's WuxianKit has version {u.get('has')} of it"
+    return f"{name}, which is off: only the player switches a lab module on, in the game (/wk, its settings, 实验室)"
 # ---- shared: end -----------------------------------------------------------------------------------------------------

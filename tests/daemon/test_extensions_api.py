@@ -157,7 +157,7 @@ class ExtensionsApi(unittest.TestCase):
             self.assertEqual([(s["id"], s["official"], s["from"], s["risk"]) for s in found],
                              [("guild", False, "game", "game"), ("guides", True, "game", "game")])
             self.assertEqual(found[0]["game"], [dict(folder="WuxianGuild", title="WuxianGuild", notes="WuxianGuild 的说明",
-                                                     version="1.2.0", author=None, requires={},
+                                                     version="1.2.0", author=None, requires={}, lab={},
                                                      needs=[dict(addon="EllesmereUI", installed=False)],
                                                      path=str(self.addons / "WuxianGuild"), cannot=None)])
         finally:

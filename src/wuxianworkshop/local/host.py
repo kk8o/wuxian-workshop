@@ -207,11 +207,13 @@ class Host:
     player are made of it); verdict(id): the version report's sentence for that local extension (compat: its item's
     text) or None, asked only for a game half WuxianKit did not load for its version (player update); kit_manifest():
     the game's WuxianKit manifest known now (the one saved last while the game is not online) or None, what an
-    extension's calls are checked against (contract.py)"""
+    extension's calls are checked against (contract.py); lab_modules(): the game's lab modules as they were last read
+    in this UI session (validate.lab_modules' rows) or None while they are not known: a row's lab_unmet is made of
+    them"""
 
     def __init__(self, root=None, *, version=__version__, note=None, on_event=None, on_call=None, on_change=None,
                  python=None, sdk=None, auto=None, home=None, taken=None, kit_version=None, addons_dir=None,
-                 interface=None, game_side=None, on_report=None, verdict=None, kit_manifest=None):
+                 interface=None, game_side=None, on_report=None, verdict=None, kit_manifest=None, lab_modules=None):
         self.root = Path(root) if root is not None else state_dir()
         self.version = version
         self.note = note or (lambda text: None)
@@ -226,6 +228,7 @@ class Host:
         self.game_side = game_side or (lambda: None)
         self.verdict = verdict or (lambda eid: None)
         self.kit_manifest = kit_manifest or (lambda: None)
+        self.lab_modules = lab_modules or (lambda: None)
         self.looked = None            # when discover() last looked at the home folder (time.monotonic())
         self.passed = {}              # a folder there that was not registered (its path, case folded) -> why, as noted
         self.sdk = Path(sdk) if sdk is not None else sdk_dir()
@@ -511,6 +514,29 @@ class Host:
         [{what, needs, has}]"""
         return M.unmet((m or {}).get("requires"), self.version, self.kit())
 
+    def lab_known(self):
+        """the game's lab modules as they are known now (lab_modules(): validate.lab_modules' rows), or None"""
+        try:
+            modules = self.lab_modules()
+        except Exception:
+            return None
+        return modules if isinstance(modules, list) else None
+
+    def lab_wanted(self):
+        """whether an enabled extension declares a lab module (manifest.lab_of: its manifest's lab, its addons'
+        .toc): only then the daemon reads the game's modules by itself"""
+        with self.lock:
+            for e in self.load()["extensions"]:
+                if not e.get("enabled"):
+                    continue
+                try:
+                    m, _ = self.row_manifest(e["path"])
+                except Exception:
+                    continue
+                if m is not None and M.lab_of(m):
+                    return True
+        return False
+
     def unmet_error(self, m):
         """the ApiError requires_unmet (409) of a manifest that needs a newer workshop than this one, or None. What it
         needs of WuxianKit does not stop it: that is only in its row's unmet"""
@@ -649,7 +675,10 @@ class Host:
         workshop allows commands by itself). origin: "home" (its folder is in the extensions' home folder) or
         "linked"; author, homepage, requires {workshop?, kit?}: the manifest's; unmet: [{what, needs, has}] of
         requires that this computer does not meet (a workshop that is too old is also the row's error: it does not
-        start); addons: [{folder, version, state}], its game addons and where each stands in the game's AddOns
+        start); lab: {module id: lowest version}, the lab modules it uses (a preview: manifest.lab_of), and
+        lab_unmet: [{id, needs, has, why: off | old | absent}] of those the game does not give now (validate.lab_unmet;
+        [] while the game's modules are not known: only the player switches one on, in the game, and nothing here
+        stops for it); addons: [{folder, version, state}], its game addons and where each stands in the game's AddOns
         (addon_rows). A manifest that cannot be read: None, None, {}, [], []. where: "game", "local" or "both"
         (manifest.where_of; None: neither can be read); one in the game only has state "game" (no process: off when
         it is set off, stopped with the error when it cannot be used) and command None. game: its game half
@@ -674,6 +703,7 @@ class Host:
         addons, approval, allowed = self.addon_rows(e, m), self.reg.approval(e), A.allowed(self, e)
         side = side if side is not None else self.side()
         game = self.game_of(m, addons, side)
+        lab = M.lab_of(m)
         return dict(id=e["id"], title=(m or {}).get("title") or e["id"], version=(m or {}).get("version"),
                     path=e["path"], enabled=e["enabled"], start=(m or {}).get("start") or "use", state=state,
                     since=since, why=why, pid=pid, started=started, exit_code=exit_code, error=err,
@@ -685,6 +715,7 @@ class Host:
                     adds=A.row(m), approval=approval, allowed=allowed, fingerprint=self.seen(e, m=m)[0],
                     origin=self.origin(e), author=(m or {}).get("author"), homepage=(m or {}).get("homepage"),
                     requires=dict((m or {}).get("requires") or {}), unmet=self.unmet(m),
+                    lab=lab, lab_unmet=M.lab_unmet(lab, self.lab_known()) if lab else [],
                     addons=addons, where=where, game=game,
                     player=self.player_of(e, m, allowed, approval, game, addons, side),
                     **self.hears_row(e["id"], desc))

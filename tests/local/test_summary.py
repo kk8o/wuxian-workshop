@@ -80,7 +80,7 @@ class OfFolder(Case):
         one, two = s["game"]
         self.assertEqual(s["requires"], {})                          # the manifest says none
         self.assertEqual(one, dict(folder="WuxianVoice", title="WuxianVoice", notes="声音的游戏部分", version="1.2.0",
-                                   author="某人", requires={"WuxianKit": "0.10.0", "workshop": "0.10.0"},
+                                   author="某人", requires={"WuxianKit": "0.10.0", "workshop": "0.10.0"}, lab={},
                                    needs=[dict(addon="EllesmereUI", installed=False)],
                                    path=str(self.addons / "WuxianVoice"), cannot="broken"))   # (the .dll in it)
         self.assertEqual((two["folder"], two["requires"], two["needs"], two["path"], two["cannot"]),
@@ -178,7 +178,7 @@ class OfAddon(Case):
         self.assertEqual(s["requires"], {})
         self.assertEqual(s["game"], [dict(folder="WuxianKit_EllesmereUI", title="EllesmereUI 适配",
                                           notes="让 Agent 调整 EllesmereUI 的布局", version="0.3.1", author="某人",
-                                          requires={},
+                                          requires={}, lab={},
                                           needs=[dict(addon="EllesmereUI", installed=False)], path=str(folder),
                                           cannot=None)])              # (it is in the game: nothing to install)
         self.assertEqual(s["agent"], dict(docs="AGENT.md", skills=["eui-layout"], apps=[], adds=[]))

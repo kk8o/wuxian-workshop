@@ -660,6 +660,9 @@ details.snippet pre.code { margin-top: 6px; }
 
 /* 设置 */
 .settings-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; align-items: start; }
+.lab-row { display: flex; align-items: center; gap: 10px; padding: 7px 12px; border-bottom: 1px solid var(--line2); font-size: 12.5px; }
+.lab-row:last-child { border-bottom: 0; }
+.lab-row .lab-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 @container app (max-width: 1000px) { .settings-grid { grid-template-columns: 1fr; } }
 .about { display: flex; gap: 12px; align-items: center; margin-bottom: 12px; }
 .about img { width: 44px; height: 44px; }

@@ -1031,8 +1031,8 @@ def build_server(backend, name="wuxian"):
         folder | package | game, id, title, version, notes, author, homepage (as it says itself: nobody verified who
         wrote it), package {sha256, file}, where, risk (local: a program runs on this computer with the player's
         rights; game: only game addons, under the game's limits), requires ({workshop?, kit?}: the manifest's lowest
-        versions), game: [{folder, title, notes, version, requires (its .toc's X-Wuxian-Requires: {name: version}),
-        needs:
+        versions), lab (the lab modules it uses), game: [{folder, title, notes, version, requires (its .toc's
+        X-Wuxian-Requires: {name: version}), needs:
         [{addon, installed}], path, cannot (null, or why 无限工坊 will not install it as things are: listed, foreign
         or broken, as in a row's addons: tell the player; with foreign also same, there, newer)}], replaces
         ([{folder, there, same, newer}]: the folders in the game's AddOns the player's approval replaces, the same

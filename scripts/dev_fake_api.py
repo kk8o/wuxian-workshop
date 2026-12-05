@@ -732,11 +732,13 @@ class Fake:
         def ext(eid, title, state, start="use", enabled=True, caps=(), sources=(), options=(), apps=(), skills=(),
                 adds=None, pid=None, started=None, exit_code=None, error=None, broken=None, described=True,
                 approval="ok", since=None, why=None, command=LOCAL_COMMAND, path=None, version=None, author=None,
-                homepage=None, requires=None, unmet=(), addons=(), ask=False, where="auto", game=(), game_state="on"):
+                homepage=None, requires=None, unmet=(), addons=(), ask=False, where="auto", game=(), game_state="on",
+                lab=None, lab_unmet=()):
             path = path or EXT_HOME + "\\" + eid
             where = ("both" if addons else "local") if where == "auto" else where
             return dict(id=eid, title=title, version=version or ("0.1.0" if eid != "voice" else "0.3.2"), path=path,
                         author=author, homepage=homepage, requires=dict(requires or {}), unmet=[dict(u) for u in unmet],
+                        lab=dict(lab or {}), lab_unmet=[dict(u) for u in lab_unmet],
                         addons=[dict(folder=f, version=v, state=s) for f, v, s in addons], ask=ask,
                         where=where, game=list(game), game_state=game_state,
                         enabled=enabled, start=start, state=state, pid=pid, started=started, exit_code=exit_code,
@@ -935,6 +937,7 @@ class Fake:
                     command=None if e["command"] is None else list(e["command"]),
                     origin="home" if self.local_home(e["path"]) else "linked", author=e["author"],
                     homepage=e["homepage"], requires=dict(e["requires"]), unmet=[dict(u) for u in e["unmet"]],
+                    lab=dict(e.get("lab") or {}), lab_unmet=[dict(u) for u in e.get("lab_unmet") or ()],
                     addons=self.local_addons(e), where=e["where"], game=game, player=self.local_player(e, game))
 
     def local_listing(self):
@@ -1531,6 +1534,18 @@ class Fake:
             app("reactions", "反射", "无限工坊", None, on=True, temp=True),
         ])
 
+    def lab(self):
+        """/api/lab (daemon/lab.py LabSide.lab): the lab modules of the game's WuxianKit while the link is up, read
+        only (there is no POST: the player switches a module in the game)"""
+        if self.link_state != "online":
+            return dict(state="offline", modules=None, source=None, at=None, error=None)
+        return dict(state="ok", source="game", at=round(time.time(), 3), error=None, modules=[
+            dict(id="state", version=1, status="试验", title="状态树", why="（假数据）状态的统一读法与订阅",
+                 users=["界面指引"], decide_by="0.11", on=True, pending_off=False, needs=[]),
+            dict(id="sm", version=1, status="试验", title="状态机", why="（假数据）按状态推进的流程",
+                 users=["界面指引"], decide_by="0.11", on=False, pending_off=False, needs=["state"]),
+        ])
+
     def history(self, addon=None, vid=None, against="now"):
         if not addon:
             return {"addons": [dict(addon=n, bytes=81_920, **self.kept_row(n)) for n in sorted(self.kept) if self.kept_row(n)]}
@@ -2020,6 +2035,9 @@ def create_app(fake=None, ticker=True):
     async def kit_apps(request):
         return JSONResponse(fake.kit_apps())
 
+    async def lab(request):
+        return JSONResponse(fake.lab())
+
     async def local_(request):
         return JSONResponse(fake.local_listing())
 
@@ -2134,6 +2152,7 @@ def create_app(fake=None, ticker=True):
         Route("/api/agent_access", agent_access, methods=["GET"]),
         Route("/api/check", check, methods=["POST"]),
         Route("/api/kit/apps", kit_apps, methods=["GET"]),
+        Route("/api/lab", lab, methods=["GET"]),
         Route("/api/local", local_, methods=["GET"]),
         Route("/api/local/manifest", local_manifest, methods=["GET"]),
         Route("/api/local/logs", local_logs, methods=["GET"]),

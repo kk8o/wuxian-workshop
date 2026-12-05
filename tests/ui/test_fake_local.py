@@ -18,7 +18,8 @@ from tests.ui.test_fake_api import AUTH, F
 
 ROW = {"id", "title", "version", "path", "enabled", "start", "state", "pid", "started", "exit_code", "error", "capabilities",
        "sources", "options", "apps", "skills", "adds", "approval", "allowed", "since", "why", "command",
-       "origin", "author", "homepage", "requires", "unmet", "addons", "where", "game", "player", "fingerprint"}
+       "origin", "author", "homepage", "requires", "unmet", "lab", "lab_unmet", "addons", "where", "game", "player",
+       "fingerprint"}
 STATES = {"off", "stopped", "starting", "running", "hung", "stopping", "exited", "backoff", "game"}
 
 

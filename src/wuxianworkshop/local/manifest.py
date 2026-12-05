@@ -4,7 +4,8 @@ message, hint}: where names the file and field (or the capability), message says
 words are for the agent that writes the extension.
 
     {"id": "voice", "title": "声音", "version": "0.1.0", "notes": "...", "author": "...", "homepage": "https://...",
-     "requires": {"workshop": "0.10.0", "kit": "0.7.0"}, "addons": ["WuxianVoice"], "pack": {"exclude": ["models/*"]},
+     "requires": {"workshop": "0.10.0", "kit": "0.7.0"}, "lab": {"state": 1}, "addons": ["WuxianVoice"],
+     "pack": {"exclude": ["models/*"]},
      "run": ["python", "-m", "voice"], "python": "tts/.venv/Scripts/python.exe", "env": {"K": "V"}, "pass": ["HF_HOME"],
      "start": "use" | "workshop", "docs": "AGENT.md", "skills": "skills",
      "adds": {"guild": {"wake": "lookup", "skill": "skills/guild-chat.md"}},
@@ -16,7 +17,10 @@ words are for the agent that writes the extension.
 id:^[a-z][a-z0-9_]{0,23}$, not a WuxianKit extension's (chat game route sense guide data tune gate codex guides, and
 the ids the installed WuxianKit lists: taken) and not local, wb or wk. title: at most 48 bytes. author: a short text;
 homepage: an http(s) address. requires: the lowest versions it runs with, {workshop?, kit?}, each dot-separated numbers
-(unmet() says which are not met). addons: its game half, the names of addon folders it brings in addons/<Name>/ (each
+(unmet() says which are not met). lab (a preview): the lab modules of WuxianKit it uses, {module id: the lowest version,
+a whole number from 1} (validate.check_lab; an addon says the same in its .toc's ## X-Wuxian-Lab: state 1, sm 1). The
+player switches a module on in the game; the workshop only says which of them the game does not give
+(validate.lab_unmet). addons: its game half, the names of addon folders it brings in addons/<Name>/ (each
 with its .toc; at most ADDONS_MOST), which the workshop installs into the game's AddOns (local/gameside.py). pack:
 {exclude: [patterns]}, what `wuxian ext pack` leaves out besides its own list (local/pack.py). run: the argv, relative to the folder; a first item "python" is the manifest's
 `python` (relative to the folder), else the workshop's own interpreter. env: variables set for the process; pass: at
@@ -75,7 +79,7 @@ from pathlib import Path
 from . import reactions as R
 from . import validate as V
 from .validate import (APP_ID_HINT, ARG_NAME, ARG_NAME_HINT, CAP_NAME, CAP_NAME_HINT, CAP_NAME_MAX,  # noqa: F401
-                       DEFAULTS, HEAR_HINT, HEARS_MOST, KINDS, check_hears, rules,
+                       DEFAULTS, HEAR_HINT, HEARS_MOST, KINDS, check_hears, check_lab, lab_unmet, lab_unmet_text, rules,
                        LATER_KINDS, OPTION_KINDS, OPTION_NAME, OPTION_NAME_HINT, PROTOCOL, SOURCE_NAME, SOURCE_NAME_HINT,
                        SPEC_HINT, TEXT_MOST, TIMEOUT_DEFAULT, TIMEOUT_MOST, TITLE_MAX, TOOL_NAME_MAX, TYPES, arg_problem,
                        cap_name_problem, check_capability, check_description, check_option, check_report, check_source,
@@ -134,8 +138,8 @@ CONTROL_ARGS_MAX = 2048                # bytes of a control's args as compact JS
 CONTROL_CMD = re.compile(r"^[a-z][a-z0-9_]{0,23}\Z")
 PASS_MOST = 16
 ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_()]{0,63}\Z")
-FIELDS = ("id", "title", "version", "notes", "author", "homepage", "requires", "addons", "pack", "run", "python", "env",
-          "pass", "start", "docs", "skills", "apps", "adds")
+FIELDS = ("id", "title", "version", "notes", "author", "homepage", "requires", "lab", "addons", "pack", "run", "python",
+          "env", "pass", "start", "docs", "skills", "apps", "adds")
 AUTHOR_MAX = 64
 HOMEPAGE_MAX = 200
 REQUIRES = ("workshop", "kit")                      # what a manifest may ask a lowest version of
@@ -225,8 +229,9 @@ def never_raises(check):
 def check_manifest(path, taken=()):
     """(manifest or None, problems) of an extension's folder (or its manifest file); taken: id_problem's (an id the
     game lists from one of a game-only extension's own addons is that extension's, not taken). The manifest
-    as the host uses it: {id, title, version, notes, author, homepage, requires, addons, pack, run, python, env, pass,
-    start, docs, skills, apps, adds, folder, file, where, game}; where game | local | both (where_of), run [] and game
+    as the host uses it: {id, title, version, notes, author, homepage, requires, lab, addons, pack, run, python, env,
+    pass, start, docs, skills, apps, adds, folder, file, where, game, game_lab}; lab {module id: lowest version}
+    (maybe none) and game_lab the same of its addons' .toc files (addon_lab; lab_of: both together); where game | local | both (where_of), run [] and game
     [the ids its addons' .toc files give WuxianKit] for one in the game; author and homepage a text or None, requires {workshop?, kit?},
     addons [names] (maybe none), pack {exclude: [patterns]}; docs and skills absolute paths or None, python an absolute path or None, pass [names], adds {app: {wake: {call: "<id>.<name>",
     timeout} | None, skill: absolute path | None}}, every app with reactions [{hear, when, call, args, item, cooldown,
@@ -298,12 +303,14 @@ def check_manifest(path, taken=()):
                            '"https://example.com/my-extension"'))
         homepage = None
     requires = check_requires(d.get("requires"), field("requires"), out)
+    lab = check_lab(d.get("lab"), out, field("lab"))
     addons = check_addons(d.get("addons"), folder, field("addons"), out)
     pack = check_pack(d.get("pack"), field("pack"), out)
     run = d.get("run")
     in_game = run is None and bool(addons)                 # in the game only: no process
     if in_game:
-        return game_manifest(d, folder, file, eid, title, version, notes, author, homepage, requires, addons, pack, out)
+        return game_manifest(d, folder, file, eid, title, version, notes, author, homepage, requires, addons, pack, out,
+                             lab)
     if run is None and d.get("addons"):
         pass                                               # in the game only, and its addons are wrong (said above)
     elif run is None:
@@ -362,10 +369,11 @@ def check_manifest(path, taken=()):
     manifest = dict(id=eid, title=title, version=text_of(version, 32) if version is not None else None,
                     notes=text_of(notes, NOTES_MAX) if notes is not None else None,
                     author=text_of(author, AUTHOR_MAX) if author is not None else None, homepage=homepage,
-                    requires=requires, addons=addons, pack=pack, run=list(run or []),
+                    requires=requires, lab=lab, addons=addons, pack=pack, run=list(run or []),
                     python=str(python_path) if python_path is not None else None, env=dict(env), start=start,
                     docs=str(docs) if docs else None, skills=str(skills) if skills else None, apps=apps, adds=adds,
-                    folder=str(folder), file=str(file), where="both" if addons else "local", game=[])
+                    folder=str(folder), file=str(file), where="both" if addons else "local", game=[],
+                    game_lab=game_lab(folder, addons))
     manifest["pass"] = passed
     if addons:
         manifest["game"] = [g for _, g in game_ids(folder, addons)]
@@ -424,8 +432,40 @@ def game_ids(folder, addons):
     return out
 
 
-def game_manifest(d, folder, file, eid, title, version, notes, author, homepage, requires, addons, pack, out):
-    """(check_manifest) the rest of a manifest with addons and no run: an extension in the game only"""
+def addon_lab(folder, name):
+    """{module id: lowest version} of the lab modules the addon addons/<name> of an extension declares: its .toc's
+    ## X-Wuxian-Lab: state 1, sm 1 (validate.parse_lab); {} when it has none"""
+    from ..installer.addons import read_toc
+    toc = addon_toc(Path(folder) / ADDONS_DIR / name)
+    try:
+        fields = (read_toc(toc) or {}) if toc else {}
+    except OSError:
+        fields = {}
+    return V.parse_lab(next((v for k, v in fields.items() if k.lower() == V.LAB_FIELD.lower()), None))
+
+
+def game_lab(folder, addons):
+    """addon_lab of all the addons an extension brings, the higher version where two name a module"""
+    out = {}
+    for name in addons or ():
+        for k, v in addon_lab(folder, name).items():
+            out[k] = max(out.get(k, 0), v)
+    return dict(sorted(out.items()))
+
+
+def lab_of(manifest):
+    """{module id: lowest version} of the lab modules an extension uses: its manifest's lab and its addons' .toc
+    (game_lab), the higher version where both name a module"""
+    out = dict((manifest or {}).get("lab") or {})
+    for k, v in ((manifest or {}).get("game_lab") or {}).items():
+        out[k] = max(out.get(k, 0), v)
+    return dict(sorted(out.items()))
+
+
+def game_manifest(d, folder, file, eid, title, version, notes, author, homepage, requires, addons, pack, out,
+                  lab=None):
+    """(check_manifest) the rest of a manifest with addons and no run: an extension in the game only (its lab is kept
+    as written: what WuxianKit reads is each addon's .toc, ## X-Wuxian-Lab)"""
 
     def field(name):
         return f"{MANIFEST}: {name}"
@@ -449,9 +489,11 @@ def game_manifest(d, folder, file, eid, title, version, notes, author, homepage,
     manifest = dict(id=eid, title=title, version=text_of(version, 32) if version is not None else None,
                     notes=text_of(notes, NOTES_MAX) if notes is not None else None,
                     author=text_of(author, AUTHOR_MAX) if author is not None else None, homepage=homepage,
-                    requires=requires, addons=addons, pack=pack, run=[], python=None, env={}, start="use",
+                    requires=requires, lab=dict(lab or {}), addons=addons, pack=pack, run=[], python=None, env={},
+                    start="use",
                     docs=str(docs) if docs else None, skills=str(skills) if skills else None, apps=[], adds={},
-                    folder=str(folder), file=str(file), where="game", game=[g for _, g in ids])
+                    folder=str(folder), file=str(file), where="game", game=[g for _, g in ids],
+                    game_lab=game_lab(folder, addons))
     manifest["pass"] = []
     return (None if errors_in(out) else manifest), out
 

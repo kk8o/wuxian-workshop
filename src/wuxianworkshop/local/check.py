@@ -177,14 +177,15 @@ def check(host, ident):
 def contract_problems(host, m, described):
     """the warnings of the extension's calls, polls and hears (contract.problems), held against what is known now:
     the game's WuxianKit manifest (host.kit_manifest(); the one saved last while the game is not online), its own
-    addons/ Lua and the registered local extensions; never raises"""
+    addons/ Lua, the registered local extensions and the game's lab modules as last read (host.lab_known()); never
+    raises"""
     try:
         try:
             kit = host.kit_manifest()
         except Exception:
             kit = None
         return CT.problems(m, described, kit=kit if isinstance(kit, dict) else None, online=host.side()["online"],
-                           entries=host.load()["extensions"])
+                           entries=host.load()["extensions"], lab=host.lab_known())
     except Exception as e:                                 # a check of its own that broke: said, nothing kept back
         return [M.problem("warning", "calls", f"the calls were not checked: {type(e).__name__}: {e}", "")]
 

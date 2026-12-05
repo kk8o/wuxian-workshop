@@ -588,6 +588,11 @@ def make_app(service, access, handle, mcp=None):
         return await service.kit_apps(request.query_params.get("refresh") in ("1", "true"))
 
     @api
+    async def lab(request):
+        """WuxianKit's lab modules for the 设置 page (daemon/lab.py): read only, there is no POST"""
+        return await service.lab(request.query_params.get("refresh") in ("1", "true"))
+
+    @api
     async def mcp_report(request):
         return service.mcp_report(await body_of(request))
 
@@ -757,6 +762,7 @@ def make_app(service, access, handle, mcp=None):
         Route("/api/extensions", extensions_, methods=["GET", "POST"]),
         Route("/api/agent_access", agent_access, methods=["GET"]),
         Route("/api/kit/apps", kit_apps, methods=["GET"]),
+        Route("/api/lab", lab, methods=["GET"]),
         Route("/api/kit/table", kit_table, methods=["GET"]),
         Route("/api/kit/docs", kit_docs_, methods=["POST"]),
         Route("/api/kit/prompt", kit_prompt, methods=["POST"]),

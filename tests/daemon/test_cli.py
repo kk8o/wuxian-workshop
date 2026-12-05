@@ -453,6 +453,15 @@ class ExtLines(unittest.TestCase):
         self.assertEqual(self.lines("stopped", unmet=[dict(what="lua", needs="5.4", has="5.1"), "?"])[1:],
                          ["    needs lua 5.4 or newer (there is 5.1)"])
 
+    def test_a_lab_module_the_game_does_not_give(self):
+        off = dict(id="sm", needs=1, has=1, why="off")
+        old = dict(id="state", needs=2, has=1, why="old")
+        self.assertEqual(self.lines("stopped", lab={"sm": 1, "state": 2}, lab_unmet=[off, old, "?"])[1:],
+                         ["    needs the lab module sm 1, which is off: only the player switches a lab module on, in "
+                          "the game (/wk, its settings, 实验室)",
+                          "    needs the lab module state 2; the game's WuxianKit has version 1 of it"])
+        self.assertEqual(self.lines("stopped", lab={"sm": 1}, lab_unmet=[]), self.lines("stopped"))
+
     def test_its_game_addons(self):
         lines = self.lines("running", pid=1, addons=[dict(folder="VoiceGame", version="1.2.0", state=state) for state in
                                                      ("current", "missing", "differs", "foreign", "broken", "unknown")]

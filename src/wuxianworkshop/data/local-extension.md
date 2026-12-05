@@ -115,6 +115,8 @@ it.
   player with the extension.
 - `requires`: optional, the lowest versions it runs with: `workshop`, `kit` (WuxianKit in the game), either or both,
   dot-separated numbers. See `requires`.
+- `lab`: optional, a preview: the lab modules of WuxianKit it uses, `{"state": 1}` (module id and the lowest version
+  of it, a whole number from 1). See `lab` (preview).
 - `addons`: optional, at most 8 names: its game half, each a folder `addons/<Name>/` with `<Name>.toc` in it. See
   The game half.
 - `pack`: optional, `{"exclude": [patterns]}`: what a package of it leaves out besides the usual. See Packages.
@@ -499,6 +501,44 @@ A local extension is work in progress, so neither of these stops it in 无限工
 is too old for the floor, shows `blocked` in `versions`, but the workshop still adds, starts, loads and installs it
 (what WuxianKit in the game then does with its addon is WuxianKit's). Only a too-old 无限工坊 stops it
 (`requires_unmet`).
+
+### `lab` (preview)
+
+WuxianKit's lab (实验室) holds preview modules: interfaces tried out before they become part of WuxianKit proper. A
+module is off until the player switches it on in the game (`/wk`, its settings, 实验室). Nothing else can switch
+one: not 无限工坊, not an agent, not an extension. The first two are `state` (the state tree) and `sm` (state
+machines; it needs `state`). While a module is a preview its capabilities are `lab.<module>.<name>` (`lab.state.get`,
+`lab.sm.list`), and `state` also brings the hear source `state:<path prefix>`. This is a preview: a module's names
+and arguments may change with its version, and they move to `kit.<module>.*` when it graduates.
+
+An extension that uses a module says so, with the lowest version of the module it works with:
+
+```json
+{
+  "id": "watcher",
+  "title": "观察",
+  "run": ["python", "main.py"],
+  "lab": {"state": 1, "sm": 1}
+}
+```
+
+- `lab` is an object: module id (lowercase letters, digits and `_`, a letter first) to a whole number from 1; at
+  most 16 modules.
+- A game addon says the same in its `.toc`: `## X-Wuxian-Lab: state 1, sm 1` (comma separated `<module> <lowest
+  version>`). That line is what WuxianKit reads for the addon; the manifest's `lab` is for the program on this
+  computer. Write both when both halves use a module.
+- Nothing stops for it: the extension is added, started and loaded whatever the switches say. A row's `lab` lists
+  the modules it declares (the manifest's and its addons' together), and `lab_unmet` those the game does not give
+  now: `[{id, needs, has, why}]`, `why` being `off` (the player has not switched it on), `old` (on, in a version
+  below `needs`) or `absent` (this WuxianKit has no such module). `lab_unmet` is empty while the game's modules are
+  not known: the workshop reads them (`kit.lab.list`) only while the link is online, and a WuxianKit without a lab
+  is never asked. Tell the player which module to switch on; do not try to switch it.
+- So the code stands a module that is not there: `ext.call("lab.state.get", ...)` is refused (`no_capability`)
+  while the module is off, and in Lua `WuxianKit:Lab("state")` answers `nil`.
+- `extension_check` and `extension_load` warn of: a call of `lab.<module>.<name>` or an `@ext.on("state:...")`
+  whose module the manifest's `lab` does not name; `WuxianKit:Lab("<module>")` in an addon's Lua without the module
+  in that addon's `X-Wuxian-Lab`; a declared module that is off, too old or absent in the game as it was last read.
+- The App lists the modules on its Settings (设置) page under 实验室, read only.
 
 ### The game half
 

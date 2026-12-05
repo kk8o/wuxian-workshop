@@ -50,6 +50,12 @@
                                           mcp:[{name, url}]} | null}]}: WuxianKit's apps (the kept manifest while the game is
                                           away: on and blocked null); 接入 Agent copies an app's start (its 启动语) and
                                           checks what it needs
+     GET  /api/lab[?refresh=1]         -> {state: ok | unread | error | unsupported | no_kit | offline, modules:[{id,
+                                          version, status, title, why, users, decide_by, on, pending_off, needs}] | null,
+                                          source: game | cache | null, at, error}: the lab modules of the game's WuxianKit
+                                          (a preview; daemon/lab.py), for 设置 · 实验室. Read only: the player switches a
+                                          module in the game, and no request here changes one. While the link stands by
+                                          the kept answer comes (source cache; unread: none kept) unless refresh
      GET  /api/local                   -> {revision, extensions:[row], problem, home (the extensions' folder)}: the local
                                           extensions this workshop runs on this
                                           computer (local/), row {id, title, version, path, enabled, start: use | workshop,
@@ -69,7 +75,9 @@
                                           /api/local/logs?id=&since=&limit= -> {lines:[{n, text}], next, total, reset, cut}.
                                           A row also says origin: home (in the extensions' folder) | linked, author,
                                           homepage, requires {workshop?, kit?}, unmet:[{what: workshop | kit, needs, has}]
-                                          (workshop unmet: it cannot run here), addons:[{folder, version, state: unknown |
+                                          (workshop unmet: it cannot run here), lab {module: version} and lab_unmet:[{id,
+                                          needs, has, why: off | old | absent}] (the lab modules it uses, and those the
+                                          game does not give now), addons:[{folder, version, state: unknown |
                                           broken | missing | current | differs | foreign | listed}] (what it brings for
                                           the game; /approve answers the row with installed: null | {ok, code?,
                                           message?, addons}, what became of them),
@@ -224,10 +232,11 @@ const ANSI = /\x1b\[[0-9;?]*[A-Za-z]/g;        // a terminal's colours and curso
 const LX_FIELDS = { version: '版本', title: '名称', author: '作者', homepage: '主页', where: '运行位置', run: '运行命令',   // a summary's
   python: 'Python', start: '启动方式', env: '设置的环境变量', pass: '读取的环境变量', executables: '可执行文件',      // fields, as 变更 names them
   addons: '游戏插件', needs: '需要插件', docs: 'Agent 说明', skills: 'Agent 技能', apps: '应用', adds: '补充', files: '文件数',
-  size: '大小' };
+  size: '大小', lab: '实验室模块' };
 const NO_LX = Object.freeze({ id: '', title: '', state: '', enabled: false, path: '', capabilities: [], options: [], sources: [],
                               apps: [], skills: [], adds: {}, approval: 'ok', command: null, since: null, why: null,
                               error: null, origin: '', author: null, homepage: null, requires: {}, unmet: [], addons: [],
+                              lab: {}, lab_unmet: [],
                               where: null, game: null, player: null });
 const LINK_TEXT = { online: '在线', offline: '离线', standby: '待命', waiting: '等待游戏', handshake: '握手中', connecting: '握手中' };
 
@@ -330,6 +339,7 @@ function appState() {
                                                // busy: 'list' (the catalog is read) or the package's id that doing
                                                // (install | remove) is done to
     access: { data: null, busy: false, error: '' },   // 扩展: WuxianKit's extensions and wk_ tools, the agents using them
+    lab: { data: null, busy: false, error: '' },      // 设置 · 实验室 (/api/lab): WuxianKit's lab modules, read only
     xp: { sel: 'kit', tab: 'info' },          // 扩展: the row the detail shows (see xpSel), and its tab
     showToken: false,
     CALL_FILTERS, BROWSE_TABS,
@@ -448,6 +458,7 @@ function appState() {
       if (id === 'api') this.docsInit();
       if (id === 'start') this.startInit();
       if (id === 'connect') this.loadConnect();
+      if (id === 'settings') this.loadLab();
     },
     openSite() {
       const api = window.pywebview && window.pywebview.api;
@@ -1065,6 +1076,42 @@ function appState() {
       } finally {
         this.access.busy = false;
       }
+    },
+    // ---- 设置 · 实验室 (/api/lab): the lab modules of the game's WuxianKit, a preview. Read only: the player switches a
+    //      module in the game (/wk, its settings) and nothing here asks for a change. While the link stands by the daemon
+    //      answers what it kept (a look opens no session); 刷新 asks the game
+    async loadLab(refresh) {
+      if (this.lab.busy) return;                 // one at a time
+      this.lab.busy = true;
+      try {
+        this.lab.data = await this.api('/api/lab' + (refresh ? '?refresh=1' : ''));
+        this.lab.error = '';
+      } catch (e) {
+        this.lab.error = e.message;
+      } finally {
+        this.lab.busy = false;
+      }
+    },
+    get labRows() {                            // the modules read: [{ id, title, why, meta, cls, text }]; a module's status is
+      const d = this.lab.data;                 // WuxianKit's word (试验 / 候选 / 毕业 / 撤回), translated where EN has it
+      return ((d && Array.isArray(d.modules) && d.modules) || []).filter((m) => m && m.id).map((m) => ({
+        id: m.id, title: m.title || '', why: m.why || '',
+        meta: [m.status ? t(m.status) : '', m.version ? t('版本 {v}', { v: m.version }) : ''].filter(Boolean).join(' · '),
+        cls: m.pending_off ? 'warn' : m.on ? 'ok' : 'off',
+        text: m.pending_off ? t('重载后关闭') : m.on ? t('已开启') : t('未开启'),
+      }));
+    },
+    get labEmpty() {                           // the line in place of the list ('' with modules, and before the first answer)
+      const d = this.lab.data;
+      if (this.lab.error) return t('读取实验室失败：') + this.lab.error;
+      if (!d || this.labRows.length) return '';
+      return t({ ok: '暂无模块', unread: '尚未读取', error: '读取失败，请稍后重试', unsupported: '游戏中的扩展框架不含实验室',
+                 no_kit: '未检测到扩展框架', offline: '游戏未连接' }[d.state] || '');
+    },
+    get labNote() {                            // beside the title: the list is the kept one, not the game's of now
+      const d = this.lab.data;
+      if (!d || !this.labRows.length || this.lab.error) return '';
+      return d.state === 'error' ? t('读取失败，显示上次读取的结果') : d.source === 'cache' ? t('链路待命，显示上次读取的结果') : '';
     },
     // ---- 扩展: one list — the framework, its built-in extensions, the custom ones (a package of the catalog and the extension
     //      the game runs from it are one row), the agent sessions at its foot — and the detail of the one selected (xp.sel)
@@ -1960,6 +2007,12 @@ function appState() {
         put('game', t('游戏插件'), [(g.folder || '') + (g.version ? ' ' + g.version : ''),
           needs.length ? t('需要插件：{names}', { names: needs.join(sep) }) : '', this.lxGameNote(g)]);
       }
+      const labs = [];                         // the lab modules it uses: the manifest's and each game addon's .toc
+      for (const lab of [s.lab].concat(list(s.game).map((g) => g && g.lab))) {
+        if (!lab || typeof lab !== 'object') continue;
+        for (const k of Object.keys(lab).sort()) if (!labs.includes(k + ' ' + lab[k])) labs.push(k + ' ' + lab[k]);
+      }
+      if (labs.length) put('lab', t('实验室模块'), [labs.join(sep), t('预览，在游戏中开启')]);
       const swaps = brief ? list(s.replaces).filter((x) => typeof x === 'object' && x.folder) : [];   // what the yes replaces
       if (swaps.length) put('replaces', t('替换游戏插件'), [swaps.map((x) => this.lxThere(x)).join(sep), t('批准后替换，原版本存入历史')]);
       const l = s.local;
@@ -2331,6 +2384,17 @@ function appState() {
         return u.what === 'workshop' ? t('需要无限工坊 {v} 以上', { v: u.needs })
           : u.what === 'kit' ? t('需要扩展框架 {v} 以上', { v: u.needs }) : '';
       }).filter(Boolean).join(t('；'));
+    },
+    lxLab(r) {                                 // the lab modules it uses that the game does not give now (lab_unmet), as one
+      const un = ((r && r.lab_unmet) || []).filter((u) => u && u.id);   // line ('' when none, or the game's are not known)
+      const name = (u) => u.id + ' ' + u.needs, parts = [];
+      const off = un.filter((u) => u.why === 'off');
+      if (off.length) parts.push(t('需要实验室模块 {names}，请在游戏的 /wk 设置中开启', { names: off.map(name).join(t('、')) }));
+      for (const u of un) {
+        if (u.why === 'old') parts.push(t('需要实验室模块 {name} 以上，当前版本 {has}', { name: name(u), has: u.has }));
+        else if (u.why === 'absent') parts.push(t('需要实验室模块 {name}，游戏中的扩展框架没有此模块', { name: name(u) }));
+      }
+      return parts.join(t('；'));
     },
     lxAddonState(a, short) {                   // a foreign folder that is the same addon: one installed by hand, kept
       if (a && a.state === 'foreign' && a.same) {   // when it is newer (short: the list's tag)

@@ -1172,7 +1172,7 @@ def ext_lines(r, now=None):
     """one local extension for `wuxian ext list` and the answers of add / load / stop / set: its line (id, state, since
     when, title and version, capabilities, home (in the extensions folder) or linked, folder), then indented what is
     wrong with it: its approval when the player has to give it (needed, changed; not when the workshop allows it by
-    itself), what it requires and does not find (unmet), why it is in this state (exited, backoff, hung), its error (a
+    itself), what it requires and does not find (unmet; lab_unmet: a lab module that is off), why it is in this state (exited, backoff, hung), its error (a
     manifest that cannot be read), and its game addons with their states. A row of an older daemon has no version,
     origin, unmet or addons: its lines are as they were"""
     state = r["state"]
@@ -1191,6 +1191,10 @@ def ext_lines(r, now=None):
     for u in r.get("unmet") or []:
         if isinstance(u, dict) and not (u.get("what") == "workshop" and r.get("error")):   # the error says that one
             lines.append(f"    {ext_unmet(u)}")
+    for u in r.get("lab_unmet") or []:
+        if isinstance(u, dict) and isinstance(u.get("id"), str):
+            from ..local.validate import lab_unmet_text
+            lines.append(f"    {lab_unmet_text(u)}")
     for text in (r.get("why"), r.get("error")):
         if text:
             lines.extend(f"    {line}" for line in str(text).splitlines())

@@ -40,6 +40,21 @@ class Same(unittest.TestCase):
             self.assertEqual(getattr(wk, name), getattr(V, name), name)
         self.assertIs(M.check_description, V.check_description)        # the manifest module gives the same checks
 
+    def test_the_lab_rules_come_with_it(self):
+        """what an extension declares of the lab (a preview) is checked by the same text in the SDK"""
+        for name in ("LAB_FIELD", "LAB_LIST", "LAB_PREFIX", "LAB_MOST", "LAB_HEARS"):
+            self.assertEqual(getattr(wk, name), getattr(V, name), name)
+        self.assertEqual(wk.LAB_ID.pattern, V.LAB_ID.pattern)
+        for raw in ({"state": 1, "sm": 2}, {"state": "1"}, {"Bad": 1}, ["state"], None):
+            mine, theirs = [], []
+            self.assertEqual(wk.check_lab(raw, mine, "lab"), V.check_lab(raw, theirs, "lab"), raw)
+            self.assertEqual(mine, theirs, raw)
+        self.assertEqual(wk.parse_lab("state 1, sm 1, bad"), {"state": 1, "sm": 1})
+        self.assertEqual((wk.lab_module("lab.sm.list"), wk.lab_hear_module("state:ui.x")), ("sm", "state"))
+        rows = wk.lab_modules([{"id": "sm", "version": 1, "on": False}])
+        self.assertEqual(wk.lab_unmet({"sm": 1}, rows), [dict(id="sm", needs=1, has=1, why="off")])
+        self.assertEqual(wk.lab_unmet_text(wk.lab_unmet({"sm": 1}, rows)[0]), V.lab_unmet_text(V.lab_unmet({"sm": 1}, rows)[0]))
+
     def test_the_block_stands_alone(self):
         """it uses json, math and re only: it runs with nothing else around it"""
         scope: dict = {}

@@ -709,5 +709,188 @@ class GameAndLua(Folder):
         self.assertFalse(known["pmini_game"].dynamic)
 
 
+LAB_GAME = [dict(id="state", version=1, on=True, pending_off=False), dict(id="sm", version=1, on=False, pending_off=False)]
+LAB_TOC = "## Interface: 120001\n## Title: {name}\n## X-WuxianKit-Extension: {eid}\n{more}Core.lua\n"
+
+
+class Lab(Folder):
+    """the lab modules (a preview): what is a module's and not declared, in the program and in an addon's Lua, and the
+    declared modules the game does not give now. Warnings all; each module once"""
+
+    MAIN = ('from wuxiankit import Extension\next = Extension()\n\n\n'
+            '@ext.on("state:ui.auction")\ndef changed(item):\n    pass\n\n\n'
+            'def read():\n'
+            '    ext.call("lab.state.get", {"path": "ui.auction"})\n'
+            '    ext.call("lab.state.changes", {"since": 3})\n'
+            '    return ext.call("lab.sm.list")\n')
+    TABLE = kit(("kit", {"lab.list": ("see", {})}),
+                ("lab", {"state.get": ("see", {"path": "string"}), "state.changes": ("see", {"since": "number?"}),
+                         "sm.list": ("see", {})}))
+
+    def lab(self, problems):
+        return [p for p in problems if "lab" in p["message"] or "lab" in p["where"].lower()]
+
+    def test_calls_and_hears_of_a_module_that_is_not_declared(self):
+        self.write("main.py", self.MAIN)
+        found = self.found(self.manifest(), kit=self.TABLE, online=True)
+        self.assertTrue(all(p["level"] == "warning" for p in found), found)
+        self.assertEqual([p["where"] for p in found], ["main.py:11: lab.state.get", "main.py:13: lab.sm.list"], found)
+        self.assertEqual(found[0]["message"], "lab.state.get is a capability of the lab module state (a preview), "
+                                              "which the manifest does not declare")
+        self.assertIn('add "lab": {"state": 1} to wuxian-extension.json', found[0]["hint"])
+        self.assertIn("only the player switches a lab module on, in the game", found[0]["hint"])
+        self.assertIn("the lab module sm", found[1]["message"])           # state: said once, at its first call
+
+    def test_declared_says_nothing(self):
+        self.write("main.py", self.MAIN)
+        self.assertEqual(self.found(self.manifest(lab={"state": 1, "sm": 1}), kit=self.TABLE, online=True), [])
+        found = self.found(self.manifest(lab={"state": 1}), kit=self.TABLE, online=True)
+        self.assertEqual([p["where"] for p in found], ["main.py:13: lab.sm.list"], found)
+
+    def test_a_hear_alone(self):
+        self.write("main.py", 'from wuxiankit import Extension\next = Extension()\n\n\n'
+                              '@ext.on("state:ui.auction")\ndef changed(item):\n    pass\n\n\n'
+                              '@ext.on("state:machine.*")\ndef also(item):\n    pass\n')
+        found = self.found(self.manifest())
+        self.assertEqual([p["where"] for p in found], ["main.py:5: state:ui.auction"], found)
+        self.assertEqual(found[0]["message"], "state:ui.auction hears the state tree, which is the lab module state "
+                                              "(a preview), which the manifest does not declare")
+        described = dict(capabilities=[], hears=[dict(entry="state:ui.bags")])
+        self.write("main.py", "from wuxiankit import Extension\next = Extension()\n")
+        found = self.found(self.manifest(start="workshop"), described)
+        self.assertEqual([p["where"] for p in found], ["initialize: hears: state:ui.bags"], found)
+        self.assertEqual(self.found(self.manifest(start="workshop", lab={"state": 1}), described), [])
+
+    def test_a_hear_of_the_manifests_apps(self):
+        apps = [{"app": "watch", "title": "观察", "prompt": "watch", "hear": ["game:combat", "state:ui.auction"],
+                 "reactions": [{"hear": "state:machine.fish", "call": "pmini.go"}]}]
+        self.write("main.py", "from wuxiankit import Extension\next = Extension()\n")
+        found = self.found(self.manifest(apps=apps))
+        self.assertEqual([p["where"] for p in found], ["wuxian-extension.json: apps[0].hear: state:ui.auction"], found)
+        self.assertEqual(self.found(self.manifest(apps=apps, lab={"state": 2})), [])
+
+    def test_an_extension_on_this_computer_of_that_name_is_not_the_lab(self):
+        self.write("main.py", 'from wuxiankit import Extension\next = Extension()\n\n\n'
+                              '@ext.on("state:said")\ndef heard(item):\n    pass\n\n\n'
+                              'def f():\n    return ext.call("lab.pool.list", {})\n')
+        entries = [dict(id="state", described=dict(capabilities=[], sources=[dict(name="said")])),
+                   dict(id="lab", described=dict(capabilities=[dict(id="lab.pool.list", kind="see", args={})]))]
+        self.assertEqual(self.found(self.manifest(), entries=entries, kit=self.TABLE, online=True), [])
+        found = self.found(self.manifest(), kit=self.TABLE, online=True)      # without them: the lab's
+        self.assertEqual(len(found), 3, found)
+        self.assertEqual(found[0]["where"], "main.py:11: lab.pool.list")
+        self.assertIn("no capability lab.pool.list in the game's WuxianKit (online now): the lab module pool is off, "
+                      "or has no capability list", found[1]["message"])
+        self.assertEqual(found[2]["where"], "main.py:5: state:said")
+
+    def test_the_arguments_are_checked_whichever_extension_lists_the_capability(self):
+        self.write("main.py", 'from wuxiankit import Extension\next = Extension()\n'
+                              'ext.call("lab.state.get", {"path": 5})\next.call("lab.state.get")\n')
+        for table in (self.TABLE,
+                      *(dict(revision="r", extensions=[dict(id=eid, state="on", capabilities=[
+                          dict(id="lab.state.get", kind="see", args={"path": "string"})])])
+                        for eid in ("kit", "lab.state", "state"))):
+            found = self.found(self.manifest(lab={"state": 1}), kit=table, online=True)
+            self.assertEqual([p["message"] for p in found],
+                             ["lab.state.get: path is a string, not a number: the call is refused (bad_args)",
+                              "lab.state.get: path is missing (string): the call is refused (bad_args)"], table)
+
+    def test_a_module_that_is_off_has_no_capabilities(self):
+        self.write("main.py", 'from wuxiankit import Extension\next = Extension()\next.call("lab.sm.list")\n')
+        m = self.manifest(lab={"sm": 1})
+        table = kit(("kit", {"lab.list": ("see", {})}))
+        found = self.found(m, kit=table, online=True)                    # the game's modules are not known
+        self.assertEqual([p["where"] for p in found], ["main.py:3: lab.sm.list"], found)
+        self.assertIn("the lab module sm is off, or has no capability list: the call is refused (no_capability)",
+                      found[0]["message"])
+        self.assertIn("only the player switches a lab module on", found[0]["hint"])
+        found = self.found(m, kit=table, online=True, lab=LAB_GAME)      # known: off, and the declaration says so too
+        self.assertEqual([p["where"] for p in found], ["wuxian-extension.json: lab.sm", "main.py:3: lab.sm.list"], found)
+        self.assertEqual(found[0]["message"], "pmini needs the lab module sm 1, which is off: only the player switches "
+                                              "a lab module on, in the game (/wk, its settings, 实验室) (the game's "
+                                              "WuxianKit as it was last read)")
+        self.assertIn("the lab module sm is off: the call", found[1]["message"])
+        on = [dict(LAB_GAME[0]), dict(LAB_GAME[1], on=True)]
+        found = self.found(m, kit=table, online=True, lab=on)
+        self.assertIn("the lab module sm is on and has no capability list", found[0]["message"])
+        found = self.found(m, kit=table, online=True, lab=[])
+        self.assertEqual([p["where"] for p in found], ["wuxian-extension.json: lab.sm", "main.py:3: lab.sm.list"], found)
+        self.assertIn("which the game's WuxianKit does not have", found[0]["message"])
+        self.assertIn("the game's WuxianKit has no lab module sm", found[1]["message"])
+        offline = self.found(m, kit=None, online=False)                  # not said missing: said not checked
+        self.assertEqual([p["where"] for p in offline], ["calls"], offline)
+        self.assertIn("not checked: the game is not online, so lab.sm.list", offline[0]["message"])
+
+    def test_a_declared_module_older_than_needed(self):
+        self.write("main.py", "from wuxiankit import Extension\next = Extension()\n")
+        found = self.found(self.manifest(lab={"state": 2, "sm": 1}), lab=[dict(LAB_GAME[0]), dict(LAB_GAME[1], on=True)])
+        self.assertEqual([(p["where"], p["message"]) for p in found],
+                         [("wuxian-extension.json: lab.state", "pmini needs the lab module state 2; the game's "
+                                                               "WuxianKit has version 1 of it (the game's WuxianKit as "
+                                                               "it was last read)")])
+        self.assertEqual(self.found(self.manifest(lab={"state": 2, "sm": 1}), lab=None), [])
+
+    def addon(self, lua, toc="", name="WuxianPmini"):
+        self.write(f"addons/{name}/Core.lua", lua)
+        self.write(f"addons/{name}/{name}.toc", LAB_TOC.format(name=name, eid="pmini_game", more=toc))
+
+    def test_the_addons_lua_against_its_toc(self):
+        lua = ('local Kit = WuxianKit\nlocal ext = Kit:Extension("pmini_game", {})\n'
+               '-- WuxianKit:Lab("plan") in a comment is no call\n'
+               'local S = WuxianKit:Lab("state")\nlocal again = Kit:Lab("state")\n'
+               'local SM = ns.Kit:Lab( "sm" )\nlocal other = Kit:Lab(name)\nif not S then return end\n')
+        self.addon(lua)
+        self.write("main.py", "from wuxiankit import Extension\next = Extension()\n")
+        found = self.found(self.manifest(addons=["WuxianPmini"]))
+        self.assertEqual([p["where"] for p in found], ['addons/WuxianPmini/Core.lua:4: Lab("state")',
+                                                       'addons/WuxianPmini/Core.lua:6: Lab("sm")'], found)
+        self.assertEqual(found[0]["message"], "WuxianPmini uses the lab module state (a preview), which its .toc does "
+                                              "not declare")
+        self.assertIn("write ## X-Wuxian-Lab: state 1 in WuxianPmini's .toc", found[0]["hint"])
+        self.assertIn("WuxianKit:Lab answers nil", found[0]["hint"])
+        self.addon(lua, "## X-Wuxian-Lab: state 1\n")
+        found = self.found(self.manifest(addons=["WuxianPmini"]))
+        self.assertEqual([p["where"] for p in found], ['addons/WuxianPmini/Core.lua:6: Lab("sm")'], found)
+        self.assertIn("which its .toc does not declare (it declares state 1)", found[0]["message"])
+        self.assertIn("write ## X-Wuxian-Lab: state 1, sm 1 in", found[0]["hint"])
+        self.addon(lua, "## X-Wuxian-Lab: sm 1, state 1\n")
+        self.assertEqual(self.found(self.manifest(addons=["WuxianPmini"])), [])
+        self.assertEqual(self.found(self.manifest(addons=["WuxianPmini"], lab={"state": 1})), [])
+
+    def test_the_manifest_does_not_stand_in_for_the_toc(self):
+        """WuxianKit reads the addon's .toc: the manifest's lab is the program's"""
+        self.addon('local S = WuxianKit:Lab("state")\n')
+        self.write("main.py", "from wuxiankit import Extension\next = Extension()\n")
+        found = self.found(self.manifest(addons=["WuxianPmini"], lab={"state": 1}))
+        self.assertEqual([p["where"] for p in found], ['addons/WuxianPmini/Core.lua:1: Lab("state")'], found)
+
+    def test_one_in_the_game_only(self):
+        self.addon('local ext = WuxianKit:Extension("pmini", {})\nlocal S = WuxianKit:Lab("state")\n'
+                   'local M = WuxianKit:Lab("sm")\n', "## X-Wuxian-Lab: sm 1\n")
+        self.write(M.MANIFEST, json.dumps(dict(id="pmini", title="mini", addons=["WuxianPmini"])))
+        self.write("addons/WuxianPmini/AGENT.md", "# pmini\n")
+        self.write("addons/WuxianPmini/WuxianPmini.toc", LAB_TOC.format(name="WuxianPmini", eid="pmini",
+                                                                       more="## X-Wuxian-Lab: sm 1\n"))
+        m, problems = M.check_manifest(self.folder)
+        self.assertEqual((m["where"], problems), ("game", []))
+        found = CT.problems(m, lab=LAB_GAME)
+        self.assertEqual([p["where"] for p in found], ['addons/WuxianPmini/Core.lua:2: Lab("state")',
+                                                       "addons/WuxianPmini: X-Wuxian-Lab sm"], found)
+        self.assertIn("pmini needs the lab module sm 1, which is off", found[1]["message"])
+        self.assertEqual(len(CT.problems(m)), 1)                          # the game's modules not known: only the Lua
+
+    def test_it_still_stops_in_time(self):
+        self.addon("\n".join(f'local m{i} = WuxianKit:Lab("m{i}")' for i in range(20000)) + "\n")
+        self.write("main.py", self.MAIN)
+        m = self.manifest(addons=["WuxianPmini"])
+        found = CT.problems(m, seconds=1e-9, lab=LAB_GAME)
+        self.assertEqual(found[-1]["where"], "calls")
+        self.assertTrue(found[-1]["message"].startswith("not finished: the checks of the calls took more than"), found)
+        started = time.monotonic()
+        found = CT.problems(m, lab=LAB_GAME)
+        self.assertLess(time.monotonic() - started, CT.CHECK_SECONDS + 2)
+        self.assertEqual(len([p for p in found if ": Lab(" in p["where"]]), 20000)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -17,7 +17,8 @@ registered, started on their first call, checked, stopped and their output read 
 as their manifests say, and the apps their programs drive kept open (localapps.py LocalApps). All of that needs the
 game's WuxianKit to be KIT_NEEDS or newer (kitside.py KitSide: which WuxianKit runs). The rest of the parts: who holds
 the link (linkctl.py LinkControl), the version report (versions.py VersionReport), the 扩展 page's Agent 接入
-(access.py AgentAccess) and catalog (catalog.py CatalogPage). Each part gets what it needs at construction; the service
+(access.py AgentAccess) and catalog (catalog.py CatalogPage), the lab modules of the game's WuxianKit, read only
+(lab.py LabSide). Each part gets what it needs at construction; the service
 routes the worker's and WuxianKit's events to them (kit_event, link_came_up, game_gone, local_changed) and serves what
 they do to the HTTP routes and the MCP tools (thin methods: the MCP server takes the service as its backend).
 The wakes of an app that local extensions add to (their manifest's adds.<app>.wake) go into the journal with those
@@ -52,6 +53,7 @@ from .catalog import CatalogPage
 from .journal import REQUEST_ID
 from .kitcache import KIT, SHARED, KitCache
 from .kitside import KIT_NEEDS, KitSide   # noqa: F401  (KIT_NEEDS: read as service.KIT_NEEDS)
+from .lab import LabSide
 from .linkctl import LINK_MODES, LinkControl
 from .localapps import LocalApps
 from .localext import LOCAL, REACTIONS_APPS, LocalExt
@@ -210,6 +212,7 @@ class Service:
                                interface=self.client_interface_known,
                                game_side=lambda: self.kitside.game_side_known(),
                                kit_manifest=lambda: self.kitside.kit_manifest_known(),
+                               lab_modules=lambda: self.labside.known(),
                                on_report=lambda eid, report: self.apps.local_report(eid, report),
                                verdict=lambda eid: self.version_report.local_verdict(eid))   # local/host.py
         self.reactor = Reactions(lambda *a: self.localext.reaction_call(*a), lambda *a: self.localext.reactions_hear(*a),
@@ -234,6 +237,9 @@ class Service:
                                   lazy=lambda: self.mcp_lazy, kitside=self.kitside, apps=self.apps,
                                   link_word=late("link_word"), ui_session=late("ui_session"),
                                   addons_dir=late("addons_dir"))
+        self.labside = LabSide(kitside=self.kitside, link_word=late("link_word"), ui_session=late("ui_session"),
+                               manifest=self.lab_manifest, wanted=lambda: self.local.lab_wanted(),
+                               on_change=self.lab_changed)   # daemon/lab.py: WuxianKit's lab modules, read only
         self.version_report = VersionReport(version=version, updater=lambda: self.updater,
                                             addons=late("game_addons_known"), bridge=late("bridge_running"),
                                             kitside=self.kitside, catalog=self.ext_catalog, local=self.local,
@@ -396,6 +402,22 @@ class Service:
 
     async def kit_apps(self, refresh=False):
         return await self.access.kit_apps(refresh)
+
+    async def lab(self, refresh=False):
+        return await self.labside.lab(refresh)
+
+    async def lab_manifest(self, ask):
+        """(the lab) the WuxianKit manifest in force as the pages' view has it, and whether the game is away; ask
+        false: what is known, the game is not asked (the link stands by)"""
+        view = await self.access.page_kit()
+        manifest = await view.current(wait=True, ask=ask)
+        return manifest, bool(getattr(view, "away", False))
+
+    def lab_changed(self):
+        """(a thread) the game's lab modules are other ones than were known: the rows of the extensions that declare
+        one say so now (their lab_unmet)"""
+        if self.local.lab_wanted():
+            self.local.changed()
 
     async def extensions(self, refresh=False):
         return await self.catalog.extensions(refresh)
@@ -1456,6 +1478,7 @@ class Service:
         reload this comes first and kit.ready does it again"""
         self.apps.came_up(sid)
         self.soon(self.localext.reactions_hear_again(owed=True))
+        self.soon(self.labside.look())        # the lab's modules, when an extension declares one and none are known
 
     def kit_event(self, topic, data):
         """(any thread) WuxianKit's events for the local side: kit.ready (a login or a reload: it says its version;
@@ -1470,6 +1493,9 @@ class Service:
         apps = self.apps
         if isinstance(topic, str) and (topic == "kit.app" or topic.startswith("app.")) and isinstance(data, dict):
             self.later(self.drive.heard, topic, data)
+        if topic in ("kit.ready", "kit.changed"):    # the lab's modules may be other ones (daemon/lab.py)
+            self.labside.heard(topic)
+            self.soon(self.labside.look())
         if topic == "kit.ready":
             self.kitside.ready(data)
             self.localext.reactions_open.clear()

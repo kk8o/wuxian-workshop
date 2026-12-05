@@ -11,9 +11,12 @@ package replaces a version, a pack's result, extension_summary). It says what is
      "risk": "game" | "local",                   local: a program runs on this computer with the player's rights;
                                                  game: only addons, which run in the game under its limits
      "requires": {"workshop"?, "kit"?},          the manifest's lowest versions ({} for an addon found in the game)
+     "lab": {module id: lowest version},         the manifest's lab modules (a preview; {} when none, and for an addon
+                                                 found in the game): off until the player switches them on in the game
      "game": [{"folder", "title", "notes", "version", "author",
                "requires": {name: version},          its .toc's X-Wuxian-Requires (compat.parse_requires; {} when
                                                      none): without these versions WuxianKit does not load it
+               "lab": {module id: lowest version},   its .toc's X-Wuxian-Lab (validate.parse_lab; {} when none)
                "needs": [{"addon", "installed"}],    the other addons its .toc depends on (not WuxianKit, not its own);
                                                      installed None when the game's AddOns folder is not known
                "path",                               where it is in the game's AddOns now, None when it is not there
@@ -93,6 +96,7 @@ def addon(folder, addons_dir=None, own=()):
     except OSError:
         d, toc = dict(title=folder.name, notes=None, version=None, author=None, deps=[]), {}
     from ..compat import FIELD, parse_requires
+    from .validate import LAB_FIELD, parse_lab
     mine = {n.lower() for n in own} | set(OWN_ADDONS) | {folder.name.lower()}
     needs, seen = [], set()
     for dep in d["deps"]:
@@ -102,8 +106,10 @@ def addon(folder, addons_dir=None, own=()):
         needs.append(dict(addon=dep, installed=(_there(addons_dir, dep) is not None) if addons_dir else None))
     at = _there(addons_dir, folder.name)
     declared = next((v for k, v in toc.items() if k.lower() == FIELD.lower()), None)
+    lab = next((v for k, v in toc.items() if k.lower() == LAB_FIELD.lower()), None)
     return dict(folder=folder.name, title=d["title"], notes=d["notes"], version=d["version"], author=d["author"],
-                requires=parse_requires(declared), needs=needs, path=str(at) if at else None, cannot=None), toc
+                requires=parse_requires(declared), lab=parse_lab(lab), needs=needs, path=str(at) if at else None,
+                cannot=None), toc
 
 
 CANNOT = ("listed", "foreign", "broken")
@@ -160,7 +166,8 @@ def of_folder(m, addons_dir=None, source="folder", package=None, listed=None):
     notes = m["notes"] or next((g["notes"] for g in game if g["notes"]), None)
     return dict({"from": source}, id=m["id"], title=m["title"], version=m["version"], notes=notes, author=m["author"],
                 homepage=m["homepage"], package=dict(package) if package else None, where=M.where_of(m),
-                risk="local" if m["run"] else "game", requires=dict(m.get("requires") or {}), game=game,
+                risk="local" if m["run"] else "game", requires=dict(m.get("requires") or {}),
+                lab=dict(m.get("lab") or {}), game=game,
                 replaces=replaces(game),
                 addons_dir=str(addons_dir) if addons_dir else None,
                 local=local,
@@ -191,7 +198,7 @@ def of_addon(folder, addons_dir=None):
     row["path"] = str(folder)
     return dict({"from": "game"}, id=eid, title=row["title"], version=row["version"], notes=row["notes"],
                 author=row["author"], homepage=site if site.startswith(("http://", "https://")) else None, package=None,
-                where="game", risk="game", requires={}, game=[row], replaces=[],
+                where="game", risk="game", requires={}, lab={}, game=[row], replaces=[],
                 addons_dir=str(addons_dir if addons_dir else folder.parent),
                 local=None, executables=[],
                 agent=dict(docs="AGENT.md" if docs.is_file() else None, skills=_skills(folder / "skills"), apps=[],
@@ -240,6 +247,25 @@ def requires_list(s):
     return out
 
 
+def lab_list(s):
+    """the lab modules a summary declares, as texts: the manifest's ("state 1") and each game addon's .toc
+    ("LootPeek: state 1")"""
+    out = [f"{k} {v}" for k, v in sorted((s.get("lab") or {}).items())]
+    for g in s.get("game") or []:
+        out += [f"{g['folder']}: {k} {v}" for k, v in sorted((g.get("lab") or {}).items())]
+    return out
+
+
+def lab_of(s):
+    """{module id: lowest version} of all a summary declares: its manifest's lab and its game addons', the higher
+    version where both name a module"""
+    out = {}
+    for lab in [s.get("lab")] + [g.get("lab") for g in s.get("game") or []]:
+        for k, v in (lab or {}).items():
+            out[k] = max(out.get(k, 0), v)
+    return dict(sorted(out.items()))
+
+
 def _facts(s):
     """a summary as the flat facts compare() goes through: {field: a text, a number, None, or a list of texts}"""
     local, agent = s.get("local") or {}, s.get("agent") or {}
@@ -252,13 +278,13 @@ def _facts(s):
         start=local.get("start") if local else None, env=list(local.get("env") or []),
         **{"pass": list(local.get("pass") or [])},
         executables=list(s.get("executables") or []), addons=[g["folder"] for g in s.get("game") or []], needs=needs,
-        requires=requires_list(s),
+        requires=requires_list(s), lab=lab_list(s),
         docs=agent.get("docs"), skills=list(agent.get("skills") or []), apps=list(agent.get("apps") or []),
         adds=[f"{a['app']}: " + ", ".join(k for k in ("wake", "skill") if a.get(k)) for a in agent.get("adds") or []],
         files=s.get("files"), size=s.get("size"))
 
 
-FIELDS = ("version", "title", "author", "homepage", "where", "requires", "run", "python", "start", "env", "pass",
+FIELDS = ("version", "title", "author", "homepage", "where", "requires", "lab", "run", "python", "start", "env", "pass",
           "executables", "addons", "needs", "docs", "skills", "apps", "adds", "files", "size")
 
 
@@ -311,6 +337,9 @@ def lines(s):
     wants = [f"{SHOWN.get(k, k)} {v}" for k, v in sorted((s.get("requires") or {}).items())]
     if wants:
         out.append("  requires: " + ", ".join(wants))
+    if s.get("lab"):
+        out.append("  lab modules (a preview): " + ", ".join(f"{k} {v}" for k, v in sorted(s["lab"].items()))
+                   + " (off until the player switches them on in the game: /wk, its settings)")
     for g in s.get("game") or []:
         needs = ", ".join(n["addon"] + {True: "", False: " (not installed)", None: ""}[n.get("installed")]
                           for n in g.get("needs") or [])
@@ -320,6 +349,9 @@ def lines(s):
         if g.get("requires"):
             out.append("    X-Wuxian-Requires: " + ", ".join(f"{k} {v}" for k, v in g["requires"].items())
                        + " (WuxianKit does not load it without these versions)")
+        if g.get("lab"):
+            out.append("    X-Wuxian-Lab: " + ", ".join(f"{k} {v}" for k, v in sorted(g["lab"].items()))
+                       + " (lab modules, a preview: off until the player switches them on in the game)")
         there = f" {g['there']}" if g.get("there") else ""
         if g.get("cannot") == "foreign" and g.get("same") and g.get("newer"):
             out.append(f"    NOT INSTALLED: the game's AddOns holds the same addon in a newer version{there}, "
