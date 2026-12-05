@@ -946,10 +946,10 @@ def build_server(backend, name="wuxian"):
         game only (where game) has no process: its manifest and Lua are checked (a syntax error: check_failed, nothing
         installed), its addons are installed and run in the running game at once
         (loaded: [{folder, ok, error, check}]); row.player says what is left for the player. changed: what changed
-        since its last load (or since it was added): files {added, removed, modified} (paths in its folder),
-        capabilities {added, removed, changed: [{id, what: kind | doc | args}]}, counts (the whole length of a list
-        cut at 20); null on its first load. Read check's warnings too: an ext.call that does not fit the capability,
-        a loop that polls the game."""
+        since its last load: files {added, removed, modified} (paths in its folder), capabilities {added, removed,
+        changed: [{id, what: kind | doc | args}]}, counts (the whole length of a list cut at 20); the first load
+        compares with when it was added (capabilities null); null: nothing kept (added by an older 无限工坊). Read
+        check's warnings too: an ext.call that does not fit the capability, a loop that polls the game."""
         return await noted(await call(backend.extension_load(id)))
 
     @mcp.tool(annotations=WRITES)
