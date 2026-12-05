@@ -70,7 +70,9 @@ Read in this order, and note the file and line of what you find.
 - staying on the computer: scheduled tasks, the Startup folder, `Run` keys, files written into AddOns besides its own;
 - the keyboard, the mouse and the screen: `pyautogui`, `pynput`, `keyboard`, `SendInput`, screenshots. Driving the
   game by simulated input is automation the game's rules forbid;
-- `os.environ` beyond what `pass` names.
+- `os.environ` beyond what `pass` names;
+- a loop that calls the game (`ext.call` to a game capability, then a `sleep`): each call takes one of the game
+  process's 4,096 mailbox slots, and once they are gone nothing reaches the game until it restarts (`mailbox_full`).
 
 **The game addons** (`addons/<Name>/`, Lua). An addon cannot reach this computer; what it can do wrong is in the
 game. Look for:

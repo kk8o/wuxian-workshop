@@ -10,8 +10,8 @@ summary: A local extension that also needs something of its own inside the game 
 
 A process on this computer that also needs something of its own in the game. Before you go here, check that tier 2
 is not enough: a local extension can already call every Read, Store and Guide capability in the game, WuxianKit's
-and those of extensions in the game (`ext.call("sense.bags")`), and a reaction can hand it what the game says. A
-game half is for what no capability gives yet.
+and those of extensions in the game (`ext.call("sense.bags")`), and it hears WuxianKit's sources with `@ext.on`
+(`game:combat.start`, `chat:guild`). A game half is for what no capability or source gives yet.
 
 ## The loop
 
@@ -24,24 +24,45 @@ game half is for what no capability gives yet.
    (`addons`, `restart`, `hint` in the answer), restarts the process and runs its tests. `needs_approval`: tell the
    player the sentence the error ends with (`Tell the player: ...`), then `extension_wait {"id": "zones"}`.
 4. Changed Lua of the game half: `extension_load`, then `load {"target": "<Addon>"}` (a load of a local extension
-   does not run Lua in the game by itself). New files and `.toc` changes need a game restart: `row.player` says so.
-5. Test each half by itself, then together: `wk_zones_game_<name>` (the game), `wk_zones_<name>` (this computer),
-   `extension_logs {"id": "zones"}` for the process, `logs` and `errors` for the Lua.
+   does not run Lua in the game by itself). A new file works at once that way; a UI reload drops it, and the game
+   keeps new files and `.toc` changes only after a restart: `row.player` then says `restart_game`. `changed` in the
+   answer of `extension_load` says what the load changed.
+5. Test each half by itself, then together: `wk_zones_game_<name>` (the game), `wk_zones_<name>` (this computer).
+   Something fails: the process in `extension_logs {"id": "zones"}`; the Lua in `logs {"kinds": "OUT,ERR"}` and
+   `errors`; the screen in `snap`.
 
 ## How the halves meet
 
-- The local half asks the game half: `ext.call("zones_game.where")`. `no_capability`: the addon is not loaded in
-  the game; `down`: the game is not running. Answer something useful in both cases.
-- The game half tells the local half: it emits an event, and a reaction in the manifest hears it
-  (`"hear": "bus:zones_game.moved"`) and calls one of the local half's capabilities with the item.
+- The game half tells the local half: when its state changes it emits an event (`ext:Event`, `self:Emit` with the
+  fields that changed), and the local half hears it with `@ext.on("bus:zones_game.moved")`. This is how the process
+  follows the game.
+- The local half asks the game half: `ext.call("zones_game.where")`, for a command or to read the state once when
+  it starts. `no_capability`: the addon is not loaded in the game; `down`: the game is not running. Answer something
+  useful in both cases.
 - The local half shows the player something: a Guide capability of the game half, or WuxianKit's own
   (`wk_guide_note` and the like), called the same way.
+
+Never poll the game from the process (`ext.call` in a loop with a pause). Each call takes one of the game process's
+4,096 mailbox slots, freed only when the game restarts: asked every 0.3 seconds, they are gone in 20 to 45 minutes, and
+then every call to the game fails with `mailbox_full`. `extension_check` warns of such a loop.
+
+## Test without the game
+
+`tests/` runs at every load. `ExtensionTest(main.ext, answers={"zones_game.where": {"zone": "Westfall"}})` answers
+`ext.call` as the game would; `t.hear("bus:zones_game.moved", {"zone": "Duskwood"})` hands an event to the `@ext.on`
+functions. `guide {"topic": "local-extension"}`, Testing, has a whole test.
+
+Write each argument as the values it may take: `"cmd": "go|pause|stop"`, not `"string"`, in both halves. A call
+with another value is refused with the reason; `extension_check` compares each `ext.call` it can read with the
+capability's `args`.
 
 ## Split the work
 
 Keep the game half small: read, emit, show. Thinking, memory, files, models and the network belong to the process.
 A game half that grows logic is slow to change (new files need a restart) and cannot be tested without the game;
-the local half has `ExtensionTest` and runs at every load.
+the local half has `ExtensionTest` and runs at every load. With WuxianKit 0.10.5 or later the game half's Lua may
+run again at every load as written: no guard and no generation counter are needed
+(`guide {"topic": "game-extension"}`, step 6).
 
 ## The verdict
 

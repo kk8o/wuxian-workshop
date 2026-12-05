@@ -12,6 +12,27 @@ sources, other extensions call it, and it can bring apps of its own and add to t
 An addon is a folder in the game's AddOns, the finished thing players install. An extension is a capability given to
 the agent; its game half, if it has one, lives inside an addon.
 
+## Read this first
+
+Five things agents get wrong. Each has its section below.
+
+- **Hear the game. Never poll it.** Every call to the game (`ext.call("<id>_game.state")`, a `wk_` tool of the game)
+  takes a slot of the game's mailbox: 4,096 slots for each game process, freed only when the game restarts (a UI
+  reload does not free them). A loop that asks every 0.3 seconds uses them all in 20 to 45 minutes; after that every
+  call to the game fails with `mailbox_full` until the player restarts the game. Do this instead: the game half emits
+  an event when its state changes (`ext:Event`, then `self:Emit` with only the fields that changed), and the process
+  hears it with `@ext.on`. Read the state once when the process starts, then follow the events. See Hearing.
+- **Name the values an argument may take.** Write `"cmd": "go|pause|stop"`, not `"cmd": "string"`: a call with
+  `"resume"` is then refused with the reason, instead of doing nothing. The same in the game half's `args`.
+  `extension_check` compares each `ext.call` it can read with the capability's `args`. See Capabilities.
+- **Test without the game.** `ExtensionTest(ext, answers={"<id>_game.state": {...}})` answers `ext.call` as the game
+  would; `t.hear("bus:<id>_game.moved", {...})` hands an event to the `@ext.on` functions. See Testing.
+- **Let WuxianKit handle the reload.** The game half's files run again at every load. With WuxianKit 0.10.5 or later
+  that is safe as written: no guard and no generation counter are needed (the template's guard does no harm). See
+  The game half.
+- **Look in the right place.** The process: `extension_logs`. The game half: `logs {"kinds": "OUT,ERR"}` and `errors`.
+  The screen: `snap`. What a load changed: `changed` in the answer of `extension_load`.
+
 ## When to write one
 
 When an idea needs something the game and these tools cannot do yet:
@@ -43,7 +64,7 @@ A local extension is the same thing as a WuxianKit extension, running on this co
 | Written in | Lua, an addon | any language; Python with `wuxiankit.py` |
 | Capabilities | `ext:See` / `Keep` / `Point` / `Say` / `Do` | `see` / `keep` / `point` (say / do come later) |
 | Tools | `wk_<extension>_<name>` | the same; they work without the game |
-| Sources | `ext:Source`, heard by apps and reactions as `<source>:<what>` | `ext.source`, heard by reactions as `<extension>:<name>` |
+| Sources | `ext:Source`, heard by apps and reactions as `<source>:<what>` | `ext.source`, heard by reactions and `@ext.on` as `<extension>:<name>` |
 | Options | set in the game's `/wk` window | set in the workshop App, Extensions page, and in `/wk` (text: the App only) |
 | Docs, skills, apps | `AGENT.md`, `skills/`, `WuxianKit:App` | `AGENT.md`, `skills/`, `apps` and `adds` in the manifest |
 
@@ -175,15 +196,81 @@ else the strings it may be (`calm|happy|angry`); a trailing `?` makes it optiona
 before your code runs: a missing, mistyped or undeclared argument is refused with the reason. The result is any JSON;
 keep it small and named (`{"seconds": 2.4}`, not a bare number).
 
+An argument that picks one of a few commands or modes is the strings it may be, never `string`:
+`args={"cmd": "go|pause|stop"}`. Then `{"cmd": "resume"}` is refused with the reason (`bad_args`) instead of falling
+through your code as nothing. The game half's capabilities take the same specs. `extension_check` and
+`extension_load` read each `ext.call("<capability>", {...})` written with literal values and warn when the capability
+is not there, an argument is not declared, a required one is missing, or a value does not fit its spec; and when a
+game half's command-like argument is a bare `"string"`.
+
 ## Sources
 
 A source is a stream of items: something that happened, reported as it happens. Reactions hear it as `<id>:<name>`
 (`voice:said`); each item's kind is `<id>.<name>` and its `data` is a JSON object. The source's `doc` names the
 fields. Emit only facts, small, at a sensible rate: not a log, not a heartbeat.
 
-An app does not hear a local source: an app's `hear` takes the game's sources only. What should happen when a local
-source says something is a reaction (one of the app's own in the manifest, or one the agent sets with
-`reaction_set`); the agent reads a source's items with `events` (addon `local`, topic `<id>.<name>`).
+An app does not hear a local source: an app's `hear` takes the game's sources only. Another extension hears it with
+`@ext.on("<id>:<name>")` (see Hearing); a reaction hears it too (one of an app's own in the manifest, or one the agent
+sets with `reaction_set`); the agent reads a source's items with `events` (addon `local`, topic `<id>.<name>`).
+
+## Hearing
+
+The game tells the process what changed; the process does not ask. `@ext.on(*entries, when=None)` (无限工坊 0.10.4 and
+later) makes a function hear items for as long as the process runs: no app, no reaction, no cooldown. An extension
+declares at most 16 entries. An entry is what a reaction's `hear` takes:
+
+- `bus:<id>_game.<topic>`: an event of the game half (`ext:Event` and `self:Emit` in its Lua); `bus:<id>_game.*`: all
+  of them;
+- a WuxianKit source: `game:combat.start`, `chat:guild`;
+- a local extension's source: `<extension id>:<name>` (`voice:said`).
+
+`when` is a reaction's `when`: dotted paths into the item, each must hold (a list: any of its values). The function
+gets the item: `{source, kind, topic?, data, time}`.
+
+```python
+state = {}                                              # the game half's state, as the events tell it
+lock = threading.Lock()
+
+
+@ext.on("bus:path_game.state")                          # the game half emits path_game.state when it changes
+def changed(item):
+    with lock:
+        state.update(item["data"])                      # only the fields that changed
+
+
+def first_read():                                       # once, when the process starts
+    try:
+        now = ext.call("path_game.state")
+    except ExtensionError as e:
+        print("no state yet:", e.reason)                # down: the game is not running; the events fill it in
+        return
+    with lock:
+        for k, v in now.items():
+            state.setdefault(k, v)                      # a change heard meanwhile is newer
+
+
+def setup():
+    threading.Thread(target=first_read, daemon=True).start()
+```
+
+- One function gets its items one at a time, in order. Different functions may run at once: guard shared state with
+  a lock.
+- An extension hears at most 600 items a minute; more are dropped and counted. Its row in `local_extensions` shows
+  `hears` (the entries) and `heard: {count, dropped}`.
+- Nothing is delivered later: what came while the process did not run is gone. So read the state once at the start
+  (`ext.call` in a thread, never in `setup` itself), then follow the events.
+- The game half emits on change only, and only what changed: not a heartbeat, not the whole state every frame.
+- `extension_check` warns of a `bus:` topic the game half does not declare.
+
+Never poll the game instead. Each `ext.call` to the game takes a slot of its mailbox: 4,096 for each game process,
+freed only by a restart of the game. A loop that asks every 0.3 seconds empties it in 20 to 45 minutes, and then every
+call to the game fails with `mailbox_full` until the player restarts the game. The same holds for an agent that calls
+a game tool in a loop: wait on events (`events` with `wait`) instead.
+
+A reaction (`reaction_set`, or `reactions` of an app) also hears these entries, but it calls one capability, lasts
+until the workshop exits (one of an app: while the app runs), and its `cooldown` (default 10 seconds) drops what comes
+within it. For a stream of events, where each one counts, use `@ext.on`; a reaction for such a stream needs
+`"cooldown": 0`.
 
 ## Options
 
@@ -250,7 +337,7 @@ Two things in an app's declaration are the workshop's own and never reach the ga
     "reactions": [
       {"hear": "game:combat.start", "when": {"data.unit.classification": ["elite", "rareelite"]},
        "call": "voice.say", "args": {"pool": "elite"}, "cooldown": 30, "activity": ["normal", "lively"]},
-      {"hear": "voice:said", "call": "voice.count", "item": "line", "note": "counts what was said"}
+      {"hear": "voice:said", "call": "voice.count", "item": "line", "cooldown": 0, "note": "counts what was said"}
     ]
   }]
 }
@@ -260,7 +347,8 @@ Two things in an app's declaration are the workshop's own and never reach the ga
   waking the agent. The fields of `reaction_set` without `id` and `owner`: `hear` (one source entry: `game:combat`,
   `game:combat.start`, `chat:guild`, or a local source, `voice:said`), `when` (dotted paths into the item, each must
   hold; a list: any of its values), `call` (a whole capability id: this extension's, another's or the game's; `see`,
-  `keep` or `point`), `args`, `item` (an argument name: the whole item goes in it), `cooldown` (seconds, default 10),
+  `keep` or `point`), `args`, `item` (an argument name: the whole item goes in it), `cooldown` (seconds, default 10:
+  what comes within it is dropped; `0` for a stream where each item counts),
   `activity`, `note`. The workshop sets them when the app starts to run and clears them when it stops; the agent
   does not set them one by one. Reactions the agent adds with `reaction_set` work beside them.
 - `activity` on a reaction: `"quiet"`, `"normal"`, `"lively"` or a list of them, the app's activity (the player's
@@ -424,10 +512,12 @@ remember of the retail game or of Classic.
   `## X-WuxianKit-Extension: <id>_game` and `## X-Wuxian-Requires: WuxianKit 0.10.0` (the WuxianKit it is made
   for, the same as the manifest's `requires.kit`; see `requires` above). How to write the Lua: WuxianKit's skill `kit-extension` (`wk_docs
   {"skill": "kit-extension"}`).
-- The halves meet in the workshop. The local half calls the game half's capabilities:
-  `ext.call("<id>_game.<name>")` (`no_capability`: the addon is not loaded in the game; `down`: the game is not
-  running). It hears the game half's events through a reaction (`"hear": "bus:<id>_game.<topic>"`) that calls one of
-  its own capabilities with the item. The agent has the game half's tools as well: `wk_<id>_game_<name>`.
+- The halves meet in the workshop. The game half tells: when its state changes it emits an event (`ext:Event`, then
+  `self:Emit` with the fields that changed), and the local half hears it with `@ext.on("bus:<id>_game.<topic>")`
+  (see Hearing). The local half asks: `ext.call("<id>_game.<name>")` for a command, or to read the state once at the
+  start (`no_capability`: the addon is not loaded in the game; `down`: the game is not running). Never ask in a loop.
+  A reaction that hears `bus:<id>_game.<topic>` and calls a capability with the item still works (`"cooldown": 0`).
+  The agent has the game half's tools as well: `wk_<id>_game_<name>`.
 - When the workshop installs it into the game's AddOns: when the player approves the extension; at `extension_load`,
   when the game has none or other files (the answer then has `addons`, `restart` and `hint`); and with
   `extension_install {"id": "<id>"}` (`wuxian ext install <id>`) at any time (`needs_approval`, `no_addons`,
@@ -448,9 +538,16 @@ remember of the retail game or of Classic.
 - A name of the catalog: the addon folders the 扩展 page installs (WuxianKit's own and the catalog's extensions)
   are the catalog's. An extension's addon of such a name is never installed (`bad_addon`; `listed` in the row,
   `cannot` in the summary, an error of `extension_check`). Give yours another name.
-- Restart or hot load: the game finds a new addon, and new `.lua`, `.xml` or `.toc` files, only when it starts
-  (`restart: true`: tell the player). What it runs already takes changes with `extension_load`, then `load {"target":
-  "<Name>"}`; write the Lua so that it can run twice, as the template does.
+- Restart or hot load: `extension_load`, then `load {"target": "<Name>"}`, runs the changed files in the running
+  game, new files too: they work at once. A UI reload drops a new file again: the game reads a new addon, a new file
+  and a changed `.toc` for good only when it starts (`restart: true` in the answer, `restart_game`
+  in `row.player`: tell the player once the idea is worth keeping). That is the game's rule; nothing works around it.
+- Each load runs the Lua again. With WuxianKit 0.10.5 or later, what a run registers with `ext:On`, `ext:Every`,
+  `ext:Button` or `ext:Command` takes the place of what the run before registered for the same thing; `ext.loads`
+  counts the runs; `ext:Hook(target, method, fn)` and `ext:HookScript(frame, script, fn)` hook once (the hook calls
+  the newest `fn`, and not while the extension is off). So register plainly at the top of the file: no guard and no
+  generation counter are needed. The template's guard (`ns.hooked`) does no harm and still works; an older WuxianKit
+  needs it. `guide {"topic": "game-extension"}`, step 6.
 - A row's `addons`: `[{folder, version, state}]`, `state` one of `current`, `missing` and `differs` (installing puts
   it right), `foreign`, `listed`, `broken` (no folder, no `.toc`, or a file that is no addon's) and `unknown` (the
   workshop does not know the game's folder).
@@ -552,7 +649,10 @@ The library:
   there; when you run the tests yourself, point `WUXIAN_EXTENSION_DATA` at a temporary folder first.
 - `ext.call(cap, args, timeout=120)`: a capability of the game (`sense.bags`) or of a local extension (`voice.say`),
   Read, Store and Guide only; returns its result or raises `ExtensionError` (`.code`, `.message`, `.reason`: the
-  protocol's word, `down` when the game is away, `timeout`, `loop`, ...). Not in `setup`.
+  protocol's word, `down` when the game is away, `timeout`, `loop`, ...). Not in `setup`. A call to the game takes a
+  slot of its mailbox: never call it in a loop to follow it; hear it (`@ext.on`).
+- `@ext.on(*entries, when=None)`: the function hears those entries (`bus:<id>_game.<topic>`, `game:combat.start`,
+  `chat:guild`, `<extension id>:<name>`) while the process runs and gets each item: see Hearing.
 - `ext.caller`: inside a capability, who called: `{by, id?, app?, chain?}` with `by` one of `agent` (a tool call),
   `extension` (the extension `id`, with `ext.call`), `workshop` (a reaction, or the note of a wake of the app `app`)
   and `player` (a control of the app `app` the player gave).
@@ -568,8 +668,41 @@ The library:
   `t.start(name, args)` / `t.cancel(rid)` / `t.result(rid)` for a call that goes on, `t.check_description()` (the
   problems the workshop would find), `t.wake(app_id, items=[...], reason=...)` (a wake straight to the `@ext.app`
   function, in the test's thread: what it returns or raises comes out), `t.reports` (what it told with `ext.report`,
-  in order), `t.close()`;
-  `answers` maps a capability id to the result `ext.call` gets, or to `fn(args)`.
+  in order), `t.hear(entry, data=None, *, item=None)` (an item to the `@ext.on` functions that hear `entry`, run in
+  the test's thread), `t.close()`;
+  `answers` maps a capability id to the result `ext.call` gets, or to `fn(args)`: the game in a test. See Testing.
+
+### Testing
+
+`tests/` runs at every `extension_load` and `extension_check`, without the game. `answers` stands in for the game's
+capabilities and `t.hear` for its events:
+
+```python
+import unittest
+
+import main
+from wuxiankit import ExtensionError, ExtensionTest
+
+
+class Route(unittest.TestCase):
+    def setUp(self):
+        self.t = ExtensionTest(main.ext, setup=main.setup, answers={
+            "path_game.state": {"phase": "idle", "idx": 0},                 # what ext.call gets from the game
+            "path_game.cmd": lambda args: {"ok": True, "cmd": args["cmd"]}})
+        self.addCleanup(self.t.close)
+
+    def test_it_follows_the_game(self):
+        self.t.hear("bus:path_game.state", {"phase": "driving", "idx": 3})  # as the game half emits it
+        self.assertEqual(self.t.call("status")["phase"], "driving")
+
+    def test_a_command_it_does_not_know(self):
+        with self.assertRaises(ExtensionError) as cm:
+            self.t.call("cmd", {"cmd": "resume"})                          # args {"cmd": "go|pause|stop"}
+        self.assertEqual(cm.exception.code, -32602)                        # refused before main.py runs
+```
+
+`t.calls` lists what the extension asked of the game (`[{cap, args, chain?}]`). Take a capability out of `t.answers`
+to see what happens when the game half is not loaded (`no_capability`).
 
 ### An app the extension runs
 
@@ -672,8 +805,8 @@ Answer requests in any order: several calls may be open at once.
 Workshop to extension:
 
 - `initialize {protocol: {min: 2, max: 2}, workshop: "<version>", id: "<id>", options: {name: value}}` ->
-  `{protocol: 2, capabilities: [cap], sources: [src], options: [opt], apps: ["<app id>"]}`, within 180 seconds (load
-  models before answering). `protocol` in the answer is the one version within `min`..`max` the extension speaks;
+  `{protocol: 2, capabilities: [cap], sources: [src], options: [opt], apps: ["<app id>"], hears: [hear]}`, within 180
+  seconds (load models before answering). `protocol` in the answer is the one version within `min`..`max` the extension speaks;
   when it speaks none, answer an error and exit. `apps`: the apps this program drives, the very ones the manifest
   declares with `"driver": "local"` (none: leave it out); with others on either side the extension does not start.
   - cap: `{name, kind: "see" | "keep" | "point", title, doc, args: {name: spec}, timeout?}`; `name` as described in
@@ -681,6 +814,11 @@ Workshop to extension:
   - src: `{name, title, doc}`; `name` matches `^[a-z][a-z0-9_]{0,23}$`.
   - opt: `{name, kind: "boolean" | "text" | "number" | "choice", title, default, hint?, choices?: [{value, label}],
     min?, max?, step?, unit?}`.
+  - hear: `{entry, when?}`, at most 16: what the extension hears (see Hearing). `entry` as a reaction's `hear`
+    (`bus:<id>_game.<topic>`, `game:combat.start`, `voice:said`), `when` as a reaction's. None: leave `hears` out.
+- notification `heard {entry, item}`: an item the extension hears, while it runs. `entry` is the one it declared;
+  `item` is what a reaction gets (`{source, kind, topic?, data, time}`). At most 600 a minute; more are dropped and
+  counted. No answer.
 - `call {name, args, caller, deadline_ms}` -> the result (any JSON), or an error. Check the arguments against `args`
   as described in Capabilities.
   - `caller`: `{by: "agent" | "extension" | "workshop" | "player", id?, app?, chain?}`. `agent`: a tool call.
@@ -742,15 +880,23 @@ A minimal exchange:
    registers a folder that exists, or imports a package. Plan the capabilities, sources and options with the
    player first.
 2. Edit `main.py`, `AGENT.md` and the tests; with a game half, `addons/<Name>/` too.
-3. `extension_load {"id": "<id>"}`: checks, then starts it again with the new code. Fix every error in its `check`.
+3. `extension_load {"id": "<id>"}`: checks, then starts it again with the new code. Fix every error in its `check`,
+   and read its warnings (an `ext.call` that does not fit the capability, a loop that polls the game). `changed`
+   says what this load changed since the last: `{files: {added, removed, modified}, capabilities: {added, removed,
+   changed}}` (`null` the first time).
    `needs_approval`: tell the player the sentence the error ends with (`Tell the player: ...`; they approve it in
    the App, see Who lets it run),
    call `extension_wait {"id": "<id>"}`, then load again. A game half
    whose files changed is installed first: `restart: true` in the answer means the player restarts the game,
    otherwise `load {"target": "<Name>"}` takes the change (see The game half).
 4. Call its tools directly: `wk_<id>_<name>`. Check each answer, and the refusals for bad arguments.
-5. `extension_logs {"id": "<id>"}`: its stderr (prints, tracebacks) and the workshop's start and stop lines; read on
-   with the answer's `next` as `since`.
+5. When something fails, look in this order, one place for each half:
+   - the process: `extension_logs {"id": "<id>"}`: its stderr (prints, tracebacks) and the workshop's start and stop
+     lines; read on with the answer's `next` as `since`;
+   - the game half: `logs {"kinds": "OUT,ERR"}` (its prints and Lua errors in this session; it has no output in
+     `extension_logs`) and `errors {"addon": "<Name>"}` (kept across sessions);
+   - what the player sees: `snap`; one frame: `inspect`;
+   - what the last load changed: `changed` in its answer.
 6. Change, `extension_load` again, repeat 4–5.
 7. `extension_check {"id": "<id>"}` before you finish: the manifest, a start with `initialize`, the description, what
    the manifest names against it, and `tests/` (`python -m unittest discover -s tests` with its interpreter). Also:
@@ -762,8 +908,9 @@ A minimal exchange:
 The same from a shell: `wuxian ext list`, `new`, `add`, `summary`, `load`, `wait`, `check`, `logs`, `set`, `stop`,
 `install`, `pack`, `remove`, `dir`.
 
-Sources: see their items with `events` (addon `local`, topic `<id>.<name>`), or act on them with a reaction
-(`reaction_set {"spec": {"hear": "<id>:<name>", "call": "...", ...}}`). An app of the manifest: `extension_load`, then
+Sources: see their items with `events` (addon `local`, topic `<id>.<name>`), hear them in another extension with
+`@ext.on("<id>:<name>")`, or act on them with a reaction (`reaction_set {"spec": {"hear": "<id>:<name>", "call":
+"...", "cooldown": 0, ...}}`). An app of the manifest: `extension_load`, then
 `wk_kit_app_open`, then `wuxian listen <app>`; its reactions and bound controls work while it runs. One the extension
 runs (`"driver": "local"`) is opened by the workshop once the extension runs and the game is online:
 `extension_load`; the workshop's log (`logs`) has its lines (opened, ended, not opened and why, a wake answered
@@ -774,6 +921,8 @@ with an error), `extension_logs` what the function printed and raised, and `t.wa
 - Answer every call within 30 seconds (or the capability's `timeout`). Long work: a capability that starts it in a
   thread and returns at once (`{"job": ...}`), a source item when it is done, and a `see` capability for progress.
   When a call is cancelled, stop its work.
+- Never poll the game: no loop of `ext.call` to it with a pause between. Every call takes one of the game process's
+  4,096 mailbox slots until the game restarts. Read once at the start, then hear the events (`@ext.on`).
 - Logs go to stderr. Nothing but protocol lines on stdout. The Python library sees to that from the start of
   `ext.run`: it keeps its own copy of stdout and points file descriptor 1 at stderr, so `print`, C libraries (CUDA, a
   speech engine) and child processes all write to the log. Import and load such libraries in `setup`, not at the top
