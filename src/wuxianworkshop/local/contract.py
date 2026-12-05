@@ -10,12 +10,14 @@ keeps an extension from loading.
                literal value of another type, or a word its enumeration does not have ("resume" for "go|pause|stop").
                Where the table is not whole (the game is not online), what could not be checked is said in one
                warning, never reported as missing
-    polls      a loop that calls the game and sleeps less than POLL_UNDER seconds a round, both written in the loop
-               itself (a function it calls is not followed): each call takes one of the game's mailbox slots (MAILBOX
-               a game process), so the game half should Emit and the extension hear
+    polls      a loop that calls the game and sleeps less than POLL_UNDER seconds a round: the sleep written in the
+               loop, the call there or in a function of the file it calls directly (one level): each call takes one
+               of the game's mailbox slots (MAILBOX a game process), so the game half should Emit and the extension
+               hear
     hears      bus:<x>.<topic> (the description's hears [{entry, when?}] when it has them, and the @ext.on("...") of
                the sources) for a topic the game's extension x does not declare
-    commands   an argument of the extension's own Lua named like a command (ENUM_NAMES) declared as a bare "string"
+    commands   an argument named like a command (ENUM_NAMES) declared as a bare "string": in the extension's own Lua
+               where it is declared, in the game's table at the first call of the capability
 
 changed() tells extension_load what changed since the extension was last loaded (or registered): its files by their
 SHA-256 (as a package takes them: pack.kept) and its capabilities by kind, doc and args. What it compares with is kept
@@ -81,7 +83,7 @@ def game_known(manifest):
         if not isinstance(ext, dict) or not isinstance(ext.get("id"), str):
             continue
         caps = {c["id"]: dict(kind=c.get("kind"), args=c.get("args") if c.get("args") is not None else {},
-                              proposes=bool(c.get("proposes")))
+                              proposes=bool(c.get("proposes")), doc=c.get("doc"))
                 for c in ext.get("capabilities") or [] if isinstance(c, dict) and isinstance(c.get("id"), str)}
         topics = {v["topic"] for v in ext.get("events") or []
                   if isinstance(v, dict) and isinstance(v.get("topic"), str)}
@@ -255,18 +257,32 @@ def lua_known(folder, addons):
     return out, decls
 
 
+def commandlike(aname, spec):
+    """whether an argument is named like a command (ENUM_NAMES, or one of them after _) and declared a bare string"""
+    low = aname.lower() if isinstance(aname, str) else ""
+    return spec in ("string", "string?") and (low in ENUM_NAMES or low.endswith(tuple("_" + n for n in ENUM_NAMES)))
+
+
+def doc_words(doc, aname):
+    """the words a capability's doc gives an argument ({cmd: stop|pause|resume}), else any a|b|c it has; []"""
+    doc = doc if isinstance(doc, str) else ""
+    words = r"([A-Za-z_][\w-]*(?:\s*\|\s*[A-Za-z_][\w-]*)+)"
+    m = re.search(rf"\b{re.escape(aname)}\b[\"']?\s*[:=]\s*[\"']?{words}", doc) or re.search(words, doc)
+    return [w.strip() for w in m.group(1).split("|")] if m else []
+
+
 def enum_problems(decls):
     """the args of the extension's own Lua named like a command and declared as a bare string"""
     out = []
     for at, cap, aname, spec in decls:
-        low = aname.lower()
-        if spec in ("string", "string?") and (low in ENUM_NAMES or low.endswith(tuple("_" + n for n in ENUM_NAMES))):
+        if commandlike(aname, spec):
             out.append(problem(
                 "warning", f"{at}: {cap} args.{aname}",
                 f"{aname} is declared as a bare \"string\": any word passes, also one the code does not handle, and "
                 f"the call then does nothing",
                 f"write the words it takes as an enumeration ({aname} = \"go|pause|stop"
-                f"{'?' if spec.endswith('?') else ''}\"): WuxianKit refuses any other word at the call, and extension_check sees a wrong one in the code"))
+                f"{'?' if spec.endswith('?') else ''}\"): WuxianKit refuses any other word at the call, and "
+                f"extension_check sees a wrong one in the code"))
     return out
 
 
@@ -413,9 +429,10 @@ def sleep_of(node, src):
 
 # --- the checks ------------------------------------------------------------------------------------------------------
 
-def call_problems(src, node, cap, args, table):
+def call_problems(src, node, cap, args, table, game=None):
     """what is wrong with one call whose capability was found: its kind, and its literal arguments against the
-    declaration ({kind, args})"""
+    declaration ({kind, args, doc?}). game: for a capability of the game's table, the set of those whose command-like
+    bare-string arguments were said already (each is said once, at its first call)"""
     out, at = [], f"{src.at(node)}: {cap}"
     kind = "do" if table.get("proposes") else table.get("kind")
     if kind in ("say", "do"):
@@ -426,6 +443,19 @@ def call_problems(src, node, cap, args, table):
     specs = arg_specs(table.get("args"))
     if specs is None:
         return out
+    if game is not None and cap not in game:                # the game's table: a command it takes any word for
+        game.add(cap)
+        for aname, spec in sorted(specs.items()):
+            if commandlike(aname, spec["text"]):
+                words = doc_words(table.get("doc"), aname)
+                named = f" (its doc names {', '.join(words)})" if words else ""
+                out.append(problem(
+                    "warning", f"{src.at(node)}: {cap} args.{aname}",
+                    f"{cap}: {aname} is a bare \"string\" in the game's table: it takes any word, and a word the code "
+                    f"does not handle silently does nothing{named}",
+                    f"pass only a word {cap} handles; its author should declare {aname} as an enumeration "
+                    f"(\"{'|'.join(words) or 'go|pause|stop'}{'?' if spec['optional'] else ''}\"), then WuxianKit "
+                    f"refuses any other at the call"))
     if args is None:
         given, whole = {}, True
     elif isinstance(args, ast.Dict):
@@ -497,6 +527,7 @@ def problems(m, described=None, *, kit=None, online=False, entries=()):
         except (OSError, SyntaxError, ValueError, RecursionError):
             continue                                        # (a syntax error: its start says so)
     unchecked = {}                                          # why -> [cap]
+    bare = set()                                            # the game's capabilities whose bare commands were said
     for src in sources:
         for node, cap, args in src.calls:
             if cap is None:
@@ -519,7 +550,7 @@ def problems(m, described=None, *, kit=None, online=False, entries=()):
                 why = None if online and isinstance(kit, dict) else OFFLINE if not online else NO_TABLE
             table = (found.caps or {}).get(cap) if found is not None else None
             if table is not None:
-                out += call_problems(src, node, cap, args, table)
+                out += call_problems(src, node, cap, args, table, bare if found.where == "game" else None)
             elif why is not None:
                 unchecked.setdefault(why, []).append(cap)
             else:
@@ -559,37 +590,85 @@ def missing(src, node, cap, x, found):
                    "call one it has, or declare this one there")
 
 
+def game_calls(src, nodes, local_ids):
+    """the capabilities of the game (not of this extension, not of a local one) the calls among these nodes name"""
+    calls = {id(n): cap for n, cap, _ in src.calls if cap}
+    return [calls[id(n)] for n in nodes if isinstance(n, ast.Call) and id(n) in calls
+            and calls[id(n)].split(".", 1)[0] not in local_ids]
+
+
+def scopes(tree):
+    """{id(loop): (its class or None, the functions it is in)}: where each loop is written"""
+    out = {}
+
+    def visit(node, cls, funcs):
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, ast.ClassDef):
+                visit(child, child, funcs)
+            elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                visit(child, cls, funcs + [child])
+            else:
+                if isinstance(child, (ast.While, ast.For, ast.AsyncFor)):
+                    out[id(child)] = (cls, funcs)
+                visit(child, cls, funcs)
+    visit(tree, None, [])
+    return out
+
+
+def called_function(node, module, cls):
+    """the function a call in a loop calls, when it is one of the same file's module-level functions (name()) or a
+    method of the loop's own class (self.name()); else None"""
+    if isinstance(node.func, ast.Name):
+        return module.get(node.func.id)
+    if isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name) and node.func.value.id == "self" \
+            and cls is not None:
+        return next((f for f in cls.body if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef))
+                     and f.name == node.func.attr), None)
+    return None
+
+
 def poll_problems(src, local_ids):
-    """the loops that call the game and sleep less than POLL_UNDER seconds a round, as written in the loop itself"""
+    """the loops that call the game and sleep less than POLL_UNDER seconds a round: the calls written in the loop, and
+    those of a function it calls directly (one of the file's module-level functions, or a method of its class through
+    self.), one level deep; the sleep written in the loop itself"""
+    module = {f.name: f for f in src.tree.body if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    where = scopes(src.tree)
     found = []
     for loop in ast.walk(src.tree):
         if not isinstance(loop, (ast.While, ast.For, ast.AsyncFor)):
             continue
-        calls, naps = [], []
-        for node in lexical(loop.body):
+        cls, around = where.get(id(loop), (None, []))
+        nodes = list(lexical(loop.body))
+        direct, via, naps = game_calls(src, nodes, local_ids), [], []
+        for node in nodes:
             if not isinstance(node, ast.Call):
                 continue
-            hit = next(((n, cap) for n, cap, _ in src.calls if n is node and cap), None)
-            if hit is not None and hit[1].split(".", 1)[0] not in local_ids:
-                calls.append(hit)
+            fn = called_function(node, module, cls)
+            if fn is not None and fn not in around:         # (not the function the loop is in: one level only)
+                caps = game_calls(src, list(lexical(fn.body)), local_ids)
+                if caps:
+                    via.append((fn.name, node.lineno, caps))
             seconds = sleep_of(node, src)
             if seconds is not None and 0 <= seconds < POLL_UNDER:
                 naps.append((node, seconds))
-        if calls and naps:
-            found.append((loop, calls, naps))
+        if (direct or via) and naps:
+            found.append((loop, direct, via, naps))
     inner = {id(loop) for loop, *_ in found}
     out = []
-    for loop, calls, naps in found:
+    for loop, direct, via, naps in found:
         if any(id(n) in inner for n in ast.walk(loop) if n is not loop):
             continue                                        # a loop inside it says it already
-        caps = sorted({cap for _, cap in calls})
+        said = [f"{', '.join(sorted(set(direct)))} in the game"] if direct else []
+        said += [f"{name}() (line {line}), which calls {', '.join(sorted(set(caps)))} in the game"
+                 for name, line, caps in via]
+        caps = sorted(set(direct) | {c for *_, cs in via for c in cs})
         seconds = min(s for _, s in naps)
-        per_round = len(calls)
+        per_round = len(direct) + sum(len(cs) for *_, cs in via)
         minutes = MAILBOX * seconds / per_round / 60
         target = caps[0].split(".", 1)[0]
         out.append(problem(
             "warning", f"{src.at(loop)}: poll",
-            f"this loop calls {', '.join(caps)} in the game and sleeps {seconds:g} s a round (line "
+            f"this loop calls {'; and '.join(said)}, and sleeps {seconds:g} s a round (line "
             f"{min(n.lineno for n, _ in naps)}): each call to the game takes one mailbox slot, a game process has "
             f"{MAILBOX}, so at this pace they are gone in about {max(1, round(minutes))} minutes or a little more "
             f"(mailbox_full: a poll every 0.3 s lasts some 20 to 43 minutes)",

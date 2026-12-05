@@ -280,8 +280,6 @@ class Polls(Folder):
             "unknown": "def run(t):\n    while True:\n        ext.call('path.state')\n        time.sleep(t)\n",
             "a function only defined there": "def run():\n    while True:\n        def tick():\n"
                                               "            ext.call('path.state')\n        time.sleep(0.1)\n",
-            "a call in a function it calls": "def read():\n    return ext.call('path.state')\n\n\ndef run():\n"
-                                             "    while True:\n        read()\n        time.sleep(0.1)\n",
             "itself": "def run():\n    while True:\n        ext.call('pmini.state')\n        time.sleep(0.1)\n",
             "a local extension": "def run():\n    while True:\n        ext.call('voice.say')\n"
                                  "        time.sleep(0.1)\n",
@@ -291,6 +289,47 @@ class Polls(Folder):
         for name, body in cases.items():
             with self.subTest(name):
                 self.assertEqual(self.polls(body, entries), [])
+
+    def test_through_a_function_it_calls(self):
+        # pathdrive's way: the call is in a helper, the loop calls the helper and sleeps
+        found = self.polls("def _state():\n    try:\n        return ext.call('path.state', timeout=4) or {}\n"
+                           "    except Exception:\n        return None\n\n\n"
+                           "def _loop():\n    while True:\n        st = _state()\n        if st is None:\n"
+                           "            time.sleep(1.0)\n            continue\n"
+                           "        time.sleep(0.3 if st.get('phase') == 'driving' else 1.5)\n")
+        self.assertEqual(len(found), 1, found)
+        self.assertEqual(found[0]["where"], "main.py:19: poll")
+        self.assertIn("this loop calls _state() (line 20), which calls path.state in the game, and sleeps 0.3 s a "
+                      "round (line 22)", found[0]["message"])
+        self.assertIn('@ext.on("bus:path.<topic>")', found[0]["hint"])
+
+    def test_through_a_method_and_directly(self):
+        found = self.polls("class Driver:\n    def read(self):\n        return ext.call('path.state')\n\n"
+                           "    def run(self):\n        while True:\n            self.read()\n"
+                           "            ext.call('path.delta')\n            stop.wait(0.5)\n")
+        self.assertEqual(len(found), 1, found)
+        self.assertIn("this loop calls path.delta in the game; and read() (line 17), which calls path.state in the "
+                      "game, and sleeps 0.5 s", found[0]["message"])
+        self.assertIn("about 17 minutes", found[0]["message"])           # two calls a round
+
+    def test_one_level_only(self):
+        cases = {
+            "two levels": "def a():\n    return ext.call('path.state')\n\n\ndef b():\n    return a()\n\n\n"
+                          "def run():\n    while True:\n        b()\n        time.sleep(0.1)\n",
+            "the function it is in": "def run():\n    ext.call('path.state')\n    while True:\n        run()\n"
+                                     "        time.sleep(0.1)\n",
+            "a local extension's": "def say():\n    ext.call('voice.say')\n\n\ndef run():\n    while True:\n"
+                                   "        say()\n        time.sleep(0.1)\n",
+            "a method of another class": "class A:\n    def read(self):\n        return ext.call('path.state')\n\n\n"
+                                         "class B:\n    def read(self):\n        return 1\n\n"
+                                         "    def run(self):\n        while True:\n            self.read()\n"
+                                         "            time.sleep(0.1)\n",
+            "slow": "def read():\n    return ext.call('path.state')\n\n\ndef run():\n    while True:\n"
+                    "        read()\n        time.sleep(5)\n",
+        }
+        for name, body in cases.items():
+            with self.subTest(name):
+                self.assertEqual(self.polls(body, [dict(id="voice", described=None)]), [])
 
     def test_a_nested_loop_says_it_once(self):
         found = self.polls("def run():\n    while True:\n        for i in range(3):\n"
@@ -355,11 +394,38 @@ class EnumWarning(Folder):
         self.assertIn('write the words it takes as an enumeration (cmd = "go|pause|stop")', found[0]["hint"])
         self.assertIn('(move_mode = "go|pause|stop?")', found[1]["hint"])
 
-    def test_the_games_own_table_is_not_judged(self):
-        self.write("main.py", 'from wuxiankit import Extension\next = Extension()\next.call("path.cmd", '
-                              '{"cmd": "resume"})\n')
-        table = kit(("path", {"cmd": {"cmd": "string"}}))
-        self.assertEqual(CT.problems(self.manifest(), kit=table, online=True), [])
+    def test_the_games_table_at_the_call(self):
+        self.write("main.py", 'from wuxiankit import Extension\next = Extension()\n'
+                              'ext.call("path.cmd", {"cmd": "resume"})\n'
+                              'ext.call("path.cmd", {"cmd": "pause"})\n'
+                              'ext.call("path.mode", {"mode": "x"})\n'
+                              'ext.call("path.load", {"name": "x"})\n'
+                              'ext.call("path.pick", {"op": "a"})\n')
+        table = kit(("path", {"cmd": {"cmd": "string"}, "mode": {"mode": "string?"}, "load": {"name": "string"},
+                              "pick": {"op": "a|b"}}))
+        rows = table["extensions"][0]["capabilities"]
+        rows[0]["doc"] = "Sends a control command to the in-game driver: {cmd: stop|pause|resume}. At once."
+        rows[1]["doc"] = "Sets how it moves: walk|run."
+        found = CT.problems(self.manifest(), kit=table, online=True)
+        self.assertEqual([p["where"] for p in found],
+                         ["main.py:3: path.cmd args.cmd", "main.py:5: path.mode args.mode"])
+        self.assertEqual(found[0]["message"], 'path.cmd: cmd is a bare "string" in the game\'s table: it takes any '
+                                              'word, and a word the code does not handle silently does nothing (its '
+                                              'doc names stop, pause, resume)')
+        self.assertIn('its author should declare cmd as an enumeration ("stop|pause|resume")', found[0]["hint"])
+        self.assertIn("(its doc names walk, run)", found[1]["message"])
+        self.assertIn('("walk|run?")', found[1]["hint"])
+        rows[0]["doc"] = "Sends a command."
+        found = CT.problems(self.manifest(), kit=table, online=True)
+        self.assertTrue(found[0]["message"].endswith("silently does nothing"), found[0])
+        self.assertIn('("go|pause|stop")', found[0]["hint"])
+
+    def test_doc_words(self):
+        self.assertEqual(CT.doc_words('{"cmd": "a|b"} and x|y', "cmd"), ["a", "b"])
+        self.assertEqual(CT.doc_words("mode = fast | slow", "mode"), ["fast", "slow"])
+        self.assertEqual(CT.doc_words("one of x|y", "cmd"), ["x", "y"])
+        self.assertEqual(CT.doc_words("nothing here", "cmd"), [])
+        self.assertEqual(CT.doc_words(None, "cmd"), [])
 
     def test_lua_read(self):
         self.write("addons/A/A.lua", '--[[ ext:See("commented", {}) ]]\nlocal L = {}\n'
