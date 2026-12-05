@@ -97,7 +97,8 @@ class StartedToHear(unittest.TestCase):
 
 
 class Planned(unittest.TestCase):
-    """plan_hears: the union as the temporary apps hear it, merged by prefix and shared out over one app's limit"""
+    """plan_hears: the union as the temporary apps hear it, merged (bus by prefix, game kinds into their topic) and
+    shared out over one app's limit, the entries of a source other than bus always in one share"""
 
     def test_within_the_limit_as_it_is(self):
         self.assertEqual(R.plan_hears([]), [])
@@ -105,36 +106,109 @@ class Planned(unittest.TestCase):
                          [["bus:path.arrived", "game:quest"]])
         self.assertEqual(R.plan_hears([f"bus:path.n{i}" for i in range(16)]), [sorted(f"bus:path.n{i}"
                                                                                      for i in range(16))])
+        kinds = ["game:kill", "game:danger", "game:combat.start"]      # within: not merged at all
+        self.assertEqual(R.plan_hears(kinds), [sorted(kinds)])
 
-    def test_merged_by_prefix(self):
-        union = ["bus:path.arrived", "bus:path.manual", "bus:path", "bus:route.step", "game:combat.start",
-                 "game:combat.end", "game:combat", "chat:guild", "chat:*", "game:x.y.*", "game:x.y.z"]
-        self.assertEqual(R.plan_hears(union, most=8), [sorted(["bus:path", "bus:path.*", "bus:route.step", "chat:*",
-                                                               "game:combat", "game:combat.*", "game:x.*"])])
+    def test_merged_bus_by_prefix_game_kinds_into_their_topic(self):
+        union = ["bus:path.arrived", "bus:path.manual", "bus:path", "bus:route.step",
+                 "game:kill", "game:danger", "game:target", "game:spell.big",      # combat's kinds: game:combat
+                 "game:spell.new", "game:xp",                                    # growth's, not spell.* nor combat
+                 "game:quest", "game:quest.turnin",                              # the topic covers its kind
+                 "game:aura.gift",                                               # alone: as it is
+                 "chat:guild", "chat:*", "ui:hover"]
+        shares = R.plan_hears(union, most=8)
+        self.assertEqual(sorted(e for s in shares for e in s),
+                         sorted(["bus:path", "bus:path.*", "bus:route.step", "chat:*", "game:aura.gift", "game:combat",
+                                 "game:growth", "game:quest", "ui:hover"]))
+        game = {"game:aura.gift", "game:combat", "game:growth", "game:quest"}
+        self.assertTrue(any(game <= set(s) for s in shares))
+        for share in shares:
+            self.assertNotIn("game:combat.*", share)
+            self.assertFalse(any(e.startswith("game:") and e.endswith(".*") for e in share))
 
-    def test_shared_out_each_prefix_in_one_share(self):
-        union = [f"game:t{n:02}" for n in range(20)] + ["bus:path.a", "bus:path.b", "bus:path"]
-        shares = R.plan_hears(union)                         # 16 an app: 22 after the merge
-        self.assertEqual([len(s) for s in shares], [16, 6])
-        self.assertEqual(sorted(e for s in shares for e in s), sorted(["bus:path", "bus:path.*"] + union[:20]))
-        self.assertTrue(any({"bus:path", "bus:path.*"} <= set(s) for s in shares))
-        packed = R.plan_hears([f"game:t{n:02}" for n in range(15)] + ["bus:path", "bus:path.a", "bus:path.b"])
-        self.assertEqual(packed[0][:2], ["bus:path", "bus:path.*"])   # the pair kept together, not split at 16
-        self.assertEqual([len(s) for s in packed], [16, 1])
+    def test_unknown_kinds_are_not_merged(self):
+        union = [f"bus:t{n:02}" for n in range(15)] + ["game:combat.begin", "game:combat.start"]
+        shares = R.plan_hears(union)
+        game = [s for s in shares if any(e.startswith("game:") for e in s)]
+        self.assertEqual(len(game), 1)
+        self.assertEqual([e for e in game[0] if e.startswith("game:")], ["game:combat.begin", "game:combat.start"])
+
+    def test_shared_out_a_source_in_one_share(self):
+        union = [f"bus:t{n:02}" for n in range(20)] + ["game:quest", "game:kill", "game:zone", "chat:guild",
+                                                       "chat:party", "bus:path.a", "bus:path.b", "bus:path"]
+        shares = R.plan_hears(union)
+        self.assertEqual(sorted(len(s) for s in shares), [11, 16])
+        self.assertEqual(sorted(e for s in shares for e in s), sorted(union[:20] + union[20:25] +
+                                                                      ["bus:path", "bus:path.*"]))
+        for whole in ({"game:quest", "game:kill", "game:zone"}, {"chat:guild", "chat:party"},
+                      {"bus:path", "bus:path.*"}):
+            self.assertEqual(sum(1 for s in shares if whole & set(s)), 1, whole)
+            self.assertTrue(any(whole <= set(s) for s in shares), whole)
+
+    def test_a_source_over_the_limit_is_all_of_it(self):
+        union = [f"bus:t{n:02}" for n in range(10)] + [f"vx:w{n:02}" for n in range(17)]
+        shares = R.plan_hears(union)
+        self.assertIn(["vx:*"], [[e for e in s if e.startswith("vx:")] for s in shares])
 
     def test_what_does_not_fit_is_an_error(self):
-        union = [f"game:t{n}" for n in range(65)]
+        union = [f"bus:t{n}" for n in range(65)]
         with self.assertRaises(R.ReactionError) as caught:
             R.plan_hears(union, most=16, apps=4)
         self.assertIn("hear fewer", str(caught.exception))
         self.assertEqual(len(R.plan_hears(union[:64], most=16, apps=4)), 4)
 
     def test_every_item_heard_once(self):
-        union = [f"game:t{n:02}" for n in range(20)] + ["game:combat", "game:combat.start", "game:combat.end"]
+        union = [f"bus:t{n:02}" for n in range(20)] + ["game:combat", "game:combat.start", "game:combat.end",
+                                                       "game:quest.turnin"]
         shares = R.plan_hears(union)
-        item = {"source": "game", "topic": "combat", "kind": "combat.start"}
-        hit = [s for s in shares if any(R.matches(R.split(e)[1], "game", item) for e in s)]
-        self.assertEqual(len(hit), 1)
+        for item in ({"source": "game", "topic": "combat", "kind": "combat.start"},
+                     {"source": "game", "topic": "quest", "kind": "quest.turnin"}):
+            hit = [s for s in shares if any(R.matches(R.split(e)[1], "game", item) for e in s)]
+            self.assertEqual(len(hit), 1)
+
+
+CATALOG = {"game": ["combat", "aura", "growth", "quest", "travel", "guild"], "bus": None,
+           "chat": ["*", "guild", "party"], "route": ["step", "progress", "arrive", "done"], "vx": None}
+
+
+class Refused(unittest.TestCase):
+    """entry_refused: what WuxianKit's manifest (catalog_of) and the bus's rules say the game refuses"""
+
+    def test_the_catalog_of_a_manifest(self):
+        manifest = {"extensions": [
+            {"id": "game", "state": "on", "sources": [{"name": "game", "values": ["combat", "quest"]}]},
+            {"id": "kit", "state": "on", "sources": [{"name": "bus"}]},
+            {"id": "voice", "state": "off", "sources": [{"name": "voice", "values": ["said"]}]}]}
+        self.assertEqual(R.catalog_of(manifest), {"game": ["combat", "quest"], "bus": None})
+        for none in (None, {}, {"extensions": []}, {"extensions": "x"}):
+            self.assertIsNone(R.catalog_of(none))
+
+    def test_refused(self):
+        for entry, part in (("game:combat.begin", "a topic"), ("game:spell", "a topic"), ("voice:said", "no source"),
+                            ("chat:yell", "guild, party"), ("route:arrived", "step"),
+                            ("bus:kit.app", "kit.*"), ("bus:app.x", "kit.*"), ("bus:*", "not *")):
+            why = R.entry_refused(entry, CATALOG)
+            self.assertIsNotNone(why, entry)
+            self.assertIn(part, why)
+
+    def test_taken(self):
+        for entry in ("game:combat", "game:kill", "game:spell.new", "game:*", "chat:guild", "chat:*", "route:*",
+                      "route:step", "bus:path.arrived", "bus:path.*", "vx:anything"):
+            self.assertIsNone(R.entry_refused(entry, CATALOG), entry)
+
+    def test_no_catalog_only_the_bus_rules(self):
+        self.assertIsNone(R.entry_refused("game:combat.begin", None))
+        self.assertIsNone(R.entry_refused("voice:said", None))
+        self.assertIn("kit.*", R.entry_refused("bus:kit.app", None))
+
+    def test_the_description_and_a_reaction_refuse_the_bus_own(self):
+        desc, problems = described([{"entry": "bus:kit.app"}, {"entry": "bus:path.arrived"}])
+        self.assertEqual([(p["level"], p["where"]) for p in problems], [("error", "initialize: hears[0]")])
+        self.assertIn("kit.*", problems[0]["message"])
+        engine = R.Reactions(lambda *a: None, lambda e: None, lambda cap: "keep")
+        with self.assertRaises(R.ReactionError):
+            asyncio.run(engine.set({"hear": "bus:app.demo", "call": "a.b"}))
+        self.assertTrue(asyncio.run(engine.set({"hear": "bus:demo.ping", "call": "a.b"})))
 
 
 class Fake:
@@ -223,10 +297,57 @@ class Listeners(unittest.IsolatedAsyncioTestCase):
         f = Fake({"hx": [{"entry": "bus:path.arrived"}], "pd": [{"entry": "voice:said"}]})
         f.refuse = "no source bus:path"
         await f.r.refresh()
-        self.assertEqual(f.told, [("hx", "the game does not hear bus:path.arrived now: no source bus:path")])
+        self.assertEqual(f.told, [("hx", "the game does not hear bus:path.arrived (the game refused hx's hears: no "
+                                         "source bus:path)")])
+        self.assertEqual(f.r.refused(), {"hx": [{"entry": "bus:path.arrived",
+                                                 "why": "the game refused hx's hears: no source bus:path"}]})
         f.refuse = None
-        await f.r.refresh()                                                  # tried again: heard now
+        await f.r.refresh()                                                  # as it was: not asked again
+        self.assertEqual(f.hears, [])
+        await f.r.hear_again()                                               # a reload: asked again, heard now
         self.assertEqual(f.hears, [["bus:path.arrived"]])
+        self.assertEqual(f.r.refused(), {})
+
+    async def test_hear_again_waits_for_a_change_in_flight(self):
+        told, gate = [], asyncio.Event()
+
+        async def hear(entries):
+            told.append(list(entries))
+            if entries == ["bus:new"]:
+                await gate.wait()                # the change is in the game's hands
+
+        listening = {"pd": [{"entry": "bus:old"}]}
+        r = R.Reactions(lambda *a: None, hear, {}.get, listeners=lambda: listening)
+        await r.refresh()
+        listening["pd"] = [{"entry": "bus:new"}]
+        change = asyncio.ensure_future(r.refresh())
+        await asyncio.sleep(0)
+        again = asyncio.ensure_future(r.hear_again())   # an app expired meanwhile
+        await asyncio.sleep(0.01)
+        self.assertEqual(told, [["bus:old"], ["bus:new"]])   # not the old union in between
+        gate.set()
+        await asyncio.gather(change, again)
+        self.assertEqual(told, [["bus:old"], ["bus:new"], ["bus:new"]])
+
+    async def test_the_catalog_leaves_out_and_tells(self):
+        refused, told, hears = {}, [], []
+        catalog = {"game": ["combat", "quest"], "bus": None}
+        listening = {"pd": [{"entry": "game:combat.begin"}, {"entry": "bus:path.arrived"}],
+                     "ok": [{"entry": "game:kill"}]}
+        r = R.Reactions(lambda *a: None, hears.append, {"a.b": "keep"}.get, listeners=lambda: listening,
+                        catalog=lambda: catalog, refused=lambda eid, lost: refused.__setitem__(eid, lost),
+                        tell=lambda eid, text: told.append((eid, text)))
+        row = await r.set({"hear": "game:combat.begin", "call": "a.b"})
+        self.assertIn("not heard: game:combat.begin", row["error"])
+        self.assertEqual(hears[-1], ["bus:path.arrived", "game:kill"])
+        self.assertEqual(list(refused), ["pd"])
+        self.assertEqual([x["entry"] for x in refused["pd"]], ["game:combat.begin"])
+        self.assertEqual([eid for eid, _ in told], ["pd"])
+        await r.refresh()                                     # the same: told once
+        self.assertEqual(len(told), 1)
+        del listening["pd"]
+        await r.refresh()
+        self.assertEqual(refused["pd"], [])                   # gone with it
 
     async def test_without_listeners(self):
         r = R.Reactions(lambda *a: None, lambda e: None, {}.get)

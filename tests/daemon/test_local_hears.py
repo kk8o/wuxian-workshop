@@ -3,9 +3,10 @@ test_local_api's Kit, tests/local/fixture_ext.py as the extension, its hears giv
 reactions' temporary app only while the process runs, the items that app hears and the items of a source on this
 computer go to the process as heard {entry, item}, nothing after it stopped, its row's hears and heard, and the
 reactions' app opened again when its 12 hours expired."""
+import json
 import unittest
 
-from tests.daemon.test_local_api import LocalDaemon
+from tests.daemon.test_local_api import SOURCES_MANIFEST, LocalDaemon
 from tests.local.util import until
 
 HEARS = [{"entry": "bus:path.arrived"}, {"entry": "hx:said", "when": {"data.text": "hi"}}]
@@ -14,11 +15,11 @@ HEARS = [{"entry": "bus:path.arrived"}, {"entry": "hx:said", "when": {"data.text
 class Hears(LocalDaemon, unittest.TestCase):
     LETTER = "Hear"
 
-    def heard(self):
-        return self.ok("POST", "/api/local/call", {"cap": "hx.heard"})["result"]
+    def heard(self, eid="hx"):
+        return self.ok("POST", "/api/local/call", {"cap": f"{eid}.heard"})["result"]
 
-    def row(self):
-        return next(r for r in self.ok("GET", "/api/local")["extensions"] if r["id"] == "hx")
+    def row(self, eid="hx"):
+        return next(r for r in self.ok("GET", "/api/local")["extensions"] if r["id"] == eid)
 
     def hearing(self):
         opened = self.kit.asked("kit.app.open")
@@ -72,46 +73,111 @@ class Hears(LocalDaemon, unittest.TestCase):
     def reaction_errors(self):
         return [r.get("error") for r in self.ok("GET", "/api/reactions")["reactions"]]
 
-    def test_over_one_apps_limit_merged_by_prefix(self):
+    def test_over_one_apps_limit_merged(self):
         hears = [{"entry": f"bus:path.{w}"} for w in ("arrived", "manual", "stuck")] + \
-                [{"entry": f"game:t{n}"} for n in range(1, 14)]                           # 16, with a reaction 17
+                [{"entry": "game:kill"}, {"entry": "game:danger"}] + \
+                [{"entry": f"bus:t{n}"} for n in range(1, 12)]                            # 16, with a reaction 17
         self.ok("POST", "/api/reactions/set", {"hear": "game:quest", "call": "sense.bags"})
         self.add("hx", hears=hears)
         self.ok("POST", "/api/local/call", {"cap": "hx.echo", "args": {"text": ""}})
-        merged = sorted(["bus:path.*", "game:quest"] + [f"game:t{n}" for n in range(1, 14)])
+        merged = sorted(["bus:path.*", "game:combat", "game:quest"] + [f"bus:t{n}" for n in range(1, 12)])
         self.assertTrue(until(lambda: self.opened().get("reactions") == merged), self.kit.calls)
         self.assertEqual(list(self.opened()), ["reactions"])
         self.assertEqual(self.reaction_errors(), [None])                                  # nothing refused
+        self.assertNotIn("hears_refused", self.row())
         manual = {"id": 3, "source": "bus", "topic": "path.manual", "data": {}, "time": 1}
+        kill = {"id": 4, "source": "game", "topic": "combat", "kind": "kill", "data": {}, "time": 1}
         self.items({"id": 2, "source": "bus", "topic": "path.other", "data": {}, "time": 1}, manual,
-                   {"id": 4, "source": "game", "topic": "t13", "kind": "t13.start", "data": {}, "time": 1})
+                   {"id": 5, "source": "game", "topic": "combat", "kind": "death", "data": {}, "time": 1}, kill)
         self.assertTrue(until(lambda: len(self.heard()) == 2))
-        self.assertEqual([h["entry"] for h in self.heard()], ["bus:path.manual", "game:t13"])   # not path.other
+        self.assertEqual([h["entry"] for h in self.heard()], ["bus:path.manual", "game:kill"])   # not the others
 
     def test_over_one_apps_limit_shared_out(self):
-        hears = [{"entry": f"game:z{n}"} for n in range(1, 17)]                          # 16, with two reactions 18
+        hears = [{"entry": f"bus:z{n}"} for n in range(1, 17)]                           # 16, with two reactions 18
         for t in ("a", "b"):
-            self.ok("POST", "/api/reactions/set", {"hear": f"game:{t}", "call": "sense.bags"})
+            self.ok("POST", "/api/reactions/set", {"hear": f"bus:{t}", "call": "sense.bags"})
         self.add("hx", hears=hears)
         self.ok("POST", "/api/local/call", {"cap": "hx.echo", "args": {"text": ""}})
         self.assertTrue(until(lambda: len(self.opened()) == 2), self.kit.calls)
         shares = self.opened()
-        everything = sorted(["game:a", "game:b"] + [h["entry"] for h in hears])
+        everything = sorted(["bus:a", "bus:b"] + [h["entry"] for h in hears])
         self.assertEqual(sorted(shares["reactions"] + shares["reactions_2"]), everything)
-        self.assertEqual((len(shares["reactions"]), shares["reactions_2"]), (16, ["game:z8", "game:z9"]))
+        self.assertEqual((len(shares["reactions"]), shares["reactions_2"]), (16, ["bus:z8", "bus:z9"]))
         self.assertEqual(self.reaction_errors(), [None, None])                            # nothing refused
-        z9 = {"id": 5, "source": "game", "topic": "z9", "kind": "z9.start", "data": {}, "time": 1}
+        z9 = {"id": 5, "source": "bus", "topic": "z9", "data": {}, "time": 1}
         self.kit.emit("app.reactions_2", {"app": "reactions_2", "reason": "item", "items": [z9]})
-        z1 = {"id": 6, "source": "game", "topic": "z1", "kind": "z1.start", "data": {}, "time": 1}
-        self.items(z1)
+        self.items({"id": 6, "source": "bus", "topic": "z1", "data": {}, "time": 1})
         self.assertTrue(until(lambda: len(self.heard()) == 2))
-        self.assertEqual(sorted(h["entry"] for h in self.heard()), ["game:z1", "game:z9"])
+        self.assertEqual(sorted(h["entry"] for h in self.heard()), ["bus:z1", "bus:z9"])
+
+        self.kit.calls.clear()                   # both expire at once: each opened again once
+        self.kit.emit("kit.app", {"app": "reactions", "on": False, "why": "expired"})
+        self.kit.emit("kit.app", {"app": "reactions_2", "on": False, "why": "expired"})
+        self.assertTrue(until(lambda: sorted(self.kit.temps) == ["reactions", "reactions_2"]
+                              and len(self.kit.asked("kit.app.open")) == 2), self.kit.calls)
+        self.ok("GET", "/api/local")
+        self.assertEqual(sorted(a["app"] for a in self.kit.asked("kit.app.open")), ["reactions", "reactions_2"])
 
         self.kit.calls.clear()
         self.ok("POST", "/api/local/stop", {"id": "hx"})                                  # the reactions' two are left
         self.assertTrue(until(lambda: self.kit.asked("kit.app.stop") and self.opened()), self.kit.calls)
         self.assertEqual(self.kit.asked("kit.app.stop"), [{"app": "reactions_2"}])
-        self.assertEqual(self.opened(), {"reactions": ["game:a", "game:b"]})
+        self.assertEqual(self.opened(), {"reactions": ["bus:a", "bus:b"]})
+
+    def test_what_the_catalog_says_the_game_refuses_stays_out(self):
+        self.svc.kitside.kit_manifest_known = lambda: SOURCES_MANIFEST
+        self.ok("POST", "/api/reactions/set", {"hear": "game:quest", "call": "sense.bags"})
+        self.add("hx", hears=[{"entry": "bus:path.arrived"}, {"entry": "game:combat.begin"},
+                              {"entry": "voice:said"}])                               # a typo; no extension voice
+        self.ok("POST", "/api/local/call", {"cap": "hx.echo", "args": {"text": ""}})
+        self.assertTrue(until(lambda: self.hearing() == ["bus:path.arrived", "game:quest"]), self.kit.calls)
+        self.assertTrue(until(lambda: "hears_refused" in self.row()))
+        refused = self.row()["hears_refused"]
+        self.assertEqual([r["entry"] for r in refused], ["game:combat.begin", "voice:said"])
+        self.assertIn("a topic", refused[0]["why"])
+        self.assertIn("no source voice", refused[1]["why"])
+        self.assertEqual(self.reaction_errors(), [None])                                  # the reaction hears on
+        self.assertFalse(any(c[0] == "kit.app.open" and "game:combat.begin" in c[1]["temp"]["hear"]
+                             for c in self.kit.calls if c[0] == "kit.app.open"))       # never sent
+        logs = self.ok("GET", "/api/local/logs?id=hx")
+        self.assertIn("the game does not hear game:combat.begin", json.dumps(logs, ensure_ascii=False))
+        self.ok("POST", "/api/local/stop", {"id": "hx"})
+        self.assertTrue(until(lambda: "hears_refused" not in self.row()))
+
+    def test_a_refusal_without_a_catalog_leaves_out_that_extension(self):
+        self.ok("POST", "/api/reactions/set", {"hear": "game:quest", "call": "sense.bags"})
+        self.add("hx", hears=[{"entry": "bus:path.arrived"}])
+        self.add("hy", hears=[{"entry": "game:combat.begin"}, {"entry": "bus:demo.ping"}])
+        self.ok("POST", "/api/local/call", {"cap": "hx.echo", "args": {"text": ""}})
+        self.ok("POST", "/api/local/call", {"cap": "hy.echo", "args": {"text": ""}})
+        self.assertTrue(until(lambda: "hears_refused" in self.row("hy")), self.kit.calls)
+        self.assertTrue(until(lambda: self.kit.temps.get("reactions") == ["bus:path.arrived", "game:quest"]))
+        self.assertEqual([r["entry"] for r in self.row("hy")["hears_refused"]], ["bus:demo.ping", "game:combat.begin"])
+        self.assertIn("game:combat.begin", self.row("hy")["hears_refused"][0]["why"])
+        self.assertNotIn("hears_refused", self.row("hx"))
+        self.assertEqual(self.reaction_errors(), [None])
+        arrived = {"id": 7, "source": "bus", "topic": "path.arrived", "data": {}, "time": 1}
+        self.items(arrived)
+        self.assertTrue(until(lambda: len(self.heard()) == 1))
+        self.kit.calls.clear()                   # a change elsewhere: hy is not tried again (no slot for it)
+        self.ok("POST", "/api/reactions/set", {"hear": "game:zone", "call": "sense.bags"})
+        self.assertTrue(until(lambda: self.kit.temps.get("reactions") == ["bus:path.arrived", "game:quest",
+                                                                           "game:zone"]), self.kit.calls)
+        self.assertEqual(len(self.kit.asked("kit.app.open")), 1)
+
+    def test_a_reactions_app_left_running_is_stopped(self):
+        self.kit.temps.update(reactions=["bus:old"], reactions_2=["bus:older"])   # a workshop before this one's
+        self.kit.emit("kit.ready", {"version": "0.10.4", "revision": "r9"})
+        self.assertTrue(until(lambda: not self.kit.temps), self.kit.calls)
+        self.assertEqual(sorted(a["app"] for a in self.kit.asked("kit.app.stop")), ["reactions", "reactions_2"])
+        self.kit.calls.clear()
+        self.ok("POST", "/api/reactions/set", {"hear": "game:quest", "call": "sense.bags"})
+        self.assertTrue(until(lambda: self.kit.temps == {"reactions": ["game:quest"]}), self.kit.calls)
+        self.kit.emit("kit.ready", {"version": "0.10.4", "revision": "r10"})     # what is needed stays
+        self.assertTrue(until(lambda: len(self.kit.asked("kit.app.open")) == 2), self.kit.calls)
+        self.ok("GET", "/api/local")
+        self.assertEqual(self.kit.asked("kit.app.stop"), [])
+        self.assertEqual(self.kit.temps, {"reactions": ["game:quest"]})
 
     def test_one_that_hears_nothing(self):
         self.add("hx")

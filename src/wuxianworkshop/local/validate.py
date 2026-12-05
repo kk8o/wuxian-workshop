@@ -301,6 +301,24 @@ def hear_split(entry):
     return (source, what) if HEAR_SOURCE.match(source) and what and HEAR_WHAT.match(what) else None
 
 
+BUS_OWN = ("kit", "app")               # the bus topics no app hears: WuxianKit's own (kit.*), the apps' wakes (app.*)
+
+
+def hear_problem(entry):
+    """why WuxianKit would refuse a hear entry whatever runs in the game, or None: its shape (hear_split), and the
+    bus's own rules (WuxianKit's Builtins.lua): a topic or a prefix that starts with a letter, never * nor kit.* or
+    app.*. What a source of the game takes besides (game's topics and kinds, chat's channels) only the game knows"""
+    parts = hear_split(entry)
+    if not parts:
+        return f"{entry!r} is no hear entry"
+    source, what = parts
+    if source == "bus" and (what == "*" or not re.match(r"[a-z]", what)):
+        return f"{entry}: the bus is heard by a topic such as path.arrived or a prefix such as path.* (not *)"
+    if source == "bus" and what.split(".", 1)[0] in BUS_OWN:
+        return f"{entry}: an app cannot hear the bus's kit.* or app.* topics (WuxianKit's own and the apps' wakes)"
+    return None
+
+
 def hear_matches(what, source, item):
     """whether hear entry <source>:<what> hears item: * hears all of the source; else what is the item's topic, kind,
     kind without the source's prefix (route.step: step; voice.said: said) or chat channel; <prefix>.* hears what starts
@@ -411,10 +429,11 @@ def check_hears(raw, out, where="initialize: hears"):
         if extra:
             out.append(problem("error", at, f"a hear has no {', '.join(extra)}", "its fields are entry and when"))
             continue
-        parts = hear_split(h.get("entry"))
-        if not parts:
-            out.append(problem("error", at, f"entry {h.get('entry')!r} is no hear entry", HEAR_HINT))
+        why = hear_problem(h.get("entry"))
+        if why:
+            out.append(problem("error", at, f"entry {why}", HEAR_HINT))
             continue
+        parts = hear_split(h.get("entry"))
         when, why = when_problem(h.get("when"))
         if why:
             out.append(problem("error", at, why, 'such as {"data.unit.classification": ["elite", "rareelite"]}'))

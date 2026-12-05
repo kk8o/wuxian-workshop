@@ -65,6 +65,7 @@ class LocalApps:
         self.apps_seen = None                # (UI session, kit.apps rows) as the last round read them, kept by kit.app
         self.reconciling = None              # the Future of the last round reconcile_later started
         self.reacting = None                 # an asyncio.Lock: the apps' own reactions are put and taken one at a time
+        self.hear_rows = None                # async fn(rows): a round's kit.apps rows (LocalExt.reactions_seen)
 
     def came_up(self, sid):
         """(worker thread) the link came up and no kit.ready says so (Service.link_came_up): the apps are reconciled
@@ -292,6 +293,7 @@ class LocalApps:
                 else:
                     rows = []
                 await self.stop_undriven(rows, want)
+                await self.hear_rows_seen(rows)
                 for row in rows:
                     if not isinstance(row.get("local"), dict) or row["id"] in want:
                         continue
@@ -367,6 +369,14 @@ class LocalApps:
         for app in [a for a in self.app_held if a not in want]:     # (an app no extension declares any more)
             del self.app_held[app]
         return out
+
+    async def hear_rows_seen(self, rows):
+        """the rows of the round to hear_rows (the reactions' apps that run and are not needed: stopped), when set"""
+        if self.hear_rows is not None:
+            try:
+                await self.hear_rows(rows)
+            except ApiError:
+                pass
 
     async def stop_undriven(self, rows, want):
         """kit.app.stop of each app a program drives that runs in the game while that program does not (it went
@@ -499,6 +509,7 @@ class LocalApps:
         rows = last["apps"]
         await self.holders_from(rows, want)
         await self.stop_undriven(rows, want)
+        await self.hear_rows_seen(rows)
         await self.apps_running(rows, want, ready)
         await self.drive_sync("ready" if ready else "up", want)
         return True

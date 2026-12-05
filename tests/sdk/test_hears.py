@@ -39,7 +39,8 @@ class Base(unittest.TestCase):
 
 class Declaring(Base):
     def test_entries_and_when_checked(self):
-        for bad in ("bus", "bus:", "Bus:x", "bus:Path.x", "bus:a b", ":x", "bus:path.*.x", 3, None):
+        for bad in ("bus", "bus:", "Bus:x", "bus:Path.x", "bus:a b", ":x", "bus:path.*.x", 3, None,
+                    "bus:kit.app", "bus:app.x", "bus:kit", "bus:*", "bus:1x"):           # the bus's own rules
             with self.assertRaises(ValueError, msg=repr(bad)):
                 self.ext.on(bad)
         with self.assertRaises(ValueError) as cm:

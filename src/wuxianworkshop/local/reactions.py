@@ -30,8 +30,11 @@ mailbox slot each: the App acknowledges them together (transport/link.py: a pack
 first one not acknowledged, while they flow), and while the link stands by an event that finds no session opens one
 (a few slots; bursts within REOPEN share one). The app has no lease, so no heartbeat: it takes one call into the game
 (one slot) each time the union changes, after each UI reload and when it expired (12 hours). A union over the
-kit's limit of one app's hear (app.hear.max, 16) is not refused: plan_hears merges it by prefix and, still over, shares
-it out among several such apps (HEAR_APPS: one more call each, no more per event).
+kit's limit of one app's hear (app.hear.max, 16) is not refused: plan_hears merges it (bus entries by prefix, game kinds
+into their topic) and, still over, shares it out among several such apps (HEAR_APPS: one more call each, no more per
+event). WuxianKit refuses an app's whole hear for one entry it does not take: what its manifest says the game takes
+(catalog_of, entry_refused) is checked first, and an entry it would refuse stays out, told to whose it is; a refusal all
+the same is narrowed down one listener at a time (_tell_game).
 
 Listeners: the local extensions that hear while their process runs (their description's hears [{entry, when?}], the
 SDK's @ext.on; listeners() gives them, read again at each refresh()): their entries join the union, and an item that
@@ -127,14 +130,105 @@ def message_of(error):
     return words if len(words) <= MAX_ERROR else words[:MAX_ERROR - 1] + "…"
 
 
+# What the game's sources take, as far as the workshop can tell before the game says so. WuxianKit's manifest lists each
+# source of an extension that is on with its known values (kit.manifest: extensions[].sources [{name, values?}]); for
+# game those are its topics only, so the kinds and the topic of each are copied here from WuxianKit's
+# Extensions/Game/Game.lua (KINDS). A kind WuxianKit adds later is left out until this copy has it (an extension is
+# told why), and a source's values are taken as all it takes only for the sources whose check WuxianKit says so.
+GAME_KINDS = {
+    "combat.start": "combat", "combat.end": "combat", "danger": "combat", "cast.at_me": "combat", "kill": "combat",
+    "death": "combat", "alive": "combat", "spell.big": "combat", "target": "combat",
+    "aura.gift": "aura", "aura.bad": "aura",
+    "xp": "growth", "level": "growth", "talent": "growth", "spell.new": "growth",
+    "quest.accept": "quest", "quest.progress": "quest", "quest.ready": "quest", "quest.turnin": "quest",
+    "zone": "travel", "taxi": "travel", "rest": "travel",
+    "guild.join": "guild", "guild.leave": "guild", "guild.achievement": "guild", "guild.level": "guild",
+}
+ALL_VALUES = ("chat", "route", "ui")            # sources whose values (and *) are all they take (their check)
+
+
+def catalog_of(manifest):
+    """{source: [its values] or None} of the sources WuxianKit's manifest lists (those of the extensions that are on),
+    or None when it lists none (no manifest known: nothing can be told before the game says so)"""
+    exts = manifest.get("extensions") if isinstance(manifest, dict) else None
+    if not isinstance(exts, list):
+        return None
+    out = {}
+    for ext in exts:
+        if not isinstance(ext, dict) or ext.get("state", "on") != "on":
+            continue
+        for s in ext.get("sources") or []:
+            if isinstance(s, dict) and isinstance(s.get("name"), str):
+                values = s.get("values")
+                out[s["name"]] = [v for v in values if isinstance(v, str)] if isinstance(values, list) else None
+    return out or None
+
+
+def entry_refused(entry, catalog):
+    """why the game would refuse a game hear entry, or None: the shape and the bus's rules (validate.hear_problem),
+    then by the catalog (catalog_of; None: not known, nothing more): a source it lists, a game topic, kind or *, one of
+    the values of a source in ALL_VALUES or *"""
+    why = V.hear_problem(entry)
+    if why or catalog is None:
+        return why
+    source, what = split(entry)
+    if source not in catalog:
+        return (f"{entry}: no source {source} in the game (WuxianKit has {', '.join(sorted(catalog))}) nor an "
+                f"extension {source} on this computer")
+    values = catalog[source]
+    if what == "*" or values is None:
+        return None
+    if source == "game":
+        if what in values or GAME_KINDS.get(what) in values:
+            return None
+        return f"{entry}: the game source is heard by a topic ({', '.join(values)}), a kind (such as quest.turnin) or *"
+    if source in ALL_VALUES and what not in values:
+        return f"{entry}: the {source} source is heard by {', '.join(v for v in values if v != '*')} or *"
+    return None
+
+
+def _packs(union, most):
+    """the union in packs that one share keeps together, each at most most: bus entries by their first segment, those
+    of a segment merged into <segment>.* when more than one is under it (bus:path.arrived and bus:path.manual:
+    bus:path.*; the topic itself stays: path.* does not hear it); game kinds into their topic (GAME_KINDS) when that
+    topic or another of its kinds is there, the others as they are; any other source as it is, and whole (an item two
+    apps heard would come twice; one over most is <source>:*). What <source>:* hears already goes"""
+    by = {}
+    for entry in union:
+        source, what = split(entry)
+        by.setdefault(source, set()).add(what)
+    packs = []
+    for source, whats in sorted(by.items()):
+        if "*" in whats:
+            packs.append([f"{source}:*"])
+        elif source == "bus":
+            segments = {}
+            for w in whats:
+                segments.setdefault(w.split(".", 1)[0], set()).add(w)
+            for seg, ws in sorted(segments.items()):
+                under = [w for w in ws if w != seg]
+                kept = [seg] if seg in ws else []
+                kept += [f"{seg}.*"] if len(under) > 1 or f"{seg}.*" in under else under
+                packs.append(sorted(f"bus:{w}" for w in kept))
+        else:
+            kept = set(whats)
+            if source == "game":
+                for topic in set(GAME_KINDS.values()):
+                    kinds = {w for w in whats if GAME_KINDS.get(w) == topic}
+                    if kinds and (topic in whats or len(kinds) > 1):
+                        kept = (kept - kinds) | {topic}
+            pack = sorted(f"{source}:{w}" for w in kept)
+            packs.append(pack if len(pack) <= most else [f"{source}:*"])
+    return packs
+
+
 def plan_hears(entries, most=None, apps=None):
     """The union of game entries as the temporary apps hear them: a list of shares, one per app (HEAR_APPS in order),
     each a sorted list of at most most entries (rules()'s app.hear.max), at most apps shares (app.temp.max); [] when
-    there is nothing to hear. Within most the union is one share as it is. Over it, the entries of one source under one
-    first segment become one <source>:<segment>.* (bus:path.arrived and bus:path.manual: bus:path.*), and what
-    <source>:* or a wider prefix hears already goes; the items are matched here against each original entry again, so
-    a wider entry only brings more items to drop. Still over: several shares, the entries of one source and segment
-    always in the same one (an item two apps heard would come twice). ReactionError when even that does not fit."""
+    there is nothing to hear. Within most the union is one share as it is. Over it, it is merged (_packs: bus entries by
+    prefix, game kinds into their topic) and shared out, the entries of one pack always in one share; the items are
+    matched here against each original entry again, so a wider entry only brings more items to drop. ReactionError
+    when even that does not fit."""
     most = rules()["app.hear.max"] if most is None else most
     apps = min(rules()["app.temp.max"], len(HEAR_APPS)) if apps is None else min(apps, len(HEAR_APPS))
     union = sorted({e for e in entries or () if split(e)})
@@ -142,37 +236,17 @@ def plan_hears(entries, most=None, apps=None):
         return []
     if len(union) <= most:
         return [union]
-    groups = {}                                  # (source, first segment): its whats; (source, "*"): the source's all
-    for entry in union:
-        source, what = split(entry)
-        key = (source, "*") if what == "*" else (source, what.split(".", 1)[0])
-        groups.setdefault(key, set()).add(what)
-    alls = {source for source, seg in groups if seg == "*"}
-    packs = []                                   # one source and segment: the entries one share keeps together
-    for (source, seg), whats in sorted(groups.items()):
-        if seg == "*":
-            packs.append([f"{source}:*"])
-            continue
-        if source in alls:
-            continue
-        under = [w for w in whats if w != seg and w != "*"]
-        kept = [seg] if seg in whats else []     # the topic itself: <segment>.* does not hear it
-        if len(under) > 1 or f"{seg}.*" in under:
-            kept.append(f"{seg}.*")
-        else:
-            kept += under
-        packs.append(sorted(f"{source}:{w}" for w in kept))
     shares = []
-    for pack in packs:
-        if shares and len(shares[-1]) + len(pack) <= most:
-            shares[-1] += pack
-        else:
+    for pack in sorted(_packs(union, most), key=len, reverse=True):
+        room = next((s for s in shares if len(s) + len(pack) <= most), None)
+        if room is None:
             shares.append(list(pack))
+        else:
+            room += pack
     if len(shares) > apps:
-        raise ReactionError(f"the game sources heard are {sum(map(len, shares))} entries even merged by prefix: "
-                            f"{most} an app, at most {apps} apps; hear fewer sources (an extension's hears, the "
-                            f"reactions)")
-    return shares
+        raise ReactionError(f"the game sources heard are {sum(map(len, shares))} entries even merged: {most} an app, "
+                            f"at most {apps} apps; hear fewer sources (an extension's hears, the reactions)")
+    return [sorted(s) for s in shares]
 
 
 class Reactions:
@@ -186,17 +260,24 @@ class Reactions:
     local_sources() -> the source names on this computer (the local extensions' ids), whose entries hear() does not
     get; optional (none: every source is the game's). When that set changes, refresh() tells hear the new union.
     listeners() -> {extension id: [{entry, when?}]} of the extensions that hear now; heard(eid, entry, item) (may be
-    async) takes an item for one; tell(eid, line): a line for its output. All three optional"""
+    async) takes an item for one; tell(eid, line): a line for its output. All three optional.
+    catalog() -> catalog_of(WuxianKit's manifest known now) or None (not known: nothing is left out before the game
+    says so); refused(eid, [{entry, why}]): a listener's entries the game does not hear changed. Optional"""
 
     def __init__(self, call, hear, kind_of, now=time.time, note=None, local_sources=None, listeners=None, heard=None,
-                 tell=None):
+                 tell=None, catalog=None, refused=None):
         self._call, self._hear, self._kind_of, self._now = call, hear, kind_of, now
         self._note, self._local = note, local_sources
         self._listeners, self._heard_by, self._tell = listeners, heard, tell
+        self._catalog, self._refused_to = catalog, refused
+        self._refused = {}                       # eid -> [{entry, why}] of its game entries the game does not hear
+        self._left_out = {}                      # eid -> [{entry, why}]: the game refused its hears with the others
+        self._wanted = []                        # the union last asked for (what is heard may be less: _left_out)
+        self._game_refused = {}                  # eid -> (catalog as JSON, its game entries, [{entry, why}]) refused
         self._listening = {}                     # eid -> [(entry, source, what, when)], as listeners() last said
         self._rows = {}                          # id -> row, in the order they were set
         self._next = 0
-        self._heard = []                         # the union hear() was last told
+        self._heard = []                         # the union hear() last took
         self._hear_error = None                  # why the last hear() failed (shown on the game reactions), or None
         self._lock = asyncio.Lock()
         self._tasks = set()                      # the calls that run now
@@ -421,36 +502,157 @@ class Reactions:
         return out
 
     async def _rehear(self):
-        """tells hear() the union of game entries (the reactions' and the listeners') when it changed; a failure is
-        kept on the game reactions and told to the listeners with a game entry"""
+        """tells hear() the union of game entries (the reactions' and the listeners') when it changed. An entry the
+        catalog (catalog()) says the game refuses (entry_refused) stays out: a reaction's row says why, a listener is
+        told (refused(eid, [{entry, why}]) and a line). When the game refuses the union all the same (a source or a
+        kind the catalog could not tell, or no catalog), the reactions' entries alone are told, then each listener's
+        added in turn: one the game refuses is left out whole and told (one call more each, only then). A failure of
+        the reactions' own entries is kept on their rows"""
         async with self._lock:
             local = self._locals()
             self._listening = self._read_listeners()
-            union = {r["hear"] for r in self._rows.values() if self._is_game(r["hear"], local)}
-            union |= {h[0] for hears in self._listening.values() for h in hears if h[1] not in local}
-            union = sorted(union)
-            if union == self._heard and self._hear_error is None:
-                return
-            try:
-                await maybe(self._hear(list(union)))
-            except Exception as e:               # noqa: BLE001
-                self._hear_error = message_of(e)
-                self._say(f"reactions: hear {union} failed: {self._hear_error}")
-                for eid, hears in self._listening.items():
-                    games = [h[0] for h in hears if h[1] not in local]
-                    if games and self._tell:
-                        try:
-                            self._tell(eid, f"the game does not hear {', '.join(games)} now: {self._hear_error}")
-                        except Exception:        # noqa: BLE001 - a line never breaks the hearing
-                            pass
-            else:
-                self._heard, self._hear_error = union, None
+            catalog = self._catalog_now()
+            mine, bad = set(), {}                # the reactions' game entries; id -> why the game refuses its entry
             for r in self._rows.values():
-                game = self._is_game(r["hear"], local)
-                if self._hear_error and game:
-                    r["error"] = f"not heard: {self._hear_error}"
+                if self._is_game(r["hear"], local):
+                    why = entry_refused(r["hear"], catalog)
+                    if why:
+                        bad[r["id"]] = why
+                    else:
+                        mine.add(r["hear"])
+            theirs, refused = {}, {}             # eid -> its game entries heard; eid -> [{entry, why}] left out
+            for eid, hears in self._listening.items():
+                for entry in dict.fromkeys(h[0] for h in hears if h[1] not in local):
+                    why = entry_refused(entry, catalog)
+                    if why:
+                        refused.setdefault(eid, []).append(dict(entry=entry, why=why))
+                    else:
+                        theirs.setdefault(eid, set()).add(entry)
+            key, cached = json.dumps(catalog, sort_keys=True), set()
+            for eid in list(theirs):             # refused before as they are now: not asked again (slots)
+                was = self._game_refused.get(eid)
+                if was is not None and was[0] == key and was[1] == theirs[eid]:
+                    refused.setdefault(eid, []).extend(copy.deepcopy(was[2]))
+                    del theirs[eid]
+                    cached.add(eid)
+            for eid in [e for e in self._game_refused if e not in self._listening]:
+                del self._game_refused[eid]
+            union = sorted(mine.union(*theirs.values()))
+            if union != self._wanted or self._hear_error is not None:
+                self._wanted, self._left_out = union, {}
+                await self._tell_game(union, sorted(mine), theirs, key)
+            for eid, lost in self._left_out.items():
+                if eid not in cached:
+                    refused.setdefault(eid, []).extend(lost)
+            self._tell_refused(refused)
+            for r in self._rows.values():
+                why = bad.get(r["id"]) or (self._hear_error if self._is_game(r["hear"], local) else None)
+                if why:
+                    r["error"] = f"not heard: {why}"
                 elif r["error"] and r["error"].startswith("not heard:"):
                     r["error"] = None
+
+    async def _tell_game(self, union, mine, theirs, key):
+        """(under the lock) hear(union); refused: the reactions' own, then each listener's in turn (_left_out)"""
+        try:
+            await maybe(self._hear(list(union)))
+        except Exception as e:                   # noqa: BLE001
+            why = message_of(e)
+            self._say(f"reactions: hear {union} failed: {why}")
+        else:
+            self._heard, self._hear_error = union, None
+            return
+        if not theirs:
+            self._hear_error = why
+            return
+        heard, last_failed = [], False
+        if mine:
+            try:
+                await maybe(self._hear(list(mine)))
+            except Exception as e:               # noqa: BLE001
+                self._hear_error, last_failed = message_of(e), True
+                self._say(f"reactions: hear {mine} (the reactions' own) failed: {self._hear_error}")
+            else:
+                heard, self._hear_error, last_failed = list(mine), None, False
+        else:
+            self._hear_error = None
+        for eid in sorted(theirs):
+            more = sorted(set(heard) | theirs[eid])
+            if more == heard:
+                continue
+            try:
+                await maybe(self._hear(more))
+            except Exception as e:               # noqa: BLE001
+                why, last_failed = message_of(e), True
+                self._left_out[eid] = [dict(entry=entry, why=f"the game refused {eid}'s hears: {why}")
+                                       for entry in sorted(theirs[eid] - set(heard))]
+                self._game_refused[eid] = (key, set(theirs[eid]), copy.deepcopy(self._left_out[eid]))
+                self._say(f"reactions: the game refused {eid}'s hears {sorted(theirs[eid])}, left out: {why}")
+            else:
+                heard, last_failed = more, False
+        if last_failed:                          # (the apps as the last call that went through left them)
+            try:
+                await maybe(self._hear(list(heard)))
+            except Exception as e:               # noqa: BLE001
+                self._say(f"reactions: hear {heard} failed: {message_of(e)}")
+        self._heard = heard
+        kept = [v for k, v in theirs.items() if k not in self._left_out]
+        self._wanted = sorted(set(mine).union(*kept))   # what the next round asks for: those refused are out of it
+
+    def _tell_refused(self, refused):
+        """refused(eid, [{entry, why}]) for each listener whose entries left out changed (also [] for one that has none
+        any more), and a line to it for what it has now"""
+        for eid in sorted(set(refused) | set(self._refused)):
+            now = refused.get(eid, [])
+            if now == self._refused.get(eid, []):
+                continue
+            if now:
+                self._refused[eid] = now
+            else:
+                self._refused.pop(eid, None)
+            if self._refused_to:
+                try:
+                    self._refused_to(eid, copy.deepcopy(now))
+                except Exception as e:           # noqa: BLE001
+                    self._say(f"reactions: refused failed: {message_of(e)}")
+            if now and self._tell:
+                try:
+                    self._tell(eid, "the game does not hear " + "; ".join(f"{r['entry']} ({r['why']})" for r in now))
+                except Exception:                # noqa: BLE001 - a line never breaks the hearing
+                    pass
+
+    def _catalog_now(self):
+        try:
+            return self._catalog() if self._catalog else None
+        except Exception as e:                   # noqa: BLE001
+            self._say(f"reactions: catalog failed: {message_of(e)}")
+            return None
+
+    async def hear_again(self) -> None:
+        """the game's apps that hear are opened again with what is heard now (a UI reload, one that expired, the link
+        back after a change it missed), in turn with the changes: under the same lock. When the game refused a
+        listener's hears, the whole union is asked again instead (a reload may bring a source it lacked)"""
+        async with self._lock:
+            again = bool(self._game_refused)
+            if again:
+                self._game_refused.clear()
+                self._wanted = None
+            elif self._heard:
+                try:
+                    await maybe(self._hear(list(self._heard)))
+                except Exception as e:           # noqa: BLE001
+                    self._say(f"reactions: hear {self._heard} again failed: {message_of(e)}")
+        if again:
+            await self._rehear()
+
+    async def locked(self, fn):
+        """await fn() under the lock of the hearing (nothing told to hear() meanwhile)"""
+        async with self._lock:
+            return await fn()
+
+    def refused(self) -> dict:
+        """{extension id: [{entry, why}]} of the listeners' entries the game does not hear"""
+        return copy.deepcopy(self._refused)
 
     def _say(self, text):
         if self._note:
@@ -499,6 +701,9 @@ class Reactions:
                                 "game:combat.start (a kind), game:* (all), route:step, chat:guild, bus:demo.* or a "
                                 "source of an extension on this computer such as voice:said (what: lowercase letters, "
                                 "digits, _ and dots, or *)")
+        why = V.hear_problem(hear)
+        if why:
+            raise ReactionError(why)
         out["hear"] = f"{parts[0]}:{parts[1]}"
 
         out["when"] = self._check_when(spec.get("when"))

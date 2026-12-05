@@ -13,6 +13,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import tempfile
 import time
@@ -39,6 +40,33 @@ SYNC_MANIFEST = dict(KIT_MANIFEST, extensions=KIT_MANIFEST["extensions"] + [
     {"id": "kit", "state": "on", "builtin": True, "capabilities": [{"id": "kit.local.sync", "kind": "do", "title": "本机"}]}])
 ZED_MANIFEST = {"protocol": 1, "revision": "r2", "extensions": [{"id": "zed", "state": "on", "capabilities": []}]}
 
+# what WuxianKit's sources take in a temporary app's hear (Decl.lua's Entry: each source's check), as Kit refuses them
+KIT_TOPICS = ("combat", "aura", "growth", "quest", "travel", "guild")       # Extensions/Game/Game.lua TOPICS
+KIT_KINDS = ("combat.start", "combat.end", "danger", "cast.at_me", "kill", "death", "alive", "spell.big", "target",
+             "aura.gift", "aura.bad", "xp", "level", "talent", "spell.new", "quest.accept", "quest.progress",
+             "quest.ready", "quest.turnin", "zone", "taxi", "rest", "guild.join", "guild.leave", "guild.achievement",
+             "guild.level")                                                  # and KINDS
+SOURCES_MANIFEST = dict(KIT_MANIFEST, extensions=KIT_MANIFEST["extensions"] + [
+    {"id": "game", "state": "on", "capabilities": [], "sources": [{"name": "game", "values": list(KIT_TOPICS)}]},
+    {"id": "kit", "state": "on", "capabilities": [], "sources": [{"name": "bus"}]},
+    {"id": "chat", "state": "on", "capabilities": [], "sources": [{"name": "chat", "values": ["*", "guild"]}]}])
+
+
+def kit_refuses(entry):
+    """why WuxianKit refuses a hear entry (its source's check), or None"""
+    source, _, what = entry.partition(":")
+    if source == "game":
+        ok = what == "*" or what in KIT_TOPICS or what in KIT_KINDS
+    elif source == "bus":
+        base = what[:-2] if what.endswith(".*") else what
+        ok = bool(re.match(r"^[a-z][a-z0-9_.]*$", base)) and not base.endswith(".") \
+            and base.split(".")[0] not in ("kit", "app")
+    elif source in ("chat", "route", "ui"):
+        ok = True
+    else:
+        return f"no source {source}"
+    return None if ok else f"{entry}: not a {source} source's"
+
 
 def with_game(folder, eid, name, addon_version="1.2.0", **fields):
     """an extension's folder with a game addon (addons/<name>: a .toc and core.lua), written over what is there"""
@@ -60,10 +88,12 @@ class Kit:
         self.svc, self.calls, self.apps, self.on, self.roster = svc, [], {}, set(), None
         self.why, self.items, self.reports = {}, {}, []
         self.syncs, self.hashes, self.refuse = False, {}, set()
+        self.temps = {}                          # a temporary app that runs -> its hear
 
     def rows(self):
         return [dict(id=app, on=app in self.on, local=decl.get("local"),
-                     **{k: decl[k] for k in ("driver", "link") if k in decl}) for app, decl in self.apps.items()]
+                     **{k: decl[k] for k in ("driver", "link") if k in decl}) for app, decl in self.apps.items()] + \
+            [dict(id=app, on=True, temp=True, hidden=True) for app in self.temps]   # (hidden: listed while it runs)
 
     def sync(self, args):
         """kit.local.sync as I3 has it"""
@@ -133,10 +163,13 @@ class Kit:
             self.on.add(args["app"])
             result = self.status(args["app"])
         elif name == "kit.app.open":
-            if "game:nonsense" in (args.get("temp") or {}).get("hear", []):
-                raise ApiError(400, "call_failed", "no source game:nonsense\nstack ...")
-            if len((args.get("temp") or {}).get("hear", [])) > 16:      # WuxianKit's app.hear.max
+            hear = (args.get("temp") or {}).get("hear", [])
+            for entry in hear:                   # one entry refused: the whole declaration is
+                if kit_refuses(entry):
+                    raise ApiError(400, "call_failed", f"hear: {kit_refuses(entry)}\nstack ...")
+            if len(hear) > 16:                   # WuxianKit's app.hear.max
                 raise ApiError(400, "call_failed", "hear: at most 16 entries\nstack ...")
+            self.temps[args["app"]] = list(hear)
             result = {"on": True}
         elif name == "kit.app.status":
             result = self.status(args["app"])
@@ -148,6 +181,7 @@ class Kit:
             self.reports.append(json.loads(json.dumps(args)))
             result = {"kept": True}
         elif name == "kit.app.stop":
+            self.temps.pop(args["app"], None)
             if args["app"] in self.on:
                 self.on.discard(args["app"])
                 self.why[args["app"]] = args.get("why") or "stopped"

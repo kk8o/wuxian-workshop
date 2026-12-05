@@ -47,6 +47,8 @@ class LocalExt:
         self.reaction_hears = []             # the game sources the reactions hear (their temporary app's hear)
         self.reactions_open = {}             # {app: its hear} of those apps opened in this UI session
         self.reactions_owed = False          # what they hear changed while the game could not be told
+        self.reactions_again = False         # reactions_hear_again asked while one runs: one more after it
+        self.reactions_again_runs = False
 
     def extension_state(self, eid):
         """(any thread) a local extension's state now (off, stopped, starting, running, ...), None when not there"""
@@ -499,14 +501,42 @@ class LocalExt:
             self.reactions_open[app] = list(share)
 
     async def reactions_hear_again(self, owed=False):
-        """kit.ready: the reactions' app opened again in the new UI session. owed (the link is back): only when
-        what they hear changed while the game could not be told"""
-        if not (self.reactions_owed if owed else self.reaction_hears):
+        """kit.ready, or one of the reactions' apps expired: those apps opened again with what is heard now (only those
+        not open: reactions_hear), through the reactions' own lock (Reactions.hear_again: never between the steps of a
+        change). owed (the link is back): only when what they hear changed while the game could not be told. Asks
+        that come while one runs make one more after it, not one each (several apps that expired at once)"""
+        if owed and not self.reactions_owed:
             return
+        self.reactions_again = True
+        if self.reactions_again_runs:
+            return
+        self.reactions_again_runs = True
         try:
-            await self.reactions_hear(list(self.reaction_hears))
-        except ApiError as e:
-            self.journal.add("INFO", f"reactions: the game did not take what they hear: {e.message}")
+            while self.reactions_again:
+                self.reactions_again = False
+                await self.reactor.hear_again()
+        finally:
+            self.reactions_again_runs = False
+
+    async def reactions_seen(self, rows):
+        """(a round of the apps: the kit.apps rows) the reactions' apps WuxianKit runs that are not needed now, such as
+        reactions_2 left by a workshop that exited while its game ran on: stopped (one call each, only for those), under
+        the reactions' lock"""
+        async def sweep():
+            try:
+                wanted = set(REACTIONS_APPS[:len(plan_hears(self.reaction_hears))])
+            except ReactionError:
+                return
+            for row in rows or []:
+                app = row.get("id") if isinstance(row, dict) else None
+                if app in REACTIONS_APPS and row.get("on") is True and app not in wanted:
+                    try:
+                        await self.call_exposed(KIT, "kit.app.stop", {"app": app}, KIT_CALL_MS, most=KIT_MOST)
+                    except ApiError:
+                        continue
+                    self.reactions_open.pop(app, None)
+                    self.journal.add("INFO", f"reactions: the app {app} ran and is not needed now: stopped")
+        await self.reactor.locked(sweep)
 
     async def reactions(self):
         """{reactions: [...]}"""

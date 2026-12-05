@@ -37,7 +37,7 @@ from pathlib import Path
 
 from .. import __version__, agents, apidocs, compat, content, extensions, i18n, scaffold, seen
 from ..local.host import Host as LocalHost
-from ..local.reactions import Reactions
+from ..local.reactions import Reactions, catalog_of
 from ..agent import history, lint, made, probes
 from ..agent.commands import addon_folder, toc_files
 from ..agent.snap import SnapError, capture, in_picture, link_frame, save_snap
@@ -217,7 +217,9 @@ class Service:
                                  local_sources=lambda: set(self.local.ids()),
                                  listeners=lambda: self.local.hearing(),       # the extensions' own hears (@ext.on)
                                  heard=lambda eid, entry, item: self.local.heard(eid, entry, item),
-                                 tell=lambda eid, text: self.local.tell(eid, text))
+                                 tell=lambda eid, text: self.local.tell(eid, text),
+                                 catalog=lambda: catalog_of(self.kitside.kit_manifest_known()),   # what the game takes
+                                 refused=lambda eid, lost: self.local.hears_refused(eid, lost))
         self.notes = Notes(lambda app: self.local.adds(app), lambda *a, **k: self.localext.local_call(*a, **k),
                            self.wake_heard, self.soon,
                            control=lambda app, cmd: self.local.control_call(app, cmd),
@@ -243,6 +245,7 @@ class Service:
                                  call_exposed=late("call_exposed"), link_is_up=late("link_is_up"), load=late("load"),
                                  soon=late("soon"), addons=late("game_addons_known"),
                                  approval=lambda: self.extension_approval)
+        self.apps.hear_rows = self.localext.reactions_seen   # the reactions' apps a round finds and nobody needs
         if self.worker is not None:
             self.worker.quiet_now = self.quiet.current   # (daemon/quiet.py; the Companion says them to the game)
             self.worker.before_load = self.watch_saved   # the saves of a watch keep a version first

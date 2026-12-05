@@ -246,6 +246,7 @@ class Host:
         self.game_lock = threading.Lock()   # one at a time writes into the game's AddOns (never taken under self.lock)
         self.heard_counts = {}        # id -> what its last run was told it heard: {count, dropped, minute, told, said}
         self.clock = time.monotonic   # (heard's minutes; the tests replace it)
+        self.refused = {}             # id -> [{entry, why}] of its hears the game does not hear (hears_refused)
 
     # --- telling of changes
 
@@ -689,14 +690,28 @@ class Host:
                     **self.hears_row(e["id"], desc))
 
     def hears_row(self, eid, desc):
-        """{hears: [{entry, when?}] as it described them, heard: {count, dropped} of its last run} of an extension
-        that described hears; {} of one that did not"""
+        """{hears: [{entry, when?}] as it described them, heard: {count, dropped} of its last run, hears_refused?:
+        [{entry, why}] of those the game does not hear now} of an extension that described hears; {} of one that did
+        not"""
         hears = desc.get("hears") if isinstance(desc, dict) else None
         if not hears:
             return {}
         with self.lock:
             c = self.heard_counts.get(eid) or {}
-            return dict(hears=copy.deepcopy(hears), heard=dict(count=c.get("count", 0), dropped=c.get("dropped", 0)))
+            out = dict(hears=copy.deepcopy(hears), heard=dict(count=c.get("count", 0), dropped=c.get("dropped", 0)))
+            if self.refused.get(eid):
+                out["hears_refused"] = copy.deepcopy(self.refused[eid])
+            return out
+
+    def hears_refused(self, eid, refused):
+        """(the reactions) the entries of an extension's hears the game does not hear now ([]: none): its row's
+        hears_refused"""
+        with self.lock:
+            if refused:
+                self.refused[eid] = copy.deepcopy(refused)
+            else:
+                self.refused.pop(eid, None)
+        self.changed()
 
     HELD = ("absent", "outdated", "restart", "missing", "disabled", "off")   # game states whose addons register nothing
 
