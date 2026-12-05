@@ -40,6 +40,9 @@ sdk = ROOT / "sdk" / "python" / "wuxiankit.py"               # _internal/sdk: pu
                                                              # extensions the daemon starts (local/process.py sdk_dir)
 if sdk.is_file():
     datas.append((str(sdk), "sdk"))
+sdk_lab = sdk.with_name("wuxiankit_lab.py")                  # wuxiankit.lab (the state layer's preview): next to it
+if sdk_lab.is_file():
+    datas.append((str(sdk_lab), "sdk"))
 
 a = Analysis(
     [str(ROOT / "scripts" / "wuxian_entry.py")],          # imports wuxianworkshop.cli.main (relative imports: not runnable as a script)

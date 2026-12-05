@@ -842,6 +842,66 @@ reported in `t.reports`.
 of up to 16 MB from the game in one call; `most` is the most bytes it may be (a longer one is an error, and nothing
 of it is sent). `timeout_ms` is the time of its first part; the rest comes for as long as it keeps coming.
 
+### The state layer (preview)
+
+> A preview: `wuxiankit.lab`. The game's side is behind WuxianKit's lab switch, and its capabilities are called
+> `lab.state.*` and `lab.sm.*` until WuxianKit 0.11 names them `kit.state.*` and `kit.sm.*`. The library makes the
+> names in one place (`lab.PREFIX`), so code written against it does not change; the rest may still change with the
+> preview. While the switch is off the capabilities are not there: a mirror stays `stale` and `mirror.error` says why.
+
+WuxianKit keeps what is so now in a state tree: cells by dotted path (`ui.window.MailFrame.open`,
+`sm.<extension>.<machine>.phase`), and every change is one record `{seq, t, by, cause?, path, to}` (`gone: true`
+when the cell went away, `note: data` for something that happened). A machine of the game is a few cells under
+`sm.<extension>.<name>`: `run`, `phase` (`waiting`, `running`, `paused`, `done`, `failed`, `cancelled`), `state`,
+`end` `{reason, detail?, result?}`, `beat`, and what it publishes under `pub.<key>`.
+
+```python
+from wuxiankit import Extension, lab
+
+ext = Extension()
+drive = lab.state.follow(ext, ["sm.act_game.drive"])    # a Mirror: hears state:sm.act_game.drive, before ext.run()
+
+
+@ext.see("where", title="Where it is", doc="The drive machine's phase, state and what it holds down.")
+def where():
+    m = drive.machine("act_game.drive")                 # read here: nothing is asked of the game
+    return {"phase": m.phase, "state": m.state, "keys": m.pub("keys", {})}
+
+
+@ext.see("arrived", title="Wait for the end", args={"seconds": "number?"}, timeout=120,
+         doc="Waits until the drive machine ended; returns {ok, phase, reason, detail?}.")
+def arrived(seconds=60):
+    return drive.machine("act_game.drive").wait_end(timeout=seconds)
+```
+
+- `lab.state.follow(ext, prefixes)` gives a `Mirror`: a read-only copy of those prefixes. It declares the hears
+  `state:<prefix>` (the source `state`: each item's `data` is one record), reads the game once
+  (`lab.state.watch`, `get`, `changes`) and again only when it must: a gap in the records, `lost`, or the game
+  reloaded. A thread ticks it four times a second. `mirror.ready` is False until the first read.
+- `mirror.get(path)` (the path may go into a table: `sm.act_game.drive.end.reason`), `mirror.snapshot(prefix)`,
+  `mirror.on(prefix, fn)` (`fn(record)` for each record), `mirror.when(cond, fn)`, `mirror.wait(cond, timeout)`
+  (blocks; `{ok, seq, rec?}` or `{ok: False, timeout: True}`). All of it is answered on this computer.
+- A condition is a leaf `{"path": "...", "eq": value}` (one of `eq`, `ne`, `has`, `among`, `match`, `gt`, `lt`, `near`
+  with `within`, `changed`, `note`) or `{"all": [...]}`, `{"any": [...]}`, `{"none": [...]}` of conditions, the
+  state layer's own language. A path outside the mirror's prefixes is a `ValueError` at once.
+- After a UI reload the game counts anew (`mirror.epoch` changes): every machine in the copy that had not ended
+  ends here with `end.reason` `"reload"` before the copy is read again. Do not resume anything across it.
+- `lab.sm.Machine(spec)` is a state machine in this process with the meaning of the game's: states with `enter`,
+  `exit`, `on`, `every`, `after`, `when` and `activity` (a generator: `yield m.wait(1.0)`,
+  `r = yield m.wait_for(cond, 3)`), one event at a time on its own thread (other threads only `m.post(event,
+  data)`), timers and activities that end with their state, `m.pause()` / `m.resume()` / `m.cancel()`,
+  `m.done(result)` / `m.fail(reason, detail)` with the game's reasons (`lab.REASONS`). Its cells are in `m.tree`,
+  never in the game's tree; give it `source=mirror` and its conditions read the game. What it tells the game goes
+  through `lab.Game(ext.call).post(machine, run, event, data)` (`lab.sm.post`), the one way down.
+- `lab.sm.Executor(mirror, "act_game.drive", keys=fn, pulse=fn, release=fn)` aligns something that acts with what
+  a machine publishes, by state and not by events: `keys(held)` when `pub.keys` changes while it runs, `pulse(p)`
+  for a `pub.pulse.n` not seen yet, `release(why)` when `keys` is empty, the machine no longer runs, its `beat`
+  stood still for 3 seconds (the link may be gone) or the game reloaded. It only calls your functions.
+- In `tests/`, `lab.FakeGame(t)` (with `t = ExtensionTest(ext)`) is the game: `game.set(path, value)`,
+  `game.machine("act_game.drive", run=1, phase="running", pub={"keys": {"W": True}})`, `game.reload()`,
+  `game.lose(n)`; `game.take(main.drive)` ends the mirror's thread and puts it on the game's fake clock, and
+  `game.advance(seconds)` moves that clock and ticks it. `help(lab)` has the rest.
+
 ## Other languages: the protocol
 
 Version 2. One pipe: the workshop writes to the extension's stdin and reads its stdout; stderr is the log. JSON-RPC

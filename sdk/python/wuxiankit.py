@@ -75,6 +75,10 @@ function as they happen, without polling the game (each call into the game takes
     def arrived(item):                                 # {source, kind, topic?, data, time, ...}
         ...
 
+wuxiankit.lab (a preview; the file wuxiankit_lab.py next to this one, loaded when first asked for) is the state layer
+on this computer: a Mirror of the game's state tree fed by the source `state` (@ext.on("state:<path prefix>")), a
+Machine with the meaning of the game's, an Executor's logic, and FakeGame for tests. Its own docstring says how.
+
 Daemon: POST /api/call {addon, name, args, timeout_ms, most?} -> {addon, name, ok, result} (most: the most bytes the
 answer may be, 16 MB when not given, which is also the most); GET /api/status -> {link: {state, ...}, ...}; POST /api/addon_events {addon,
 topic, since, limit, wait} -> {events: [{id, t, addon, topic, data, dropped}], next, truncated, session}; errors
@@ -106,6 +110,39 @@ __version__ = "0.10.0"
 __all__ = ["Client", "AppStream", "WuxianError", "daemon_json_path", "read_daemon_json", "cover_glob", "FINAL",
            "beat_rule", "Extension", "ExtensionError", "ExtensionTest", "Option", "Source", "check_args",
            "parse_spec", "check_description", "check_report"]
+LAB_MODULE = "wuxiankit_lab"           # wuxiankit.lab: the file of that name next to this one (a preview)
+
+
+def __getattr__(name):
+    """wuxiankit.lab, loaded when it is first asked for (`from wuxiankit import lab`): the module wuxiankit_lab, from
+    the file next to this one (so both are of one version), else from the path. AttributeError when the file was not
+    copied along with this one"""
+    if name != "lab":
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module = sys.modules.get(LAB_MODULE)
+    if module is None:
+        import importlib
+        import importlib.util
+        path = Path(__file__).resolve().with_name(LAB_MODULE + ".py")
+        if path.is_file():
+            spec = importlib.util.spec_from_file_location(LAB_MODULE, path)
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[LAB_MODULE] = module
+            try:
+                spec.loader.exec_module(module)
+            except BaseException:
+                sys.modules.pop(LAB_MODULE, None)
+                raise
+        else:
+            try:
+                module = importlib.import_module(LAB_MODULE)
+            except ImportError:
+                raise AttributeError(f"wuxiankit.lab needs {LAB_MODULE}.py next to wuxiankit.py (it is in 无限工坊's "
+                                     f"sdk/python): copy it along") from None
+    globals()["lab"] = module
+    sys.modules.setdefault(__name__ + ".lab", module)    # (so `import wuxiankit.lab` works from then on)
+    return module
+
 
 ADDON = "WuxianKit"
 FINAL = frozenset({"done", "failed", "declined", "expired", "undone"})     # a proposal's end states
@@ -1709,6 +1746,24 @@ def hears_in(workshop) -> Optional[bool]:
     return None if m is None else tuple(int(n) for n in m.groups()) >= HEARS_WORKSHOP
 
 
+STATE_SOURCE = "state"                   # WuxianKit's state tree as a source (a preview: wuxiankit.lab)
+
+
+def _hears(what: str, source: str, item) -> bool:
+    """hear_matches, and for the source `state`: what is a path prefix, and it hears the record (the item's data)
+    whose path is that prefix or below it (state:sm.act.drive hears sm.act.drive.phase)"""
+    if hear_matches(what, source, item):
+        return True
+    if source != STATE_SOURCE or not isinstance(item, dict) or item.get("source") != source:
+        return False
+    data = item.get("data")
+    path = data.get("path") if isinstance(data, dict) else None
+    if not isinstance(path, str):
+        path = item.get("topic")
+    prefix = what[:-2] if what.endswith(".*") else what
+    return isinstance(path, str) and (path == prefix or path.startswith(prefix + "."))
+
+
 def _first_paragraph(doc: Optional[str]) -> str:
     return " ".join((inspect.cleandoc(doc or "").split("\n\n") or [""])[0].split())
 
@@ -2068,7 +2123,7 @@ class Extension:
         if not isinstance(item, dict):
             return []
         return [i for i, h in enumerate(self._ons)
-                if any(hear_matches(what, source, item) for _, source, what in h["entries"]) and holds(h["when"], item)]
+                if any(_hears(what, source, item) for _, source, what in h["entries"]) and holds(h["when"], item)]
 
     def report(self, app: str, key: str, state: str, *, step: Optional[str] = None, text: Optional[str] = None,
                done: Optional[float] = None, total: Optional[float] = None, retry: Optional[float] = None,
@@ -2640,8 +2695,9 @@ class _Lines:
 class ExtensionTest:
     """an Extension run the way the workshop runs it, for unit tests: no process, but the same peer: every message
     crosses as a line of JSON bytes, read by the loop run() reads stdin with. answers: what the extension's ext.call
-    gets, by capability id, a value or fn(args) (raise ExtensionError in it for an error); a capability without one
-    fails with -32601.
+    gets, by capability id, a value or fn(args) (raise ExtensionError in it for an error; any other exception is an
+    error of the call too, code 1); a capability without one fails with -32601. The game's state layer in a test:
+    wuxiankit.lab's FakeGame(t) answers lab.state.* / lab.sm.* and hands its records to what hears state:<prefix>.
 
         t = ExtensionTest(main.ext, setup=main.setup, options={"volume": 50}, answers={"sense.bags": {"free": 3}})
         t.call("say", {"text": "hi"})                  # its result; ExtensionError(message, code) when it failed
@@ -2739,6 +2795,10 @@ class ExtensionTest:
                 out["result"] = a(args) if callable(a) else a
             except ExtensionError as e:
                 out["error"] = _error_of(e.code, e.message, e.reason)
+            except Exception as e:                       # (wuxiankit.lab's FakeGame: GameDown has the reason down)
+                reason = getattr(e, "reason", None)
+                out["error"] = _error_of(FAILED, f"{type(e).__name__}: {e}",
+                                         reason if isinstance(reason, str) else None)
         self._in.put(_line(out))
 
     def answer(self, cap: str, value) -> None:
@@ -2890,10 +2950,10 @@ class ExtensionTest:
             if data is not None:
                 item.setdefault("data", data)
             item.setdefault("time", round(time.time(), 3))
-        if not hear_matches(what, source, item):
+        if not _hears(what, source, item):
             raise AssertionError(f"hear: {entry} does not hear the item {item!r}")
         hearing = [h for h in self.ext._ons
-                   if any(hear_matches(w, s, item) for _, s, w in h["entries"])]
+                   if any(_hears(w, s, item) for _, s, w in h["entries"])]
         if not hearing:
             told = sorted({e for h in self.ext._ons for e, _, _ in h["entries"]})
             raise AssertionError(f"hear: no @ext.on function hears {entry} (they hear: {', '.join(told) or 'nothing'})")
