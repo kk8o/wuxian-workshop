@@ -42,7 +42,7 @@ PIXEL_EVERY = 1 if _PIXELS == "all" else max(1, int(_PIXELS)) if _PIXELS.isdigit
 MOCK = r"""
 local py = ...
 local clock = py.t0
-local timers, frames = {}, {}
+local timers, frames, updaters = {}, {}, {}
 function GetTime() return clock end
 function debugprofilestop() return os.clock() * 1000 end
 -- the PC's clock, which the companion's job ids come from: the mock's own (a test's companion runs on it too)
@@ -68,6 +68,13 @@ function __run(dt)
 		best.fn()
 	end
 	clock = target
+	-- a frame was drawn: the OnUpdate of each frame that shows, with the seconds since the one before (a frame hidden,
+	-- or under a hidden parent, gets none, as in the client)
+	for i = 1, #updaters do
+		local f = updaters[i]
+		local fn = f.scripts.OnUpdate
+		if fn and f:IsVisible() then fn(f, dt) end
+	end
 end
 function __clock() return clock end
 function __load(src, name) local f, err = loadstring(src, name); return f, err end
@@ -127,7 +134,14 @@ end
 function Region:IsShown() return self.shown end
 function Region:IsVisible() return self.shown and (self.parent == nil or self.parent:IsVisible()) end
 function Region:RegisterEvent(e) self.events[e] = true end
-function Region:SetScript(k, fn) self.scripts[k] = fn end
+function Region:SetScript(k, fn)
+	self.scripts[k] = fn
+	if k == "OnUpdate" and fn and not self.__updates then   -- (in the order first set: what __run calls each frame)
+		self.__updates = true
+		updaters[#updaters + 1] = self
+	end
+end
+function Region:GetScript(k) return self.scripts[k] end
 function Region:CreateTexture() return new("Texture", self) end
 function Region:SetColorTexture(r, g, b, a) self.rgb, self.fillAlpha = { r, g, b }, a == nil and 1 or a end
 -- a colour gradient (Skin.lua's window): kept as given, { orientation, from, to } with the colours as { r, g, b, a }
