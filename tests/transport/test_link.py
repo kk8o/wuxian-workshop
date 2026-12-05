@@ -313,6 +313,37 @@ class Companion(unittest.TestCase):
             self.c.tick()
         self.assertTrue(got[-1][1].startswith("mailbox full: all 4096 slots of this game process are used"), got)
 
+    def test_full_from_a_stale_hello_clears_once_the_addon_reads_the_pool(self):
+        """12-05: the game restarted after a full mailbox; the new process's first HELLO came before its addon read the
+        new stamp and said the last process's slot (4097, proc ?): full. Its next frames say slot 2: not full any more,
+        writing goes on there (it stayed full until the App restarted)"""
+        got = []
+        self.c.on_debug = lambda kind, text: got.append((kind, text))
+        self.frame(F.TYPE_CONTROL, 1, b"HELLO;v=0.10.3;s=5;k=4097;m=1;p=?")
+        self.c.say("a")
+        self.t += 1
+        self.c.tick()
+        self.assertTrue(self.c.full)
+        self.assertTrue(got[-1][1].startswith("mailbox full"), got)
+        self.frame(F.TYPE_CONTROL, 1, b"HELLO;v=0.10.3;s=6;k=2;m=1;p=P1-1", sid=6)
+        self.assertFalse(self.c.full)
+        self.assertEqual(self.c.slot, 2)
+        self.assertEqual(got[-1], ("SLOTS", "mailbox: the addon reads slot 2, 4095 slots left in this game process: not full"))
+        self.c.say("b")
+        self.t += 1
+        self.c.tick()
+        self.assertIsNotNone(MB.read_slot(self.addons, 2))                # written again
+        self.assertFalse(self.c.full)
+
+    def test_a_full_mailbox_stays_full_while_the_addon_reads_past_the_pool(self):
+        """a mailbox really full: the addon reads past the last slot, and its heartbeats say so: full stays"""
+        self.frame(F.TYPE_CONTROL, 1, b"HELLO;v=0.10.3;s=5;k=4097;m=1;p=P1-1")
+        self.t += 1
+        self.c.tick()
+        self.assertTrue(self.c.full)
+        self.frame(F.TYPE_CONTROL, 2, b"HB;n=1;k=4097;m=1;a=0;q=0")
+        self.assertTrue(self.c.full)
+
     def test_load_names_the_addon_as_it_is_on_disk_and_through_a_junction(self):
         """load foo (Foo on disk): the addon is Foo (WoWBridgeNS[name] is case-sensitive); an addon folder that is a
         junction to a checkout elsewhere: its files are that addon, by the AddOns path or the checkout's"""

@@ -572,6 +572,13 @@ class Companion(AgentCommands):
             elif self.floor <= k < self.slot and k not in self.written:
                 self._start_over(s, k)              # (below floor: another program's, which the addon reads first;
                                                     # written again, the client's cached font would hide the new one)
+            if self.full and self.slot <= MB.POOL:
+                # full was the word of an addon that had not read this process's stamp yet (just after a restart of
+                # the game it says the last process's slot, 4097); it reads a slot of the pool now: not full (12-05)
+                self.full = False
+                self.slots_warned = set()
+                self._tell("SLOTS", f"mailbox: the addon reads slot {k}, {MB.POOL - self.slot + 1} slots left in this "
+                                    f"game process: not full")
         bad = _ints(f, "bad")
         if bad:
             self._skipped(bad, "damaged, as its control frame says")
