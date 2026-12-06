@@ -22,7 +22,9 @@ keeps an extension from loading.
                state:<path> (the module state's) without the module in the manifest's lab; WuxianKit:Lab("<module>")
                in an addon's Lua without it in that addon's .toc (## X-Wuxian-Lab). And, when the game's modules are
                known (kit.lab.list, as the daemon last read it), each declared module the game does not give now: off,
-               older than declared, or not there. Each module is said once
+               older than declared, or not there. Each module is said once. A manifest that declares lab or hears
+               state:<path> without requires.workshop LAB_WORKSHOP or later: older workshops do not know lab, take
+               hear entries in lowercase only and have no wuxiankit.lab, so it may not start there (said once)
 
 changed() tells extension_load what changed since the extension was last loaded (or registered): its files by their
 SHA-256 (as a package takes them: pack.kept) and its capabilities by kind, doc and args. What it compares with is kept
@@ -59,6 +61,7 @@ OFFLINE = ("the game is not online", "start the game (in the world), then run ex
 NO_TABLE = ("the game's WuxianKit table is not known yet", "run extension_check again in a minute")
 NOT_DESCRIBED = ("this extension did not describe itself (its start failed)", "fix its start first")
 LAB_SWITCH = "only the player switches a lab module on, in the game (/wk, the page 实验室)"
+LAB_WORKSHOP = "0.10.4"            # the first 无限工坊 that knows lab, hears state:<Path> and has wuxiankit.lab
 
 
 # --- what is known ---------------------------------------------------------------------------------------------------
@@ -713,6 +716,28 @@ def lab_missing(src, node, cap, module, modules):
                    f"{LAB_SWITCH}; the code handles the refusal. wk_docs lists a module's capabilities once it is on")
 
 
+def lab_requires_problem(m, why):
+    """the warning of an extension that uses the lab (why: what shows it) without requires.workshop LAB_WORKSHOP or
+    later; None when it has that"""
+    has = ((m.get("requires") or {}).get("workshop"))
+    if M.version_tuple(has) is not None and not M.unmet({"workshop": LAB_WORKSHOP}, workshop=has):
+        return None
+    return problem("warning", f"{M.MANIFEST}: requires.workshop",
+                   f"{why}, but requires.workshop is {has or 'not given'}: 无限工坊 before {LAB_WORKSHOP} does not "
+                   f"know lab, takes hear entries in lowercase only and has no wuxiankit.lab, so the extension may "
+                   f"not start there",
+                   f"write \"requires\": {{\"workshop\": \"{LAB_WORKSHOP}\"}} in {M.MANIFEST}: an older workshop "
+                   f"then says requires_unmet, and the player updates it")
+
+
+def lab_state_hear(m, sources, described, local_ids):
+    """the first hear entry of the state tree's source (state:<path>) the extension writes; None when it has none"""
+    for entry, _ in hear_entries(sources, described) + manifest_hears(m):
+        if lab_hear_module(entry) is not None and entry.split(":", 1)[0] not in local_ids:
+            return entry
+    return None
+
+
 def manifest_hears(m):
     """[(entry, where)] of the hear entries a manifest writes: its apps' hear and their reactions' hear"""
     out = []
@@ -754,6 +779,8 @@ def checked(m, described, kit, online, entries, deadline, out, modules=None):
     out += enum_problems(decls)
     out += lab_lua_problems(folder, m.get("addons"), labs, deadline)
     out += lab_unmet_problems(m, modules)
+    if m.get("lab"):
+        out += [x for x in [lab_requires_problem(m, "its manifest declares lab modules (a preview)")] if x]
     if not m.get("run"):
         return
     lab = dict(declared=m.get("lab") or {}, said=set(), modules=modules)
@@ -802,6 +829,9 @@ def checked(m, described, kit, online, entries, deadline, out, modules=None):
             out.append(unreadable(src.rel, e))
     out += hear_problems(sources, described, game, lua, online)
     out += lab_hear_problems(m, sources, described, local_ids, lab)
+    heard = None if m.get("lab") else lab_state_hear(m, sources, described, local_ids)
+    if heard:
+        out += [x for x in [lab_requires_problem(m, f"it hears {heard[:80]} (the lab module state, a preview)")] if x]
 
 
 def source_calls(src, eid, own, local, lua, game, kit, online, bare, unchecked, deadline, lab=None):

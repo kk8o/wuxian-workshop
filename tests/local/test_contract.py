@@ -730,6 +730,35 @@ class Lab(Folder):
     def lab(self, problems):
         return [p for p in problems if "lab" in p["message"] or "lab" in p["where"].lower()]
 
+    def manifest(self, addons=None, **fields):
+        fields.setdefault("requires", {"workshop": "0.10.4"})            # (what a lab extension writes: see below)
+        return super().manifest(addons, **fields)
+
+    def test_the_workshop_it_requires(self):
+        """0.10.3 and older know no lab, take hear entries in lowercase only, have no wuxiankit.lab: the extension
+        says it needs 0.10.4, or it is warned (once)"""
+        self.write("main.py", self.MAIN)
+        for requires in ({}, {"workshop": "0.10.3"}, {"kit": "0.10.0"}):
+            found = self.found(self.manifest(lab={"state": 1, "sm": 1}, requires=requires), kit=self.TABLE,
+                               online=True)
+            self.assertEqual([p["where"] for p in found], ["wuxian-extension.json: requires.workshop"], found)
+            self.assertEqual(found[0]["level"], "warning")
+            self.assertIn("its manifest declares lab modules (a preview), but requires.workshop is", found[0]["message"])
+            self.assertIn("无限工坊 before 0.10.4 does not know lab", found[0]["message"])
+            self.assertIn('write "requires": {"workshop": "0.10.4"} in wuxian-extension.json', found[0]["hint"])
+        for workshop in ("0.10.4", "0.11.0", "1.0"):
+            self.assertEqual(self.found(self.manifest(lab={"state": 1, "sm": 1}, requires={"workshop": workshop}),
+                                        kit=self.TABLE, online=True), [])
+        self.write("main.py", 'from wuxiankit import Extension\next = Extension()\n\n\n'
+                              '@ext.on("state:ui.window.MailFrame")\ndef mail(item):\n    pass\n\n\n'
+                              '@ext.on("state:ui.auction")\ndef auction(item):\n    pass\n')
+        found = self.found(self.manifest(requires={}))                    # a hear without lab: that warning too
+        self.assertEqual([p["where"] for p in found], ["main.py:5: state:ui.window.MailFrame",
+                                                       "wuxian-extension.json: requires.workshop"], found)
+        self.assertIn("it hears state:ui.window.MailFrame (the lab module state, a preview)", found[1]["message"])
+        self.write("main.py", "from wuxiankit import Extension\next = Extension()\n")
+        self.assertEqual(self.found(self.manifest(requires={})), [])      # no lab at all: nothing to say
+
     def test_calls_and_hears_of_a_module_that_is_not_declared(self):
         self.write("main.py", self.MAIN)
         found = self.found(self.manifest(), kit=self.TABLE, online=True)

@@ -518,9 +518,14 @@ An extension that uses a module says so, with the lowest version of the module i
   "id": "watcher",
   "title": "观察",
   "run": ["python", "main.py"],
+  "requires": {"workshop": "0.10.4"},
   "lab": {"state": 1, "sm": 1}
 }
 ```
+
+- Write `"requires": {"workshop": "0.10.4"}` with it: 无限工坊 0.10.3 and older do not know `lab`, take hear entries
+  in lowercase only (`state:ui.window.MailFrame` is refused there) and have no `wuxiankit.lab`, so the extension
+  may not start on them. With the requirement an older workshop says `requires_unmet` and the player updates it.
 
 - `lab` is an object: module id (lowercase letters, digits and `_`, a letter first) to a whole number from 1; at
   most 16 modules.
@@ -536,7 +541,8 @@ An extension that uses a module says so, with the lowest version of the module i
 - So the code stands a module that is not there: `ext.call("lab.state.get", ...)` is refused (`no_capability`)
   while the module is off, and in Lua `WuxianKit:Lab("state")` answers `nil`.
 - `extension_check` and `extension_load` warn of: a call of `lab.<module>.<name>` or an `@ext.on("state:...")`
-  whose module the manifest's `lab` does not name; `WuxianKit:Lab("<module>")` in an addon's Lua without the module
+  whose module the manifest's `lab` does not name; a manifest that declares `lab` or hears `state:` without
+  `requires.workshop` 0.10.4 or later; `WuxianKit:Lab("<module>")` in an addon's Lua without the module
   in that addon's `X-Wuxian-Lab`; a declared module that is off, too old or absent in the game as it was last read.
 - `state:<path>` is heard by a path of the state tree: segments of letters, digits and `_` joined by dots,
   written as the tree writes them, capitals too (`@ext.on("state:ui.window.MailFrame.open")`), at most 8 segments
