@@ -214,9 +214,18 @@ class Pool(unittest.TestCase):
         self.hello(c.slot, features=6, sid=10)          # an older WoWBridge: no n=, and not POOLED
         self.assertEqual(c.pool, MB.LEGACY_POOL)
         (welcome,) = self.welcomes()
-        self.assertNotIn(b";pool=", welcome)            # an older addon is not told
+        self.assertIn(b";pool=%d" % MB.POOL, welcome)   # said all the same: an older addon reads past it
         c.on_frame(F.TYPE_CONTROL, 11, 1, b"PONG;id=1;k=%d;f=7;v=0.10.4;n=16384" % c.slot, 0, 1)
         self.assertEqual(c.pool, MB.POOL)               # a PONG says it too (a session seen without its HELLO)
+
+    def test_a_session_seen_without_its_hello_is_told_the_pool(self):
+        """this program started again while a session was on: its first frame is a heartbeat, its features are not known
+        yet, and its WELCOME says pool= all the same (an addon with POOLED that hears none counts LEGACY_POOL: past slot
+        4,096 its panel said that no slot is left)"""
+        self.c.outbox = [r for r in self.c.outbox if r[0] != MB.WELCOME]
+        self.c.on_frame(F.TYPE_CONTROL, 12, 1, b"HB;n=1;k=%d;m=1" % self.c.slot, 0, 1)
+        (welcome,) = self.welcomes()
+        self.assertIn(b";pool=%d" % MB.POOL, welcome)
 
     def test_full_follows_the_pool(self):
         c = self.c
@@ -254,6 +263,19 @@ class Pool(unittest.TestCase):
         c.standby = True
         c.new_process("P1-1")
         self.assertEqual((c.slot, c.pool), (101, MB.LEGACY_POOL))
+
+    def test_a_program_started_again_at_the_old_pools_last_slot(self):
+        """the last slot of the old pool holds a packet: taken as LEGACY_POOL this program was full at once (it wrote no
+        "here", so the addon that stood by never said its pool); it goes on past it, and an older addon's HELLO says full"""
+        mail = MB.mail_dir(self.addons)
+        (mail / f"{MB.LEGACY_POOL:05d}.ttf").write_bytes(b"x")
+        c = self.c = link.Companion(self.addons, clock=lambda: self.t, log=lambda text: None, ping_every=1e9)
+        c.standby = True
+        c.new_process("P1-1")
+        self.assertEqual((c.slot, c.pool, c.full), (MB.LEGACY_POOL + 1, MB.POOL, False))
+        self.hello(c.slot, features=6)                  # an older addon after all: it reads no further
+        self.assertEqual(c.pool, MB.LEGACY_POOL)
+        self.assertTrue(c.full)
 
     def test_the_mailbox_files(self):
         """install makes what is missing and says which; reset and last_written read the folder once"""

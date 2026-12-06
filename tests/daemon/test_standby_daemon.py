@@ -236,7 +236,7 @@ class Doorbell(Home):
         self.assertTrue(comp.link_up)
         self.assertEqual(comp.place, (40, 50, 1280, 720))
         welcome = [r for r in comp.outbox if r[0] == MB.WELCOME]
-        self.assertTrue(welcome[0][1].endswith(b";idle=3"))
+        self.assertIn(b";idle=3;", welcome[0][1] + b";")
 
     def test_a_bye_read_again_opens_nothing(self):
         comp = self.comp()

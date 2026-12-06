@@ -40,6 +40,8 @@ FAKE = textwrap.dedent(r'''
             continue
         if method == "initialize":
             out({"jsonrpc": "2.0", "id": i, "result": {"capabilities": {}, "worker": os.getpid()}})
+            if os.environ.get("FAKE_DIE") and os.path.exists(os.environ["FAKE_DIE"]):
+                os._exit(0)                              # (ready, initialized, and over)
         elif method == "subscriptions/listen":
             out({"jsonrpc": "2.0", "method": "notifications/subscriptions/acknowledged",
                  "params": {"_meta": {"io.modelcontextprotocol/subscriptionId": i}}})
@@ -50,6 +52,12 @@ FAKE = textwrap.dedent(r'''
             os._exit(3)
         elif method == "ask":
             out({"jsonrpc": "2.0", "id": "s1", "method": "roots/list"})
+            out({"jsonrpc": "2.0", "id": i, "result": {"worker": os.getpid()}})
+        elif method == "hang":
+            pass                                         # (a call the client cancels: never answered)
+        elif method == "ask_and_give_up":
+            out({"jsonrpc": "2.0", "id": "s2", "method": "roots/list"})
+            out({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": "s2"}})
             out({"jsonrpc": "2.0", "id": i, "result": {"worker": os.getpid()}})
         else:
             out({"jsonrpc": "2.0", "id": i, "result": {"worker": os.getpid(), "method": method}})
@@ -117,9 +125,10 @@ class FrontCase(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         tmp = Path(self.tmp.name)
         (tmp / "fake.py").write_text(FAKE, encoding="utf-8")
-        self.log, self.flag = tmp / "log", tmp / "fail"
+        self.log, self.flag, self.die = tmp / "log", tmp / "fail", tmp / "die"
         self.log.mkdir()
-        self.env = mock.patch.dict(os.environ, {"FAKE_LOG": str(self.log), "FAKE_FAIL": str(self.flag)})
+        self.env = mock.patch.dict(os.environ, {"FAKE_LOG": str(self.log), "FAKE_FAIL": str(self.flag),
+                                                "FAKE_DIE": str(self.die)})
         self.env.start()
         self.code = [1]
         self.out, self.err = Lines(), Err()
@@ -236,6 +245,26 @@ class Front(FrontCase):
         self.send({"jsonrpc": "2.0", "id": "s1", "result": {"roots": []}})
         self.swapped(old)
 
+    def test_a_cancelled_call_does_not_hold_the_swap_back(self):
+        """the worker answers a cancelled request no more (the MCP package drops its result): once the client cancelled
+        it, it is not under way, and the next change of the code is taken"""
+        pid, old = self.ask(1)["result"]["worker"], self.front.worker
+        self.send({"jsonrpc": "2.0", "id": 7, "method": "hang"})
+        time.sleep(0.2)
+        self.changed()
+        time.sleep(0.6)
+        self.assertIs(self.front.worker, old)                # under way: no swap
+        self.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 7}})
+        self.swapped(old)
+        self.assertEqual(self.received(pid)[-1]["method"], "notifications/cancelled")   # passed on to the worker
+
+    def test_a_request_the_worker_gave_up_does_not_hold_the_swap_back(self):
+        old = self.front.worker
+        self.send({"jsonrpc": "2.0", "id": 1, "method": "ask_and_give_up"})
+        self.out.until(lambda m: m.get("id") == 1)
+        self.changed()
+        self.swapped(old)                                    # the client never answered s2
+
     def test_new_code_that_does_not_start(self):
         """the old worker stays and serves; the failure is in the front's state for the reports; once the code changes
         again (fixed) it is taken"""
@@ -243,9 +272,10 @@ class Front(FrontCase):
         self.flag.write_text("x")
         self.changed()
         deadline = time.monotonic() + 30
-        while self.front.failed is None and time.monotonic() < deadline:
+        state = {}
+        while not state.get("failed") and time.monotonic() < deadline:   # (the file: written a moment after front.failed)
             time.sleep(0.05)
-        state = fronts.front_state(dict(dir=str(self.front.dir)))
+            state = fronts.front_state(dict(dir=str(self.front.dir)))
         self.assertIn("SyntaxError", state["failed"]["error"])
         self.assertEqual(self.ask(2)["result"]["worker"], old)
         time.sleep(0.4)                                      # the same code is not tried again
@@ -255,6 +285,60 @@ class Front(FrontCase):
         self.swapped(worker)
         self.assertNotEqual(self.ask(3)["result"]["worker"], old)
         self.assertIsNone(fronts.front_state(dict(dir=str(self.front.dir)))["failed"])
+
+    def test_a_new_worker_that_ends_once_it_is_ready(self):
+        """it said READY, answered initialize and ended before it was the worker: its end was nobody's then, so it must
+        not take the old one's place (the session had a dead worker and no answers). The old one stays"""
+        old, worker = self.ask(1, "initialize", protocolVersion="2025-06-18")["result"]["worker"], self.front.worker
+        ask = self.front.ask
+
+        def asked(new, msg, timeout):                        # (the end is seen before the front goes on: no race here)
+            answer = ask(new, msg, timeout)
+            new.proc.wait(10)
+            deadline = time.monotonic() + 10
+            while not new.ended and time.monotonic() < deadline:
+                time.sleep(0.01)
+            return answer
+        self.front.ask = asked
+        self.die.write_text("x")
+        self.changed()
+        deadline = time.monotonic() + 30
+        while self.front.failed is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertIn("ended with code 0", self.front.failed["error"])
+        self.assertIs(self.front.worker, worker)
+        self.assertFalse(worker.retired)
+        self.assertEqual(self.ask(2)["result"]["worker"], old)
+        self.front.ask = ask
+        self.die.unlink()                                    # code that stays: taken
+        self.changed()
+        self.swapped(worker)
+        self.assertNotEqual(self.ask(3)["result"]["worker"], old)
+
+    def test_the_folders_killed_fronts_left(self):
+        """a front that is killed never removes its folder: the next one's start removes those whose process is no
+        more, or whose pid another process got since; a running front's stays, and what is no front's folder"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            gone = subprocess.Popen([sys.executable, "-c", "pass"])
+            gone.wait(30)
+            names = dict(dead=f"wuxian-mcp-{gone.pid}-abc_1", own=f"wuxian-mcp-{os.getpid()}-abc_2",
+                         live=f"wuxian-mcp-{os.getpid()}-abc_3", again=f"wuxian-mcp-{os.getpid()}-abc_4",
+                         other="wuxian-mcp-notes", file=f"wuxian-mcp-{gone.pid}-abc_5")
+            for word, name in names.items():
+                if word == "file":
+                    (root / name).write_text("x")
+                else:
+                    (root / name).mkdir()
+                    (root / name / "state.json").write_text("{}")
+            started = {gone.pid: None, os.getpid(): time.time() - 3600, 77: time.time() - 3600}
+            with mock.patch("wuxianworkshop.core.game.process_start", started.get):
+                self.assertEqual(fronts.sweep(root, own=77), 1)                  # the dead one's
+                self.assertEqual(sorted(p.name for p in root.iterdir()), sorted(set(names.values()) - {names["dead"]}))
+                started[os.getpid()] = time.time() + 60                           # the pid was given again since
+                self.assertEqual(fronts.sweep(root, own=77), 3)
+            self.assertEqual(sorted(p.name for p in root.iterdir()), sorted([names["other"], names["file"]]))
+            self.assertEqual(fronts.sweep(root / "none"), 0)                      # no such folder: no error
 
     def test_a_crash(self):
         """the call under way is answered with an error, and the next one goes to a new worker"""

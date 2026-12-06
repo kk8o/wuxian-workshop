@@ -1165,6 +1165,31 @@ class FollowingAnExtension(unittest.TestCase):
         self.assertRegex(self.m.who, r"^act\.\d+$")                                # the extension's id and a number
         self.assertEqual(self.m.snapshot(COLLECT), {"run": 1, "phase": "running"})
 
+    def test_the_link_up_wakes_one_that_gave_up_asking(self):
+        """the game was away for long, its machines do not run when it is back: no record comes for hours, and an
+        extension cannot ask the link's state; the workshop's link notification has it asked at the next tick"""
+        self.game.machine("mail.collect", run=1, phase="running")
+        self.assertTrue(self.m.ready)
+        self.game.down = True
+        with quiet():
+            for _ in range(lab.AWAY_TRIES):
+                self.m.resync()
+        self.assertEqual((self.m.idle, self.m.stale), (True, True))
+        self.game.down = None
+        self.clock.advance(100.0)
+        base = len(self.t.calls)
+        self.m.tick()
+        self.assertEqual((len(self.t.calls), self.m.idle), (base, True))            # 900 s are not over: not asked
+        self.t.link_up(8)
+        self.assertFalse(self.m.idle)
+        self.m.tick()
+        self.assertGreater(len(self.t.calls), base)
+        self.assertEqual((self.m.stale, self.m.get(f"{COLLECT}.run")), (False, 1))
+        self.t.link_up(9)                                                           # one that reads well: nothing asked
+        base = len(self.t.calls)
+        self.m.tick()
+        self.assertEqual(len(self.t.calls), base)
+
     def test_records_come_as_heard_items(self):
         self.game.machine("mail.collect", run=1, phase="running", pub={"keys": {"F": True}})
         self.game.set("ui.window.MailFrame.open", True)

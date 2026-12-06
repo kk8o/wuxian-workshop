@@ -696,6 +696,9 @@ The library:
   do. Any other exception fails it too and its traceback goes to the log.
 - `ext.option(name, kind=, default=, title=, hint=, choices=, min=, max=, step=, unit=)` -> `opt.get()`;
   `@ext.on_options` runs `fn(values)` after the player changed them; `ext.options` is all values.
+- `@ext.on_link` runs `fn(info)` when the workshop says the game can be told things again (`{state: "up", session}`:
+  a login, a UI reload, the window is back, a session opened while the link stood by). It comes often: ask the game
+  on it only for what you gave up asking.
 - `ext.source(name, title=, doc=)` -> `src.emit(data)`, from any thread.
 - `ext.data`: a `Path`, the folder for what the extension keeps (`WUXIAN_EXTENSION_DATA`; see Packages), made when
   it is first asked for. `extension_load` and `extension_check` run `tests/` with an empty temporary folder
@@ -888,7 +891,8 @@ def collected(seconds=60):
 - `lab.state.follow(ext, prefixes)` gives a `Mirror`: a read-only copy of those prefixes. It declares the hears
   `state:<prefix>`, reads the game once (`lab.state.watch`, `get`, `changes`) and again only when it must: a gap
   in the records, `lost`, or the game reloaded. A thread ticks it four times a second. `mirror.ready` is False
-  until the first read.
+  until the first read. After six reads in a row failed (the game is away) it asks every 15 minutes only, and at
+  once when a record comes or the workshop says the link is up.
 - An item of the source `state` is the record itself with what WuxianKit adds: `{id, source, time, seq, t, by?,
   cause?, path, to | gone | note, batch?, epoch, prev}`. `epoch` is the UI session; `prev` is the `seq` of the
   record that hear entry gave before (0 for its first). The mirror goes by them: a `prev` it never saw means
@@ -1000,6 +1004,9 @@ Workshop to extension:
 - notification `options {options: {name: value}}`: all values, after one changed.
 - notification `cancel {id}`: the workshop no longer waits for the request `id` (its time is up, or whoever asked is
   gone). Stop the work; an answer that still comes is dropped.
+- notification `link {state: "up", session}`: the game can be told things again (a login, a UI reload, the window
+  is back, a session opened while the link stood by). `session` is the UI session, or null. It comes often; ask the
+  game on it only for what you gave up asking. Read past it, and past any notification you do not know.
 
 Extension to workshop:
 

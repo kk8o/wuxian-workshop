@@ -4,7 +4,6 @@ one that started under an older WoWBridge (no pool kept, files replaced and /rel
 folder; the slots left count the smaller of the addon's pool and the app's (pool= in its WELCOME, none from an older
 app); a saved next slot past the pool is full."""
 import unittest
-from unittest import mock
 
 from tests.support.wowmock import Session, lupa
 from wuxianworkshop.core import frame as F, mailbox
@@ -68,8 +67,8 @@ class Pool(unittest.TestCase):
 
     def test_an_older_app_writes_the_old_pool(self):
         """an app before 0.10.4 says no pool= in its WELCOME: the addon counts the 4,096 slots it writes at most"""
-        with mock.patch.object(link, "POOLED", 99):       # (this one no longer tells the addon its pool)
-            s = self.start()
+        s = self.start()
+        s.lua.execute(b"local ns = ... ns.Link.Welcome('v=0.10.3;s=1;mode=3;hb=15')", s.ns)   # an older app's
         self.assertEqual(self.lua(s, "ns.Mailbox.Pool()"), mailbox.POOL)
         self.assertEqual(self.lua(s, "ns.Mailbox.Usable()"), mailbox.LEGACY_POOL)
         self.assertEqual(self.lua(s, "ns.Link.SlotsLeft()"), mailbox.LEGACY_POOL - self.lua(s, "ns.Mailbox.Next()") + 1)

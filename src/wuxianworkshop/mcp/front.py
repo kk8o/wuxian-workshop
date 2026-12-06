@@ -27,6 +27,7 @@ front's: state.json, written by the front; presence.json, the worker's own state
 mcp/presence.py). The folder is removed when the front ends."""
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -48,6 +49,8 @@ LIST_CHANGES = (("toolsListChanged", "notifications/tools/list_changed"),
                 ("promptsListChanged", "notifications/prompts/list_changed"))
 SUBSCRIPTION_ID = "io.modelcontextprotocol/subscriptionId"
 CANCELLED = "notifications/cancelled"
+LEFT = re.compile(r"^wuxian-mcp-(\d+)-[a-z0-9_]+$")   # a front's folder in the temp folder: its pid, mkdtemp's letters
+LEFT_SLACK = 2.0             # seconds a process may seem to have started after its folder was made (two clocks' rounding)
 MODERN = "2026-07-28"        # the protocol versions from this one on carry their envelope on every request
 
 
@@ -107,12 +110,36 @@ def encode(msg):
     return (json.dumps(msg, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
 
 
+def sweep(root=None, own=None):
+    """the folders that fronts which were killed left in the temp folder (wuxian-mcp-<pid>-...: their cleanup never
+    ran, one folder each time): removed when no process has that pid, or one that started after the folder was made
+    (the pid was given again). own: this front's pid, whose folder stays. How many were removed; never an error"""
+    removed = 0
+    try:
+        from ..core.game import process_start
+        own = os.getpid() if own is None else own
+        for path in Path(root or tempfile.gettempdir()).iterdir():
+            m = LEFT.match(path.name)
+            if m is None or int(m.group(1)) == own or not path.is_dir():
+                continue
+            st = path.stat()
+            started = process_start(int(m.group(1)))
+            if started is not None and started <= getattr(st, "st_birthtime", st.st_ctime) + LEFT_SLACK:
+                continue                             # its front may still run
+            shutil.rmtree(path, ignore_errors=True)
+            removed += not path.exists()
+    except Exception:
+        pass
+    return removed
+
+
 class Worker:
     """one `wuxian mcp --worker` process and the threads that read it"""
 
     def __init__(self, front, n):
         self.front, self.n = front, n
         self.retired = False
+        self.ended = False                           # its stdout closed: the process is over
         self.ready = threading.Event()
         self.tail = []                               # its last stderr lines, for a failure's text
         self.proc = subprocess.Popen(front.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -133,6 +160,7 @@ class Worker:
     def read_out(self):
         for line in iter(self.proc.stdout.readline, b""):
             self.front.from_worker(self, line)
+        self.ended = True
         self.front.worker_ended(self)
 
     def read_err(self):
@@ -257,6 +285,9 @@ class Front:
             elif is_request(msg):
                 with self.lock:
                     self.waits.add(key(msg["id"]))
+            elif msg.get("method") == CANCELLED:     # it gave its own request up: the client answers it no more
+                with self.lock:
+                    self.waits.discard(key((msg.get("params") or {}).get("requestId")))
             elif msg.get("method") == "notifications/subscriptions/acknowledged":
                 sid = ((msg.get("params") or {}).get("_meta") or {}).get(SUBSCRIPTION_ID)
                 with self.lock:
@@ -326,8 +357,11 @@ class Front:
             elif method == "notifications/initialized":
                 self.inited = msg
             elif method == CANCELLED:
+                # a cancelled request is answered no more (the MCP package 2.x drops its result), so it is not under
+                # way from here on: left there, one interrupted call would hold every later swap back
                 rid = (msg.get("params") or {}).get("requestId")
                 self.listens.pop(key(rid), None)
+                self.under_way.pop(key(rid), None)
 
     def idle(self):
         with self.lock:
@@ -383,6 +417,9 @@ class Front:
         for msg in listens:
             new.send(encode(msg))
         old, self.worker = self.worker, new
+        if new.ended:                                # it ended once it was ready, before it was the worker: its
+            self.worker = old                        # reader told worker_ended of a process that was nobody's yet, so
+            return self.give_up(new, stamp)          # no other was started for it. The old one stays
         self.loaded, self.failed = stamp, None
         if old is not None:
             old.quit()
@@ -447,8 +484,13 @@ class Front:
             self.cleanup()
             return first.proc.poll() or 1
         self.worker = first
+        if first.ended:                              # (over between READY and here: nobody was told)
+            self.note(first.why())
+            self.cleanup()
+            return first.proc.poll() or 1
         self.write_state()
         threading.Thread(target=self.watch, name="wuxian-front-watch", daemon=True).start()
+        threading.Thread(target=sweep, kwargs=dict(own=self.pid), name="wuxian-front-sweep", daemon=True).start()
         try:
             for line in iter(stdin.readline, b""):
                 if self.closing.is_set():

@@ -401,8 +401,11 @@ class Proposals(Base):
         self.fake.on_call.clear()
         orig = self.fake.pick
         self.fake.pick = lambda body: (reload(body), orig(body))[1]
-        base = len(self.fake.calls("kit.proposal"))
-        p = self.kit.wait(pid, timeout=200)
+        base, t0 = len(self.fake.calls("kit.proposal")), self.clock.t
+        with self.assertRaises(wk.WuxianError) as e:      # ... and it is gone: said at once, not waited out
+            self.kit.wait(pid, timeout=200)
+        self.assertEqual(e.exception.code, "no_proposal")
+        self.assertLessEqual(self.clock.t - t0, wk.ASK_EVERY)                     # (the long-poll that saw the reload)
         self.assertEqual(len(self.fake.calls("kit.proposal")) - base, 2)          # the first look, and the reload's
 
     def test_wait_times_out_and_unknown_proposals(self):

@@ -909,6 +909,15 @@ class Host:
             c["count" if told else "dropped"] += 1
         return told
 
+    def link_up(self, session=None):
+        """the game can be told things again (the daemon's link came up: a login, a UI reload, the window back, a
+        session opened from standby): every extension whose process runs is told the notification link {state: "up",
+        session} (session: the UI session, None when it is not known). Nothing waits for one that does not run, and
+        an extension that knows no such notification reads past it. How many were told"""
+        with self.lock:
+            procs = [proc for eid, proc in self.procs.items() if self.is_running(eid)]
+        return sum(1 for proc in procs if proc.notify("link", dict(state="up", session=session)))
+
     def tell(self, eid, text):
         """a line of the workshop's in an extension's output (extension_logs)"""
         if isinstance(eid, str) and eid in self.ids():

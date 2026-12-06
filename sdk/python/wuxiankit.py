@@ -415,7 +415,8 @@ class Client:
         asks the game (kit.proposal: an event may have been lost), not while the link stands by (each ask would open
         a session, and an event of the game comes up with the next one anyway), and at once when the game's UI session
         changed (a reload drops the proposals that have not run), as the MCP's wk_wait does.
-        WuxianError code no_proposal: the game has no such proposal (a UI reload drops the ones that have not run)"""
+        WuxianError code no_proposal: the game has no such proposal (a UI reload drops the ones that have not run),
+        at the start or when it is asked again while waiting"""
         first = self.events("kit.proposal", since=-1, wait=0, limit=1)
         mark, session = first.get("next", -1), first.get("session")
         now = self.proposal(proposal_id)
@@ -446,7 +447,10 @@ class Client:
                 asked = self.clock()                    # (standing by: looked again in ASK_EVERY s)
                 if reloaded or self.link_state() != "standby":
                     fresh = self.proposal(proposal_id)  # nothing heard: an event may have been lost
-                    if fresh and fresh.get("state"):
+                    if fresh is None:                   # dropped (a reload): no end will come, so not waited for
+                        raise WuxianError(f"no proposal #{proposal_id} in the game any more: it did not run (a UI "
+                                          f"reload drops the ones that have not run)", "no_proposal")
+                    if fresh.get("state"):
                         now = fresh
                         if now["state"] in FINAL:
                             return now
@@ -1901,6 +1905,9 @@ class Extension:
         heard {entry, item} (an item one of its hears matched, while the process runs: once per item, entry the first
           hear that matched; no cooldown, at most 600 a minute; each @ext.on function whose entries and when hear the
           item gets it)
+        link {state: "up", session} (the game can be told things again: a login, a UI reload, the window back, a
+          session opened while the link stood by; session: the UI session or None; the on_link functions get it. A
+          workshop before 0.10.4 tells none)
       extension -> workshop, notifications: event {source: name, data: {...}}; report {app, key, state, step?, text?,
         done?, total?, retry?, data?} (ext.report: how a piece of the work of an app it drives stands)
       extension -> workshop, request: call {cap: "<capability id>", args, chain?} -> its result | error
@@ -1927,6 +1934,7 @@ class Extension:
         self._options: dict = {}
         self._values: dict = {}
         self._on_options: list = []
+        self._on_link: list = []
         self._lock = threading.RLock()                   # values, pending calls, running jobs
         self._wlock = threading.Lock()                   # one line at a time on stdout
         self._write: Optional[Callable[[bytes], None]] = None
@@ -2061,6 +2069,14 @@ class Extension:
         """fn(values) after the player changed the options (values: all of them, by name); usable as a decorator.
         Not called at initialize: read them with opt.get() in setup"""
         self._on_options.append(fn)
+        return fn
+
+    def on_link(self, fn: Callable[[dict], Any]) -> Callable[[dict], Any]:
+        """fn(info) when the workshop says the game can be told things again (the notification link): info {state:
+        "up", session: the UI session or None}; usable as a decorator. It comes with every session the link opens
+        while it stands by, so ask the game on it only for what was given up (lab.state.follow's mirror does: one
+        that waits AWAY_IDLE asks again). A workshop before 0.10.4 never says so"""
+        self._on_link.append(fn)
         return fn
 
     def app(self, app_id: str) -> Callable[[Callable[[dict], Any]], Callable[[dict], Any]]:
@@ -2414,6 +2430,9 @@ class Extension:
             self._wake(mid, params)
         elif method == "heard" and "id" not in msg:
             self._heard(params)
+        elif method == "link" and "id" not in msg:
+            for fn in list(self._on_link):
+                self._spawn(self._run_hook, fn, params, "on_link")
         elif method == "cancel":
             self._cancel(params.get("id"))
         elif method == "ping":
@@ -2665,11 +2684,11 @@ class Extension:
                 self._error(mid, FAILED, f"{cid}: the result is not JSON ({e})")
 
     @staticmethod
-    def _run_hook(fn, values) -> None:
+    def _run_hook(fn, values, what: str = "on_options") -> None:
         try:
             fn(values)
         except Exception:
-            print("on_options failed:", file=sys.stderr)
+            print(f"{what} failed:", file=sys.stderr)
             traceback.print_exc(file=sys.stderr)
 
     def _spawn(self, fn, *args) -> None:
@@ -3020,6 +3039,13 @@ class ExtensionTest:
             self.initialize()
         self.options = dict(options)
         self.notify("options", {"options": self.options})
+        self.settle()
+
+    def link_up(self, session: Optional[int] = None) -> None:
+        """the workshop says the game can be told things again: the link notification; waits for on_link"""
+        if self.described is None:
+            self.initialize()
+        self.notify("link", {"state": "up", "session": session})
         self.settle()
 
     def next_event(self, source: Optional[str] = None, timeout: Optional[float] = None) -> dict:

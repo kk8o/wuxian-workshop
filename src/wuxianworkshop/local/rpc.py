@@ -23,7 +23,8 @@ Protocol 2. The workshop asks (requests):
 
 and tells (notifications): options {options} when the player changed them (all of them); cancel {id}: the workshop no
 longer waits for request id (it timed out, or its caller went away), an answer to it is dropped; heard {entry, item}:
-an item one of its hears matched (entry: the first that did), while it runs, at most 600 a minute (host.py heard).
+an item one of its hears matched (entry: the first that did), while it runs, at most 600 a minute (host.py heard);
+link {state: "up", session}: the game can be told things again (host.py link_up; an extension may read past it).
 The extension tells
 event {source, data} and report {app, key, state, step?, text?, done?, total?, retry?, data?} (how a piece of its work
 stands, for the game to show: validate.check_report) and asks call {cap, args, chain?}; what the workshop does with

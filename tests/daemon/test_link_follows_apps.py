@@ -387,10 +387,10 @@ class LoopSaysTheGameIsGone(unittest.TestCase):
         finally:
             case.doCleanups()
 
-    def test_a_new_window_whose_last_process_exited_unseen(self):
-        """the window of the next game came in the round after the last one's went (or no round saw none): the last
-        process has exited, so the mailbox is emptied and proc.ttf says "?" before the new one is taken on; its addon,
-        which reads "?", starts at slot 1 with the whole pool"""
+    def test_another_client_that_ran_beside_the_last_one(self):
+        """the window of another game process right after the last one's, with no round without a window between: a
+        second client that ran beside it. Its addon may have read the slots (the client keeps them), so the mailbox is
+        not emptied and proc.ttf stays: the writing goes on after the last slot, where that addon waits"""
         import time
         from tests.daemon.test_standby_daemon import Loop
         from wuxianworkshop.core import mailbox as MB
@@ -404,15 +404,17 @@ class LoopSaysTheGameIsGone(unittest.TestCase):
                 case.make()
                 case.rounds(3)
                 MB.write_slot(case.addons, 5, 1, 0, [(MB.TEXT, b"for the last process")])
+                stamp = MB.read_proc(case.addons)
                 del started[os.getpid()]                                      # it exited
-                started[4242] = time.time() - 30                              # the next one, seen 30 s late
+                started[4242] = time.time() - 30                              # the other one: 30 s old already
                 case.win = Window(hwnd=2, pid=4242, exe="", title="魔兽世界", x=0, y=0, w=case.win.w, h=case.win.h,
                                   dpi=96, minimized=False)
                 case.rounds(1)
-            self.assertTrue(any(n.startswith("the game has exited") for n in case.notes), case.notes)
-            self.assertEqual(MB.read_proc(case.addons), "?")
-            self.assertIsNone(MB.read_slot(case.addons, 5))
+            self.assertFalse(any(n.startswith("the game has exited") for n in case.notes), case.notes)
+            self.assertEqual(MB.read_proc(case.addons), stamp)
+            self.assertIsNotNone(MB.read_slot(case.addons, 5))
             self.assertEqual(case.loop.pid[0], 4242)
+            self.assertTrue(any("writing from mailbox slot 6" in n for n in case.notes), case.notes)
         finally:
             case.doCleanups()
 

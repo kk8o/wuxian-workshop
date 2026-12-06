@@ -23,7 +23,8 @@ With apps it declares two more capabilities: wakes {} (see: the wakes it got, in
 the report notification with that object as it is).
 
 What it hears: FIXTURE_HEARS (JSON, a list) is what its initialize answers as hears. It keeps the notifications heard
-{entry, item} it is told, in order; with hears it declares the capability heard {} (see: them).
+{entry, item} it is told, in order; with hears it declares the capability heard {} (see: them). The notifications link
+it is told come after them in that list, as {link: its params}.
 """
 import json
 import os
@@ -254,6 +255,9 @@ def main():
         elif method == "heard":
             with lock:
                 state["heard"].append(params)
+        elif method == "link":
+            with lock:
+                state["heard"].append({"link": params})
 
 
 if __name__ == "__main__":

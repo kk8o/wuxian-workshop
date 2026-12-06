@@ -1492,9 +1492,11 @@ class Service:
         """(worker thread) the game can be told things again and no kit.ready says so: this program started while
         the game ran on, the game was covered, minimized or behind a loading screen, or a session opened from
         standby. The local extensions' apps are reconciled when a round is owed, else the drive hears the link is up
-        (LocalApps.came_up); the reactions' temporary app is made what was asked of it meanwhile. After a login or a
-        reload this comes first and kit.ready does it again"""
+        (LocalApps.came_up); the reactions' temporary app is made what was asked of it meanwhile; the extensions'
+        processes are told link (Host.link_up: a mirror of theirs that gave up asking asks again). After a login or
+        a reload this comes first and kit.ready does it again"""
         self.apps.came_up(sid)
+        self.local.link_up(sid)
         self.soon(self.localext.reactions_hear_again(owed=True))
         self.soon(self.labside.look())        # the lab's modules, when an extension declares one and none are known
 

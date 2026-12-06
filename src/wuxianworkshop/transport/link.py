@@ -92,9 +92,10 @@ last SLOT_HOURS at that rate, as well as at SLOT_WARN.
 The pool (12-06, 0.10.4): an addon with link features POOLED (f=7) says in its HELLO and PONG how many slots it reads in
 this game process (n=, once it has read proc.ttf: 16,384, or 4,096 for a process that started under an older WoWBridge:
 the client found only the files there at its start); the companion writes no further than that or its own MB.POOL, the
-smaller (pool), and an addon that says no n= and no POOLED reads MB.LEGACY_POOL. To an addon with POOLED its WELCOME says
-pool=<MB.POOL>, the most this program writes, so that its panel counts the slots both sides use; an older addon reads
-past it, and an addon that hears no pool= (an older app) counts LEGACY_POOL.
+smaller (pool), and an addon that says no n= and no POOLED reads MB.LEGACY_POOL. Every WELCOME says pool=<MB.POOL>, the
+most this program writes, so that the panel of an addon with POOLED counts the slots both sides use (also in a session
+seen without its HELLO, whose features are not known yet); an older addon reads past it, and an addon that hears no
+pool= (an older app) counts LEGACY_POOL.
 """
 import os
 import re
@@ -486,12 +487,15 @@ class Companion(AgentCommands):
         already, the last process's stamp, and waits after the slots of that one (standing by it shows nothing to say
         where): proc.ttf is kept and the writing goes on after them, as the addon does (one that reads elsewhere, an
         older app's process or another account's, says so in its login HELLO: floor 1, so the slots below are written
-        again for it). Going on, the pool is taken as MB.POOL when a slot past LEGACY_POOL holds a packet (a program
+        again for it). Going on, the pool is taken as MB.POOL when LEGACY_POOL's last slot or one past it holds a packet (a program
         that heard the addon say so wrote it), else LEGACY_POOL, until the addon's next HELLO says"""
         proc = MB.read_proc(self.addons)
         same = self.standby and proc == stamp
         top = MB.last_written(self.addons) if self.standby and proc is not None else 0
-        pool = MB.POOL if top > MB.LEGACY_POOL else MB.LEGACY_POOL
+        # the last slot of the old pool counts too: nothing more is written after it for an addon that reads no
+        # further, so with it taken as LEGACY_POOL this program was full at once, said no "here", and the addon
+        # that stood by never said its pool
+        pool = MB.POOL if top >= MB.LEGACY_POOL else MB.LEGACY_POOL
         old = (self.standby and not same and proc is not None and age is not None and age > OLD_PROCESS
                and top < pool - OLD_ROOM)
         dropped = self._forget()
@@ -1042,8 +1046,11 @@ class Companion(AgentCommands):
             names = [t for t in map(by_title, self.by) if t][:BY_MOST] if self.always else []
             if names:                               # (0.10.0) the apps that keep it: the addon's panel says who
                 params.update(by=",".join(names), byn=len(self.by))
-        if s.features >= POOLED:                    # (0.10.4) the most this program writes: the addon's panel counts
-            params["pool"] = MB.POOL                # the slots of both sides
+        # (0.10.4) the most this program writes: the addon's panel counts the slots of both sides. Said to every addon
+        # (an older one reads past it): the features of a session seen without its HELLO (this program started again)
+        # are not known yet, and an addon with POOLED that hears no pool= counts LEGACY_POOL, so past slot 4,096 it
+        # said that none is left
+        params["pool"] = MB.POOL
         text = f"v={VERSION};s={s.sid};" + ";".join(f"{a}={b}" for a, b in params.items())
         self.outbox = [r for r in self.outbox if r[0] != MB.WELCOME]
         self.outbox.insert(0, (MB.WELCOME, text.encode()))

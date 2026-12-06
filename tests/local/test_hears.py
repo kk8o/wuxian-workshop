@@ -415,6 +415,14 @@ class HostHearing(HostCase):
         self.assertEqual(self.host.call_sync("fx.heard"), [])
         self.assertEqual(self.host.get("fx")["heard"], {"count": 0, "dropped": 0})
 
+    def test_the_link_up_is_told_to_those_that_run(self):
+        self.add(hears=self.HEARS)
+        self.assertEqual(self.host.link_up(7), 0)                 # it does not run: nothing waits for it
+        self.host.call_sync("fx.echo", {"text": ""})
+        self.assertEqual(self.host.link_up(7), 1)
+        self.assertTrue(until(lambda: self.host.call_sync("fx.heard") == [{"link": {"state": "up", "session": 7}}]))
+        self.assertEqual(self.host.get("fx")["heard"], {"count": 0, "dropped": 0})   # no item it heard
+
     def test_load_warns_of_start_use(self):
         self.add(hears=self.HEARS)
         check = self.host.load_("fx")["check"]

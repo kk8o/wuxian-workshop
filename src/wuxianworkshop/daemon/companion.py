@@ -492,8 +492,9 @@ class CompanionLoop:
         self.blocked = None
         comp = self.comp
         if (win.pid, int(start)) != self.pid:          # the start time too: Windows may give a new process the same pid
-            if self.pid is not None and self.pid[1]:
-                self._gone()                           # the last one exited between two rounds that saw a window
+            # (a window right after the last process's, with no round without one between: another client that ran
+            # beside it. Its addon may have read the slots already, so they are not emptied here: new_process goes on
+            # after them for one that ran OLD_PROCESS s and more, and starts over for a younger one)
             comp.standby = stands_by(self.addons)      # what the game loaded at its start (an install comes before it)
             comp.new_process(f"P{win.pid}-{int(start)}", age=time.time() - start if start else None)
             self.pid = (win.pid, int(start))           # only once that worked: a failure is tried again next round

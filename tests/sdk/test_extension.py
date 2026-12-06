@@ -286,6 +286,17 @@ class InMemory(unittest.TestCase):
         self.t.set_options({})                                           # left out: the default
         self.assertEqual(self.t.call("hello")["volume"], 80)
 
+    def test_the_link_notification(self):
+        seen = []
+        self.ext.on_link(seen.append)
+        self.ext.on_link(lambda info: 1 / 0)                             # one that fails: said, the others go on
+        self.t.initialize()
+        self.assertEqual(seen, [])
+        self.t.link_up(7)
+        self.t.link_up()
+        self.assertEqual(seen, [{"state": "up", "session": 7}, {"state": "up", "session": None}])
+        self.assertEqual(self.t.call("hello")["volume"], 30)             # it runs on
+
     def test_events_wait_for_initialize(self):
         self.said.emit({"text": "early"})
         self.assertEqual(self.t.events, [])

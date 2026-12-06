@@ -1629,8 +1629,9 @@ class Mirror(Store):
         return word if isinstance(word, str) else None
 
     def wake(self) -> None:
-        """the game is there again (a record came, a kit.ready, the link is back): a mirror that waits AWAY_IDLE asks
-        at its next tick, and from the first of the RETRY steps after that"""
+        """the game is there again (a record came, a kit.ready, the link is back: a Client's link says so, an
+        extension is told link): a mirror that waits AWAY_IDLE asks at its next tick, and from the first of the RETRY
+        steps after that"""
         with self._lock:
             if self.idle:
                 self.idle, self._retries, self._retry_at = False, 0, 0.0
@@ -3058,6 +3059,8 @@ def follow(peer, prefixes: Iterable[str], *, ticker: bool = True, tick: float = 
             options["who"] = f"{peer.id[:WHO_BYTES - 8]}.{next(_MIRRORS)}"    # its own lease, the same after a restart
         mirror = Mirror(prefixes, call=lambda name, args: peer.call(name, args, timeout=ASK_WAIT), **options)
         peer.on(*hear_entries(mirror.prefixes))(mirror.feed)
+        if callable(getattr(peer, "on_link", None)):     # the workshop says the link is up (0.10.4 on): an extension
+            peer.on_link(lambda info: mirror.wake())     # cannot ask its state, and its records may be hours away
     else:
         raise TypeError("follow: peer is an Extension (it hears state:<prefix>) or a Client (it reads kit.state)")
     if ticker:
