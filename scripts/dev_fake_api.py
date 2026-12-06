@@ -229,7 +229,7 @@ class Fake:
         self.game_start = self.started - 1900
         self.link_state = "online"                 # online | offline | handshake
         self.session = 48879
-        self.slots_left = 3987
+        self.slots_left = 16275
         self.ping = 0.31
         self.last_frame = self.started
         self.n = 0
@@ -291,7 +291,7 @@ class Fake:
                      "start": self.game_start if found else None, "minimized": False if found else None,
                      "exe": GAME_DIR + r"\Wow.exe" if found else None},
             "link": {"state": self.link_state, "session": self.session if online else None,
-                     "slot_next": 4096 - self.slots_left + 1, "slots_left": self.slots_left, "hb": 15,
+                     "slot_next": 16384 - self.slots_left + 1, "pool": 16384, "slots_left": self.slots_left, "hb": 15,
                      "capture": self.settings["capture_in_use"], "ping_p50": round(self.ping, 3) if online else None,
                      "last_frame": self.last_frame if online else None, "addon_version": __version__ if online else None,
                      # 自动: the voice companion runs and keeps the session while the link is up
@@ -471,7 +471,7 @@ class Fake:
              "fix": None if ok else "install"},
             {"id": "addon:WoWBridge:installed", "title": "插件 WoWBridge 已安装", "ok": True,
              "detail": f"{__version__}，Interface 16001", "fix": None},
-            {"id": "mailbox", "title": "字体信箱", "ok": True, "detail": "mail/：4096 个信箱槽位和 proc.ttf", "fix": None},
+            {"id": "mailbox", "title": "字体信箱", "ok": True, "detail": "mail/：16384 个信箱槽位和 proc.ttf", "fix": None},
             {"id": "addons_txt", "title": "插件未被禁用（AddOns.txt）", "ok": None, "detail": "跳过：还没有角色登录过", "fix": None},
             {"id": "webview2", "title": "WebView2 运行时", "ok": True, "detail": "版本 154.0.4258.53", "fix": None},
             {"id": "leftovers", "title": "旧版本与实验残留", "ok": ok,

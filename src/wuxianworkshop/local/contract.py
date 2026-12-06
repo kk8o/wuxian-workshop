@@ -39,6 +39,7 @@ import re
 import time
 from pathlib import Path
 
+from ..core.mailbox import POOL as MAILBOX_POOL
 from . import manifest as M
 from . import pack as K
 from .validate import (LAB_FIELD, LAB_ID, LAB_PREFIX, hear_problem, json_type, lab_hear_module, lab_module, lab_unmet,
@@ -48,7 +49,7 @@ SNAPSHOT = "files.json"            # what changed() compares with, in the extens
 LIST_MOST = 20                     # entries of one list of changed at most (counts gives the whole number)
 POLL_UNDER = 2.0                   # seconds: a loop that calls the game and waits less a round is a poll
 POLL_MOST = 200                    # calls to the game in all of a for loop whose rounds are known: no more is no poll
-MAILBOX = 4096                     # mailbox slots of one game process: one call to the game takes one
+MAILBOX = MAILBOX_POOL             # mailbox slots of one game process: one call to the game takes one
 SOURCE_MOST = 1 << 20              # bytes of a Python or Lua file read at most
 SOURCES_MOST = 400                 # files of each kind read at most
 NUMBER_DEPTH = 50                  # levels of an expression number() reads at most
@@ -1032,7 +1033,7 @@ def poll_problems(src, local_ids, deadline=None):
             f"this loop calls {'; and '.join(said)}, and waits {seconds:g} s a round (line{'s' if ',' in lines else ''}"
             f" {lines}){whole}: each call to the game takes one mailbox slot, a game process has "
             f"{MAILBOX}, so at this pace they are gone in about {max(1, round(minutes))} minutes or a little more "
-            f"(mailbox_full: a poll every 0.3 s lasts some 20 to 43 minutes)",
+            f"(mailbox_full: a poll every 0.3 s lasts some 80 to 170 minutes)",
             f"let the game half say when the state changes: self:Emit(\"<topic>\", data) there (declared with "
             f"ext:Event), and hear it here with @ext.on(\"bus:{target}.<topic>\"); a call is fine for a single read, "
             f"or with {POLL_UNDER:g} s and more between rounds"))

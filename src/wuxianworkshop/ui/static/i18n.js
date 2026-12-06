@@ -373,7 +373,7 @@ const EN = {
   '链路 {s}': 'Link {s}',
   '游戏 {v}': 'Game {v}',
   '游戏未运行': 'Game not running',
-  '这个游戏进程剩下的信箱槽位；完整重启游戏后恢复到 4096': 'Mailbox slots left in this game process; a full restart of the game makes it 4096 again',
+  '这个游戏进程剩下的信箱槽位；完整重启游戏后补满': 'Mailbox slots left in this game process; a full restart of the game refills them',
   '信箱 {n}': 'Mailbox {n}',
   '延迟 {ms}': 'Latency {ms}',
   '监视 {n}': 'Watching {n}',

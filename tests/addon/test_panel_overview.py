@@ -15,6 +15,7 @@ from tests.support.wowmock import BRIDGE, Session, lupa
 from wuxianworkshop.transport import link
 
 SKY, GOLD, BAD, OK, MUTED = "7fb3e0", "d8a85a", "f28b82", "6fcf97", "9c9ea6"
+POOL = link.MB.POOL                # the slots of a game process that started with this WoWBridge
 
 
 def rgb(hexed):
@@ -554,18 +555,18 @@ class Meter(unittest.TestCase):
         self.assertEqual(m[b"label"][b"text"], b"App messages left")
         self.assertEqual((m[b"w"], m[b"track"][b"h"], m[b"fill"][b"h"]), (360, 4, 4))   # as wide as the page's content
         quiet = "resets when the game exits"
-        self.assertEqual(self.meter(4096), ("0%", quiet, "sky", False, 1))      # nothing used: no bar
-        self.assertEqual(self.meter(4095), ("1%", quiet, "sky", True, 1))       # a little: 1 at least, a pixel of bar
-        self.assertEqual(self.meter(4096 - 696), ("17%", quiet, "sky", True, round(360 * 696 / 4096, 2)))
+        self.assertEqual(self.meter(POOL), ("0%", quiet, "sky", False, 1))      # nothing used: no bar
+        self.assertEqual(self.meter(POOL - 1), ("1%", quiet, "sky", True, 1))   # a little: 1 at least, a pixel of bar
+        self.assertEqual(self.meter(POOL - 2784), ("17%", quiet, "sky", True, round(360 * 2784 / POOL, 2)))
         self.assertEqual(tuple(m[b"fill"][b"rgb"].values()), rgb(SKY))
         self.assertEqual(colour(m[b"note"]), rgb(MUTED))
-        self.assertEqual(self.meter(4096 - 3256)[0], "79%")                     # 79.49: still plenty
-        self.assertEqual(self.meter(4096 - 3256)[2], "sky")
+        self.assertEqual(self.meter(POOL - 13024)[0], "79%")                    # 79.49: still plenty
+        self.assertEqual(self.meter(POOL - 13024)[2], "sky")
         low = "running low · resets when the game exits"
-        self.assertEqual(self.meter(4096 - 3257), ("80%", low, "gold", True, round(360 * 3257 / 4096, 2)))   # 79.52
+        self.assertEqual(self.meter(POOL - 13028), ("80%", low, "gold", True, round(360 * 13028 / POOL, 2)))   # 79.52
         self.assertEqual(tuple(m[b"fill"][b"rgb"].values()), rgb(GOLD))
         self.assertEqual((colour(m[b"note"]), colour(m[b"pct"])), (rgb(GOLD), rgb(GOLD)))
-        self.assertEqual(self.meter(1), ("99%", low, "gold", True, round(360 * 4095 / 4096, 2)))   # never 100 with one left
+        self.assertEqual(self.meter(1), ("99%", low, "gold", True, round(360 * (POOL - 1) / POOL, 2)))   # never 100
         gone = "none left · back after the game exits"
         self.assertEqual(self.meter(0), ("100%", gone, "bad", True, 360))
         self.assertEqual(tuple(m[b"fill"][b"rgb"].values()), rgb(BAD))
@@ -578,9 +579,9 @@ class Meter(unittest.TestCase):
 
     def test_the_minimap_button_warns_from_80_per_cent(self):
         s = self.s
-        self.meter(4096 - 3256)                                         # 79 per cent: the state and what the mouse does
+        self.meter(POOL - 13024)                                        # 79 per cent: the state and what the mouse does
         self.assertEqual(tooltip(s)[1:3], ["Connected", " "])
-        self.meter(4096 - 3257)                                         # 80: the meter's small words under the state
+        self.meter(POOL - 13028)                                        # 80: the meter's small words under the state
         self.assertEqual(tooltip(s)[1:4], ["Connected", "running low · resets when the game exits", " "])
         self.assertEqual(tooltip(s)[4:], ["Left-click\tthe panel", "Right-click\tthe debug output", "Drag\tmove this button"])
         self.meter(0)
@@ -593,17 +594,26 @@ class Meter(unittest.TestCase):
         self.assertEqual(tooltip(s)[1:3], ["已连接", " "])
 
     def test_the_tooltip_says_how_many_and_how_long(self):
-        self.meter(4096 - 696)
-        self.assertEqual(self.tip(), "696 / 4,096 used")                # too early to say how fast they go
+        self.meter(POOL - 2784)
+        self.assertEqual(self.tip(), "2,784 / 16,384 used")             # too early to say how fast they go
         self.s.run(130)
-        self.meter(4096 - 696)
-        self.assertRegex(self.tip(), r"^696 / 4,096 used · about \d+ min left at the last hour's pace$")
-        self.meter(4090)                                                # a slow pace: hours
-        self.assertRegex(self.tip(), r"^6 / 4,096 used · about \d+ h left at the last hour's pace$")
+        self.meter(POOL - 2784)
+        self.assertRegex(self.tip(), r"^2,784 / 16,384 used · about \d+ min left at the last hour's pace$")
+        self.meter(POOL - 6)                                            # a slow pace: hours
+        self.assertRegex(self.tip(), r"^6 / 16,384 used · about \d+ h left at the last hour's pace$")
         self.s.slash("lang zh")
-        self.assertRegex(self.tip(), r"^已用 6 / 4,096 · 按最近一小时的速度约 \d+ 小时用完$")
+        self.assertRegex(self.tip(), r"^已用 6 / 16,384 · 按最近一小时的速度约 \d+ 小时用完$")
         self.meter(0)                                                   # none left: nothing to estimate
-        self.assertEqual(self.tip(), "已用 4,096 / 4,096")
+        self.assertEqual(self.tip(), "已用 16,384 / 16,384")
+
+    def test_the_pool_is_what_both_sides_use(self):
+        """the meter counts the slots of the smaller side: an older app (its WELCOME says no pool=) writes 4,096"""
+        self.s.lua.execute(b"local ns = ... ns.Link.Welcome('v=0.10.3;s=1;mode=3;hb=15')", self.s.ns)
+        self.assertEqual(self.s.ns[b"Mailbox"][b"Usable"](), 4096)
+        self.meter(4096 - 696)
+        self.assertEqual(self.tip(), "696 / 4,096 used")
+        self.s.lua.execute(b"local ns = ... ns.Link.Welcome('v=0.10.4;s=1;mode=3;hb=15;pool=16384')", self.s.ns)
+        self.assertEqual(self.s.ns[b"Mailbox"][b"Usable"](), POOL)
 
     def test_none_left_keeps_the_dialog_and_adds_no_button(self):
         g = self.s.lua.globals()

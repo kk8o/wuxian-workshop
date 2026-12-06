@@ -118,7 +118,7 @@ local function TextButton(parent, w, key, onClick)
 	return b
 end
 
--- 4096 as "4,096"
+-- 16384 as "16,384"
 local function Thousands(n)
 	local s = ("%d"):format(n)
 	return (s:reverse():gsub("(%d%d%d)", "%1,"):reverse():gsub("^,", ""))
@@ -128,7 +128,7 @@ end
 -- many, of how many, the per cent to show (a little used shows as 1, 100 only when none is left) and the tier ("sky":
 -- plenty, "gold": LOW per cent and more, or the rest lasting UI.PACE_WARN[1] h at the last hour's pace, "bad": none left)
 local function Usage()
-	local pool, left = ns.Mailbox.POOL, math.max(0, ns.Link.SlotsLeft())
+	local pool, left = ns.Mailbox.Usable(), math.max(0, ns.Link.SlotsLeft())
 	local used = math.max(0, pool - left)
 	local pct = left == 0 and 100 or used == 0 and 0 or math.max(1, math.min(99, math.floor(used * 100 / pool + 0.5)))
 	local hours, over = ns.Link.SlotsPace()

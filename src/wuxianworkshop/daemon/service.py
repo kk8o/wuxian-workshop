@@ -95,6 +95,13 @@ def short_list(numbers, most=12):
     return text + (f" and {len(numbers) - most} more" if len(numbers) > most else "")
 
 
+def _pool(comp):
+    """the mailbox slots of this game process the link writes (Companion.pool: what the addon reads, at most the
+    program's); a stand-in without it (tests): MB.POOL"""
+    pool = getattr(comp, "pool", None)
+    return pool if isinstance(pool, int) and pool > 0 else MB.POOL
+
+
 class Pouring:
     """the segments of one pour as they come: the worker thread hands each to add() through the loop"""
 
@@ -722,8 +729,9 @@ class Service:
         # blocked: why the screen is not read ("restart": an install added files the running game does not know, so it
         # has to be restarted; "missing": the running game's folder has no WoWBridge yet, installed once the game is
         # closed; "player": player mode), None while the link is read
-        link = dict(state="offline", session=None, slot_next=None, slots_left=None, hb=None, capture=w.capture,
-                    ping_p50=None, last_frame=None, addon_version=None, blocked=getattr(w, "blocked", None), pour=False)
+        link = dict(state="offline", session=None, slot_next=None, pool=None, slots_left=None, hb=None,
+                    capture=w.capture, ping_p50=None, last_frame=None, addon_version=None,
+                    blocked=getattr(w, "blocked", None), pour=False)
         watch, reload_pending = [], False
         if comp is not None:
             s = comp.sessions.get(comp.current)
@@ -736,8 +744,10 @@ class Service:
                         full=getattr(comp, "full", False) is True,                      # no mailbox slot left
                         hidden=standby and getattr(comp, "hidden", False) is True,   # why it is offline
                         rested=dict(at=round(comp.rested[0], 3), why=comp.rested[1]) if standby and comp.rested else None)
-            link.update(session=comp.current, slot_next=comp.slot,
-                        slots_left=(MB.POOL - comp.slot + 1) if comp.slot is not None else None, hb=s.hb if s else None,
+            pool = _pool(comp)                                  # the slots of this game process (the addon's n=)
+            link.update(session=comp.current, slot_next=comp.slot, pool=pool,
+                        slots_left=max(0, pool - comp.slot + 1) if comp.slot is not None else None,
+                        hb=s.hb if s else None,
                         ping_p50=rtts[len(rtts) // 2] if rtts else None, last_frame=comp.last_frame,
                         addon_version=s.version_text if s else None, pour=self.can_pour(),
                         slot_rate=round(comp.slot_rate(time.time(), s) * 60, 2) if comp.slot is not None else None,
@@ -1795,8 +1805,8 @@ class Service:
         A link that stands by (WoWBridge 0.9.14 on) takes it: the records open a session by themselves, and when no
         frames come within link.OPEN_WAIT s the call fails with link_down then (open_failed)"""
         if getattr(comp, "full", False):
-            raise ApiError(409, "mailbox_full", f"{what}: the mailbox of this game process is full (all {MB.POOL} slots "
-                                                f"used), nothing reaches the game until it is fully restarted (a /reload "
+            raise ApiError(409, "mailbox_full", f"{what}: the mailbox of this game process is full (all "
+                                                f"{_pool(comp)} slots used), nothing reaches the game until it is fully restarted (a /reload "
                                                 f"does not help)")
         if not self.takes_requests(comp, getattr(comp, "link_up", True)):
             if getattr(comp, "hidden", False) is True:

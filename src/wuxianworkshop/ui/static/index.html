@@ -1930,7 +1930,7 @@
   <footer class="statusbar" x-t>
     <div class="sb-item" :class="'st-' + linkClass" :title="linkWhy || linkHint"><span class="dot"></span><span x-text="t('链路 {s}', { s: linkText })"></span></div>
     <div class="sb-item" x-text="status && status.game.found ? t('游戏 {v}', { v: clientVersion }) : t('游戏未运行')"></div>
-    <div class="sb-item" x-show="status && status.link.slots_left != null" :title="t('这个游戏进程剩下的信箱槽位；完整重启游戏后恢复到 4096')"
+    <div class="sb-item" x-show="status && status.link.slots_left != null" :title="t('这个游戏进程剩下的信箱槽位；完整重启游戏后补满')"
          x-text="t('信箱 {n}', { n: val(status, 'link.slots_left') })"></div>
     <div class="sb-item" x-show="status && status.link.ping_p50 != null" x-text="t('延迟 {ms}', { ms: status && status.link.ping_p50 != null ? Math.round(status.link.ping_p50 * 1000) + ' ms' : '' })"></div>
     <a href="#" class="sb-item" x-show="status && status.watch && status.watch.length" @click.prevent="go('dev'); devTool = 'watch'"

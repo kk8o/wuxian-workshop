@@ -108,7 +108,8 @@ class Link(unittest.TestCase):
             s.slash("link")
             self.assertRegex(s.chat(), r"link online · \d+ app messages left · \d+ packets read · 0 waiting · 15 acknowledged")
             left = int(re.search(r"link online · (\d+) app messages left", s.chat()).group(1))
-            self.assertEqual(s.ns[b"Mailbox"][b"Next"]() + left, 4097)
+            self.assertEqual(s.ns[b"Mailbox"][b"Next"]() + left, mailbox.POOL + 1)
+            self.assertEqual(comp.pool, mailbox.POOL)                      # as the HELLO said (n=)
             slot_before = comp.slot
 
             # /reload: a new session continues with the next mailbox slot (fonts stay cached in the client)

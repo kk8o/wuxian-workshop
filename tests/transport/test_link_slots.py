@@ -10,6 +10,7 @@ from wuxianworkshop.core import frame as F, mailbox as MB
 from wuxianworkshop.transport import link
 
 HELLO = b"HELLO;v=0.10.3;s=9;k=%d;m=1;p=P1-1;f=6;j=0;o=0,0"
+HELLO7 = b"HELLO;v=0.10.4;s=9;k=%d;m=1;p=P1-1;f=7;j=0;o=0,0;n=%d"     # (0.10.4) with its pool
 
 
 class Slots(unittest.TestCase):
@@ -162,7 +163,10 @@ class Slots(unittest.TestCase):
         self.t += 2 * 3600
         self.assertAlmostEqual(c.slot_rate(self.t), 1 / link.PRESENCE_EVERY)   # an hour on: gone from the rate
         hours = c.slots_hours(self.t)
-        self.assertAlmostEqual(hours, (MB.POOL - c.slot + 1) * link.PRESENCE_EVERY / 3600)
+        self.assertEqual(c.pool, MB.LEGACY_POOL)        # no addon said its pool yet
+        self.assertAlmostEqual(hours, (c.pool - c.slot + 1) * link.PRESENCE_EVERY / 3600)
+        c.on_frame(F.TYPE_CONTROL, 9, 1, HELLO7 % (c.slot, MB.POOL), 0, 1)
+        self.assertAlmostEqual(c.slots_hours(self.t), (MB.POOL - c.slot + 1) * link.PRESENCE_EVERY / 3600)
 
     def test_the_agent_hears_when_the_slots_last_a_few_hours(self):
         c = self.c
@@ -174,6 +178,95 @@ class Slots(unittest.TestCase):
         self.assertEqual(len(slots), 1, slots)          # 4 h (not yet 1 h, nor 400 left)
         self.assertIn("the last hour's rate", slots[0])
         self.assertRegex(slots[0], r"^mailbox: \d+ slots left in this game process \(about 1\.\d h at 10\.\d packets a minute")
+
+
+class Pool(unittest.TestCase):
+    """the pool (0.10.4): the addon says how many slots its game process reads (n=), the companion writes no further
+    than that and its own MB.POOL; an older addon reads LEGACY_POOL; its WELCOME says the program's pool= (POOLED)"""
+
+    setUp, tearDown, frame, beat, wait = Slots.setUp, Slots.tearDown, Slots.frame, Slots.beat, Slots.wait
+
+    def hello(self, k, features=7, n=None, sid=9):
+        text = f"HELLO;v=0.10.4;s={sid};k={k};m=1;p=P1-1;f={features};j=0;o=0,0" + (f";n={n}" if n is not None else "")
+        self.c.on_frame(F.TYPE_CONTROL, sid, 1, text.encode(), 0, 1)
+
+    def slots(self):
+        return [text for kind, text in self.got if kind == "SLOTS"]
+
+    def welcomes(self):
+        return [d for k, d in self.c.outbox if k == MB.WELCOME]
+
+    def test_the_addon_says_its_pool(self):
+        c = self.c
+        self.assertEqual(c.pool, MB.LEGACY_POOL)        # nobody said: an older addon's
+        self.hello(c.slot)                              # POOLED, before it read proc.ttf: no n= yet, nothing changes
+        self.assertEqual(c.pool, MB.LEGACY_POOL)
+        (welcome,) = self.welcomes()
+        self.assertIn(b";pool=%d" % MB.POOL, welcome)   # the most this program writes
+        self.hello(c.slot, n=MB.POOL)
+        self.assertEqual(c.pool, MB.POOL)
+        self.hello(c.slot, n=1 << 20)                   # more than this program has: its own
+        self.assertEqual(c.pool, MB.POOL)
+        self.hello(c.slot, n=0)                         # nonsense: left as it was
+        self.assertEqual(c.pool, MB.POOL)
+        self.hello(c.slot, n=8192)                      # a smaller one (some other version): that
+        self.assertEqual(c.pool, 8192)
+        self.hello(c.slot, features=6, sid=10)          # an older WoWBridge: no n=, and not POOLED
+        self.assertEqual(c.pool, MB.LEGACY_POOL)
+        (welcome,) = self.welcomes()
+        self.assertNotIn(b";pool=", welcome)            # an older addon is not told
+        c.on_frame(F.TYPE_CONTROL, 11, 1, b"PONG;id=1;k=%d;f=7;v=0.10.4;n=16384" % c.slot, 0, 1)
+        self.assertEqual(c.pool, MB.POOL)               # a PONG says it too (a session seen without its HELLO)
+
+    def test_full_follows_the_pool(self):
+        c = self.c
+        self.hello(MB.LEGACY_POOL + 1, features=6)      # an older addon past its last slot: full
+        self.wait(0.5)
+        self.assertTrue(c.full)
+        self.assertTrue(self.slots()[-1].startswith(f"mailbox full: all {MB.LEGACY_POOL} slots"), self.slots())
+        self.hello(MB.LEGACY_POOL + 1, n=MB.POOL)       # the same slot of a process with the larger pool: not full
+        self.assertFalse(c.full)
+        left = MB.POOL - MB.LEGACY_POOL
+        self.assertEqual(self.slots()[-1], f"mailbox: {left} slots left in this game process (the addon reads "
+                                           f"{MB.POOL}): not full")
+        c.say("past the old pool")
+        self.wait(0.5)
+        self.assertIsNotNone(MB.read_slot(self.addons, MB.LEGACY_POOL + 1))
+        self.assertGreater(c.slot, MB.LEGACY_POOL + 1)
+        self.assertAlmostEqual(c.slots_hours(self.t), (MB.POOL - c.slot + 1) / c.slot_rate(self.t) / 3600)
+        self.hello(c.slot, features=6, sid=10)          # an older one loaded again (files put back, /reload): full now
+        self.assertTrue(c.full)
+        self.assertTrue(self.slots()[-1].startswith(f"mailbox full: all {MB.LEGACY_POOL} slots"), self.slots())
+        self.assertFalse(c.can_open())
+
+    def test_a_program_started_again_goes_on_past_the_old_pool(self):
+        """the same game process, the program started again: a slot past LEGACY_POOL that holds a packet was written by
+        a program that heard the addon's pool, so it goes on there; below it, LEGACY_POOL until the addon says"""
+        mail = MB.mail_dir(self.addons)
+        (mail / "05000.ttf").write_bytes(b"x")
+        c = link.Companion(self.addons, clock=lambda: self.t, log=lambda text: None, ping_every=1e9)
+        c.standby = True
+        c.new_process("P1-1")
+        self.assertEqual((c.slot, c.pool, c.full), (5001, MB.POOL, False))
+        (mail / "05000.ttf").write_bytes(b"")
+        (mail / "00100.ttf").write_bytes(b"x")
+        c = link.Companion(self.addons, clock=lambda: self.t, log=lambda text: None, ping_every=1e9)
+        c.standby = True
+        c.new_process("P1-1")
+        self.assertEqual((c.slot, c.pool), (101, MB.LEGACY_POOL))
+
+    def test_the_mailbox_files(self):
+        """install makes what is missing and says which; reset and last_written read the folder once"""
+        mail = MB.mail_dir(self.addons)
+        self.assertEqual(MB.install(self.addons, pool=260), ["00257.ttf", "00258.ttf", "00259.ttf", "00260.ttf"])
+        self.assertEqual(MB.install(self.addons, pool=260), [])
+        for k in (3, 77, 259):
+            (mail / f"{k:05d}.ttf").write_bytes(b"x")
+        (mail / "00300.ttf.tmp").write_bytes(b"x")      # not a slot
+        self.assertEqual(MB.last_written(self.addons), 259)
+        self.assertEqual(MB.reset(self.addons), 3 + 1)  # (and slot 1, the setUp's "here")
+        self.assertEqual(MB.last_written(self.addons), 0)
+        self.assertEqual((mail / "00077.ttf").read_bytes(), b"")
 
 
 if __name__ == "__main__":

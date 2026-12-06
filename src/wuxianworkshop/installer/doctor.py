@@ -11,7 +11,7 @@ the row matched to .flavor.info) against the builds this release was verified wi
 identical to the bundled copy, its .toc Interface against the client's and its Version against the program's (the
 addons always carry the program's version: an update of the program brings them along, and the daemon installs them
 when the game is not running; scripts/set_version.py); the font
-mailbox (4,096 slots and proc.ttf); an AddOns.txt under WTF that disables an addon; what the build takes from Windows
+mailbox (16,384 slots and proc.ttf); an AddOns.txt under WTF that disables an addon; what the build takes from Windows
 (runtimes.py: the WebView2 Runtime, the .NET Framework 4.7.2+, a Windows build with Windows Graphics Capture);
 leftovers of earlier versions and the experiments; the run-time folder being writable.
 """

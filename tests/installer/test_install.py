@@ -65,7 +65,7 @@ class Install(unittest.TestCase):
         self.assertTrue((a / f"WoWBridge_S{fake.FOREIGN_SLOT:03d}" / "Notes.txt").is_file())
         self.assertTrue((a / f"WoWBridge_S{fake.FOREIGN_SLOT:03d}" / "Inbox.lua").is_file())
         self.assertEqual((a / "SomeOtherAddon" / "Other.lua").read_text(encoding="utf-8"), "-- other\n")
-        # the mailbox: completed to its slots (4,096: test_doctor FullMailbox), the used ones and proc.ttf untouched
+        # the mailbox: completed to its slots (16,384: test_doctor FullMailbox), the used ones and proc.ttf untouched
         mail = a / "WoWBridge" / "mail"
         self.assertEqual(len(list(mail.glob("*.ttf"))), fake.MAIL_SLOTS + 1)
         for i, data in fake.USED_SLOTS.items():

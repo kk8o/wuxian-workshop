@@ -65,7 +65,7 @@ class Link(unittest.TestCase):
 
     def test_acknowledgements_are_lazy(self):
         """a print every half second for five minutes: a packet every ack_lazy seconds or so instead of every second
-        (a game process has 4,096 mailbox slots), every line arrives, nothing is shown twice"""
+        (a game process has 16,384 mailbox slots), every line arrives, nothing is shown twice"""
         s = self.start()
         slot = s.comp.slot
         for i in range(600):
@@ -152,7 +152,8 @@ class Link(unittest.TestCase):
 
     def test_a_restarted_companion_learns_what_the_addon_does(self):
         """a companion started while the addon runs sees no HELLO: it welcomes the session as an older one, the addon's
-        PONG says f=4, and the next WELCOME sets the lazy acks and packing again; data calls and pours go from then on"""
+        PONG says f=4, and the next WELCOME sets the lazy acks and packing again; data calls and pours go from then on;
+        its n= says the mailbox pool"""
         s = self.start()
         comp2 = link.Companion(s.addons, clock=s.now, log=self.logs.append,
                                on_debug=lambda kind, text: self.got.append((s.now(), kind, text)))
@@ -160,7 +161,8 @@ class Link(unittest.TestCase):
         s.comp = comp2
         s.run(30)
         sess = comp2.sessions[comp2.current]
-        self.assertEqual(sess.features, link.QUIET)
+        self.assertEqual(sess.features, link.POOLED)
+        self.assertEqual(comp2.pool, mailbox.POOL)
         self.assertTrue(comp2.data_calls() and comp2.pours())
         P = s.ns[b"Link"][b"P"]
         self.assertEqual((P[b"pack"], P[b"rto"], P[b"win"]), (True, 15, 64))

@@ -87,8 +87,10 @@ L.VERSION = "0.10.4"
 -- 4 (0.9.13): also pours a long answer's rest (the data call "pour", TYPE_POUR messages);
 -- 5 (0.9.14): also stands by: a session only while things pass (a stamped packet opens one, the addon's data rings the
 -- doorbell, idle= ends it, "hold" keeps it), "here", "bye", "rest", BYE frames, o= in HELLO;
--- 6 (0.10.3): also takes "quiet" (event topics that wait for the next session rather than ring the doorbell)
-L.FEATURES = ns.Inflate and 6 or 2
+-- 6 (0.10.3): also takes "quiet" (event topics that wait for the next session rather than ring the doorbell);
+-- 7 (0.10.4): also says its mailbox pool (n= in HELLO and PONG, once proc.ttf is read) and takes the app's (WELCOME
+-- pool=; none: an older app, Mailbox.LEGACY)
+L.FEATURES = ns.Inflate and 7 or 2
 
 -- the first byte of a message; Send's `kind` picks it
 L.TYPE_TEXT, L.TYPE_DEBUG, L.TYPE_RUN, L.TYPE_RELOAD, L.TYPE_TEST, L.TYPE_EVENT, L.TYPE_BATCH = 0, 1, 2, 3, 4, 5, 6
@@ -235,6 +237,12 @@ local function Skipped(n)
 	return s and (";bad=" .. s) or ""
 end
 
+-- ";n=<pool>": the slots this game process reads, once proc.ttf is read (before, the stamp is not known: nothing)
+local function PoolSaid()
+	local phase = Mailbox.Phase()
+	return (phase == "poll" or phase == "full") and (";n=%d"):format(Mailbox.Pool()) or ""
+end
+
 -- the frame's place, "x,y" in whole pixels from the client area's top left (Frame.Offset: kept on the screen)
 local function Place()
 	local ok, x, y = pcall(ns.Frame.Offset)
@@ -245,9 +253,9 @@ local function ControlPayload(kind)
 	if kind == "hello" then
 		local pw, ph = GetPhysicalScreenSize()
 		local version, build, _, toc = GetBuildInfo()          -- the program installs its addons with this ## Interface
-		return ("HELLO;v=%s;s=%d;k=%d;m=%d;p=%s;pw=%d;ph=%d;es=%.6g;gv=%s.%s;i=%d;f=%d;j=%s;o=%s%s"):format(L.VERSION,
+		return ("HELLO;v=%s;s=%d;k=%d;m=%d;p=%s;pw=%d;ph=%d;es=%.6g;gv=%s.%s;i=%d;f=%d;j=%s;o=%s%s%s"):format(L.VERSION,
 			ns.session, Mailbox.Next(), Oldest(), Mailbox.Proc(), pw, ph, UIParent:GetEffectiveScale(), version or "?",
-			build or "?", tonumber(toc) or 0, L.FEATURES, helloJob or ns.Agent.LastJob(), Place(), Skipped(8))
+			build or "?", tonumber(toc) or 0, L.FEATURES, helloJob or ns.Agent.LastJob(), Place(), PoolSaid(), Skipped(8))
 	elseif kind == "bye" then
 		return ("BYE;why=%s;k=%d;m=%d"):format(leaving and leaving.why or "hide", Mailbox.Next(), Oldest())
 	end
@@ -371,7 +379,7 @@ function L.Step()
 	end
 	if frame and now - frame.since < P.show - 0.005 then return end   -- GetTime counts whole ms: Draw's timer may see 0.149
 	if pong then                         -- answered before any data: it measures the round trip
-		Control("pong", ("PONG;id=%s;k=%d;f=%d;v=%s"):format(pong, Mailbox.Next(), L.FEATURES, L.VERSION))
+		Control("pong", ("PONG;id=%s;k=%d;f=%d;v=%s%s"):format(pong, Mailbox.Next(), L.FEATURES, L.VERSION, PoolSaid()))
 		pong = nil
 		return
 	end
@@ -421,6 +429,7 @@ function L.Welcome(text)
 	P.rto = n("rto") and n("rto") >= 2 and n("rto") <= 60 and n("rto") or 4
 	P.pack = f.pack == "1"
 	P.zip = f.z == "1"
+	Mailbox.SetApp(n("pool"))          -- (0.10.4) the most the app writes; an older app says none: LEGACY
 end
 
 -- another addon handles a companion command (WoWBridge_Lab: "probe")
@@ -1048,7 +1057,7 @@ function L.On()
 end
 
 function L.SlotsLeft()
-	return Mailbox.Phase() == "full" and 0 or Mailbox.POOL - Mailbox.Next() + 1
+	return Mailbox.Phase() == "full" and 0 or math.max(0, Mailbox.Usable() - Mailbox.Next() + 1)
 end
 
 -- the hours the app messages left last at the pace they went in the last hour (since the link started, when that is

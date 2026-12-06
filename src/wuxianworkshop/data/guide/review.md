@@ -72,7 +72,7 @@ Read in this order, and note the file and line of what you find.
   game by simulated input is automation the game's rules forbid;
 - `os.environ` beyond what `pass` names;
 - a loop that calls the game (`ext.call` to a game capability, then a `sleep`): each call takes one of the game
-  process's 4,096 mailbox slots, and once they are gone nothing reaches the game until it restarts (`mailbox_full`).
+  process's 16,384 mailbox slots, and once they are gone nothing reaches the game until it restarts (`mailbox_full`).
 
 **The game addons** (`addons/<Name>/`, Lua). An addon cannot reach this computer; what it can do wrong is in the
 game. Look for:

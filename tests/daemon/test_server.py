@@ -325,6 +325,8 @@ class LiveDaemon(unittest.TestCase):
         self.assertIn(s["link"]["state"], ("online", "offline"))
         self.assertEqual(s["link"]["session"], 5)
         self.assertIsInstance(s["link"]["slot_next"], int)
+        self.assertEqual(s["link"]["pool"], MB.LEGACY_POOL)             # an addon 0.7 says no pool: 4,096
+        self.assertEqual(s["link"]["slots_left"], MB.LEGACY_POOL - s["link"]["slot_next"] + 1)
         self.assertIs(s["link"]["pour"], False)                         # an addon 0.7: no pours
         self.assertEqual(s["mcp_url"], f"{self.base}/mcp")
         self.assertEqual(s["addons_dir"], str(self.addons))

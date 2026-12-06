@@ -33,8 +33,8 @@ add anything the template does not show.
 When state in the game changes (a route's phase, a target reached), emit an event: `ext:Event` declares it,
 `self:Emit` sends it, with only the fields that changed. Whoever needs it hears it: an agent with `events`, a local
 extension with `@ext.on`. Do not make a Read capability for others to ask in a loop: each call into the game takes one
-of its 4,096 mailbox slots, freed only when the game restarts; asked every 0.3 seconds, they are gone in 20 to 45
-minutes, and then every call fails with `mailbox_full`. A Read capability is for the state once, at a start.
+of its 16,384 mailbox slots, freed only when the game restarts; asked every 0.3 seconds, they are gone in 80 minutes
+to three hours, and then every call fails with `mailbox_full`. A Read capability is for the state once, at a start.
 
 Write each argument's spec as precisely as it is: `args = { cmd = "go|pause|stop" }`, never `cmd = "string"` for a
 command. A call with another value is then refused with the reason, instead of doing nothing.

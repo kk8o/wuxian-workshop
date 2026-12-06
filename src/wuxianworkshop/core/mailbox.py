@@ -1,10 +1,13 @@
 """The font mailbox (v0.5+): the companion -> addon channel (addon/WoWBridge/Mailbox.lua reads it).
 
-mail/00001.ttf .. mail/04096.ttf are 0-byte placeholders until the companion writes one packet into a slot, as a font
+mail/00001.ttf .. mail/16384.ttf are 0-byte placeholders until the companion writes one packet into a slot, as a font
 whose glyph widths carry the bytes (fontpack.py). The addon reads the slots in order. Measured on 1.60.1.70235: a slot can
 be read once per game process (the client caches a font by path until it exits, /reload included), and an empty slot can
 be polled (a failed load is not cached). mail/proc.ttf carries a stamp of the game process, so that the addon knows when
 the slots are fresh again.
+The client finds files only when it starts, so the pool of a game process is fixed then: POOL from 0.10.4 (16,384),
+LEGACY_POOL (4,096) before. A game process that started under an older WoWBridge reads LEGACY_POOL whatever lies in the
+folder; the addon says its pool in its HELLO (transport/link.py, n=), and the companion writes no further than that.
 
 A packet, inside fontpack's "WF" envelope:
     "WM" | version 1 | flags | slot (4) | session (2) | ack (2) | record count (2) | body length (2) | records | CRC-32 (4)
@@ -22,8 +25,9 @@ import zlib
 from . import fontpack
 from .game import atomic_write
 
-POOL = 4096
-SLOTS = POOL      # how many placeholders install() makes and the doctor expects (the tests lower it: 4,096 files
+POOL = 16384      # the slots of a game process (0.10.4; Mailbox.lua M.POOL): the most this program writes
+LEGACY_POOL = 4096   # ... of an addon that does not say its pool (before 0.10.4), or of a process that started with it
+SLOTS = POOL      # how many placeholders install() makes and the doctor expects (the tests lower it: 16,384 files
                   # per install is most of an installer test); the link's limit stays POOL
 MAGIC = b"WM"
 VERSION = 1
@@ -76,7 +80,7 @@ def proc_path(addons):
 
 
 def present(addons):
-    """the lower-case names in the mail folder, read in one listing (a stat per slot is 4,096 calls); empty if none"""
+    """the lower-case names in the mail folder, read in one listing (a stat per slot is 16,384 calls); empty if none"""
     try:
         with os.scandir(mail_dir(addons)) as it:
             return {e.name.lower() for e in it}
@@ -93,25 +97,58 @@ def missing(addons, pool=None):
 def install(addons, pool=None):
     """the placeholders that are missing (new files: the client only finds them when it starts); pool: how many slots
     (SLOTS). Slots in use are left alone: emptying them under a running companion would lose packets; the companion
-    empties them for a new game process."""
+    empties them for a new game process. Returns the names of the files it made"""
     d = mail_dir(addons)
     d.mkdir(exist_ok=True)
     slots, proc = missing(addons, pool)
+    made = []
     for i in slots:
-        (d / f"{i:05d}.ttf").write_bytes(b"")
+        name = f"{i:05d}.ttf"
+        try:
+            with open(d / name, "xb"):          # never over a slot the companion wrote since the listing
+                pass
+        except FileExistsError:
+            continue
+        made.append(name)
     if not proc:
         proc_path(addons).write_bytes(b"")
+        made.append("proc.ttf")
+    return made
+
+
+def _used(addons):
+    """(slot, path) of every slot that holds a packet, in one listing: on Windows a listing carries each file's size,
+    so no slot costs a stat of its own (16,384 of them took most of a second)"""
+    try:
+        with os.scandir(mail_dir(addons)) as it:
+            entries = list(it)
+    except OSError:
+        return []
+    out = []
+    for e in entries:
+        stem, dot, ext = e.name.partition(".")
+        if dot and ext.lower() == "ttf" and stem.isdigit():
+            try:
+                if e.stat().st_size:
+                    out.append((int(stem), e.path))
+            except OSError:
+                pass
+    return out
 
 
 def reset(addons):
-    """empty every slot an earlier game process used; returns how many. A slot that cannot be emptied (held open) is
-    left as it is rather than stopping the others"""
+    """empty every slot an earlier game process used; returns how many. Cut to nothing in place (a tenth of the time
+    of atomic_write, which took 20 s for a whole pool): no game reads them then (it has exited, or its addon reads the
+    stamp, which is written after this, or the slot after the last one used); one held open goes by atomic_write, and
+    one that cannot be emptied at all is left as it is rather than stopping the others"""
     n = 0
-    for p in mail_dir(addons).glob("[0-9]*.ttf"):
+    for _, p in _used(addons):
         try:
-            if p.stat().st_size:
+            try:
+                os.truncate(p, 0)
+            except OSError:
                 atomic_write(p, b"")
-                n += 1
+            n += 1
         except OSError:
             pass
     return n
@@ -138,14 +175,7 @@ def read_proc(addons):
 def last_written(addons):
     """the highest slot that holds a packet (0: none): an app that starts again while the same game process runs goes
     on after it (the addon has read every slot below the one it waits on, and the client keeps what it read)"""
-    top = 0
-    for p in mail_dir(addons).glob("[0-9]*.ttf"):
-        try:
-            if p.stem.isdigit() and int(p.stem) > top and p.stat().st_size:
-                top = int(p.stem)
-        except OSError:
-            pass
-    return top
+    return max((k for k, _ in _used(addons)), default=0)
 
 
 def write_slot(addons, slot, session, ack, records):

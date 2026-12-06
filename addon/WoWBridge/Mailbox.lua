@@ -1,4 +1,4 @@
--- Font mailbox (v0.5): the companion -> addon channel. mail\00001.ttf .. 04096.ttf stay empty until the companion
+-- Font mailbox (v0.5): the companion -> addon channel. mail\00001.ttf .. 16384.ttf stay empty until the companion
 -- writes one packet into a slot, as a font whose glyph widths carry the bytes (src/wuxianworkshop/core/mailbox.py is the
 -- reference). Slots are read in order. On 1.60.1.70235 a font is cached by path until the client exits (/reload
 -- included) and a failed load is not, so: an empty slot can be polled, and a slot is read once per game process.
@@ -7,13 +7,19 @@
 -- M.Tick).
 -- A slot whose packet keeps failing its checks is skipped after BAD_LIMIT tries and remembered (db.mail.skipped, the
 -- last SKIPPED_KEPT); the link names it in its control frames so that the companion sends the slot's records again.
+-- The pool (0.10.4): the client finds files only when it starts, so the slots a game process reads are fixed then. A
+-- process this addon saw start (a new stamp) reads POOL (db.mail.pool); one that started under an older WoWBridge, which
+-- kept no pool (files replaced and /reload), reads LEGACY: the client did not find the slots past it. The HELLO says the
+-- pool (n=) once proc.ttf is read; a WELCOME's pool= is the most the app writes (db.mail.app; none said: an older app,
+-- LEGACY), and the slots left count the smaller of the two (M.Usable).
 local _, ns = ...
 local Font, Codec = ns.Font, ns.Codec
 local byte = string.byte
 
 local M = {}
 ns.Mailbox = M
-M.POOL = 4096
+M.POOL = 16384              -- the slots of a game process that started with this addon
+M.LEGACY = 4096             -- ... of one that started with an older WoWBridge, and what an older app writes
 M.KINDS = { [1] = "WELCOME", [2] = "HEARTBEAT", [3] = "TEXT", [4] = "COMMAND", [5] = "PARTS", [6] = "CODE", [7] = "CALL" }
 
 local DIR = "Interface\\AddOns\\WoWBridge\\mail\\"
@@ -25,7 +31,8 @@ local METERS = 10           -- FontStrings that take turns, so that an empty slo
 local BAD_LIMIT = 8         -- a slot whose packet keeps failing its checks is skipped after this many tries
 local SKIPPED_KEPT = 8      -- skipped slots remembered for the control frames
 
-local st                    -- { phase = "proc" | "poll" | "full", meters, lastSet, slot, t0, db, onPacket, proc, bad }
+local st                    -- { phase = "proc" | "poll" | "full", meters, lastSet, slot, t0, db, onPacket, proc, bad,
+                            --   pool }
 
 local function SlotPath(k)
 	return DIR .. ("%05d.ttf"):format(k)
@@ -91,6 +98,28 @@ function M.Next() return st and st.slot or (WoWBridgeDB and WoWBridgeDB.mail and
 function M.Proc() return st and st.proc or "?" end
 function M.Phase() return st and st.phase or "off" end
 
+local function Saved()
+	local db = st and st.db or WoWBridgeDB
+	return db and db.mail or {}
+end
+
+-- the slots this game process reads: as found once proc.ttf is read; until then the last process's, as for M.Next
+function M.Pool()
+	if st and st.pool then return st.pool end
+	return math.min(Saved().pool or M.LEGACY, M.POOL)
+end
+
+-- the slots both sides use: the pool, or the most the app writes (a WELCOME's pool=) when that is less
+function M.Usable()
+	local pool = M.Pool()
+	return math.min(pool, Saved().app or pool)
+end
+
+-- a WELCOME's pool= (nil: an older app, which writes LEGACY at most); kept for this game process
+function M.SetApp(n)
+	if st then st.db.mail.app = math.max(1, math.floor(tonumber(n) or M.LEGACY)) end
+end
+
 -- the last n slots skipped as damaged in this game process, oldest first, as "k1,k2"; nil when none
 function M.Skipped(n)
 	local list = st and st.db.mail.skipped
@@ -119,21 +148,33 @@ function M.Tick()
 			-- ("P<pid>-<start>") started before that "?" was saved (db.mail.unknownAt): the same process, whose slots read so
 			-- far sit in the client's font cache, and from slot 1 they would all come back. One that started later is a new
 			-- game: from slot 1 (an app that saw it start wrote from there; the slots read before are another process's)
+			-- A new process started with this addon: its pool is POOL (also when no process was ever saved: an addon is
+			-- first loaded at a client's start), and the app's word on its own is to come
 			local saved = st.db.mail
+			if saved.proc == nil then saved.pool, saved.app = M.POOL, nil end
 			if stamp and stamp ~= "?" and stamp ~= saved.proc then
 				local started = tonumber(stamp:match("^P%d+%-(%d+)$"))
 				if saved.proc ~= "?" or (started and saved.unknownAt and started > saved.unknownAt) then
 					saved.next, saved.skipped = 1, nil
+					saved.pool, saved.app = M.POOL, nil
 				end
 				saved.proc, saved.unknownAt = stamp, nil
 			elseif not stamp or stamp == "?" then
 				if saved.proc ~= "?" then
 					-- ("?": proc.ttf as an app leaves it when the game exits; the slots it emptied start over at 1)
-					if stamp == "?" then saved.next, saved.skipped = 1, nil end
+					if stamp == "?" then
+						saved.next, saved.skipped = 1, nil
+						saved.pool, saved.app = M.POOL, nil
+					end
 					saved.proc, saved.unknownAt = "?", time()
 				elseif not saved.unknownAt then
 					saved.unknownAt = time()
 				end
+			end
+			st.pool = math.min(saved.pool or M.LEGACY, M.POOL)   -- none kept: the process began with an older one
+			if saved.next > st.pool then         -- read to the end already (of a pool that was larger, as it was kept)
+				st.phase, st.slot = "full", saved.next
+				return
 			end
 			st.phase = "poll"
 			Want(st.db.mail.next)
@@ -156,7 +197,7 @@ function M.Tick()
 			local pkt = s and M.Parse(s)
 			if pkt and pkt.slot == k then
 				st.db.mail.next = k + 1
-				if k + 1 <= M.POOL then
+				if k + 1 <= st.pool then
 					Want(k + 1)
 				else                      -- all read: say slot POOL + 1, so the companion does not think the last one is lost
 					st.phase, st.slot = "full", k + 1
@@ -168,7 +209,7 @@ function M.Tick()
 			if st.bad >= BAD_LIMIT then   -- a damaged packet: skip it rather than stall the mailbox
 				Skip(k)
 				st.db.mail.next = k + 1
-				Want(k + 1)
+				if k + 1 <= st.pool then Want(k + 1) else st.phase, st.slot = "full", k + 1 end
 			end
 			return
 		end

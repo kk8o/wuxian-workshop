@@ -4,7 +4,7 @@ r"""Install the addons into the game's AddOns folder: clean first, then copy.
 
 Developer mode (the default) copies addon/!WuxianWorkshop and addon/WoWBridge (.lua, .toc, .xml; see
 installer/__init__.py for where the sources are) and creates the font mailbox placeholders that are missing
-(mail/00001-04096.ttf, mail/proc.ttf; core/mailbox.py; slots in use are left alone). Player mode copies
+(mail/00001-16384.ttf, mail/proc.ttf; core/mailbox.py; slots in use are left alone). Player mode copies
 !WuxianWorkshop only and, when cleaning, removes the developer components (WoWBridge with its mailbox, WoWBridge_Lab):
 a player's client has the error collector and nothing that draws on the screen or runs code it is sent.
 Cleaning removes what earlier versions and the experiments left behind: the !WoWBridge addon, the slot addons
@@ -133,10 +133,7 @@ def install(game_dir=None, clean=True, source=None, mode="developer", keep_devel
     for name in names:                                          # that changes it is followed: see daemon sync_addons)
         _copy_addon(source / name, addons / name, addons, installed, new_dirs, new_files, tocs_changed, interface)
     if mode == "developer":
-        mail = mailbox.mail_dir(addons)
-        before = {p.name for p in mail.glob("*.ttf")} if mail.is_dir() else set()
-        mailbox.install(addons)
-        created = sorted({p.name for p in mail.glob("*.ttf")} - before)
+        created = mailbox.install(addons)
         if created:
             new_files += [f"WoWBridge/mail/{n}" for n in created]
             installed.append("WoWBridge/mail/")

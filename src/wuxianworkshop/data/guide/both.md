@@ -43,8 +43,8 @@ and those of extensions in the game (`ext.call("sense.bags")`), and it hears Wux
   (`wk_guide_note` and the like), called the same way.
 
 Never poll the game from the process (`ext.call` in a loop with a pause). Each call takes one of the game process's
-4,096 mailbox slots, freed only when the game restarts: asked every 0.3 seconds, they are gone in 20 to 45 minutes, and
-then every call to the game fails with `mailbox_full`. `extension_check` warns of such a loop.
+16,384 mailbox slots, freed only when the game restarts: asked every 0.3 seconds, they are gone in 80 minutes to
+three hours, and then every call to the game fails with `mailbox_full`. `extension_check` warns of such a loop.
 
 ## Test without the game
 

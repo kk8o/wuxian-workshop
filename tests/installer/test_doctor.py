@@ -181,29 +181,31 @@ class Doctor(unittest.TestCase):
 
 class FullMailbox(unittest.TestCase):
     def test_the_real_pool(self):
-        """what a player gets: the install completes the mailbox to all 4,096 slots, the doctor counts them in one
-        listing of the folder and create_mail puts back the ones that went"""
-        self.assertEqual(mailbox.SLOTS, mailbox.POOL)
+        """what a player gets: the install completes the mailbox to all 16,384 slots (an older version's 4,096 too), the
+        doctor counts them in one listing of the folder and create_mail puts back the ones that went"""
+        self.assertEqual((mailbox.SLOTS, mailbox.POOL), (16384, 16384))
+        P = mailbox.POOL
         e = Env(full_mailbox=True)
         self.addCleanup(e.close)
-        self.assertIn("缺少 4086 个信箱槽位（共 4096 个）", e.checks()["mailbox"]["detail"])
+        self.assertIn(f"缺少 {P - 10} 个信箱槽位（共 {P} 个）", e.checks()["mailbox"]["detail"])
         r = I.install(e.game, source=e.source)
         mail = mailbox.mail_dir(e.addons)
-        self.assertEqual(len(list(mail.glob("*.ttf"))), 4097)
-        self.assertEqual((mail / "04096.ttf").read_bytes(), b"")
-        self.assertFalse((mail / "04097.ttf").exists())
+        self.assertEqual(len(list(mail.glob("*.ttf"))), P + 1)
+        self.assertEqual((mail / "16384.ttf").read_bytes(), b"")
+        self.assertFalse((mail / "16385.ttf").exists())
         for i, data in fake.USED_SLOTS.items():
             self.assertEqual((mail / f"{i:05d}.ttf").read_bytes(), data)
-        self.assertGreaterEqual(r["new_files"], 4086 + 2 + 1)        # the missing slots, the new addon's files, UI.xml ...
-        self.assertIn("4096 个信箱槽位和 proc.ttf 齐全", e.checks()["mailbox"]["detail"])
-        for i in (100, 4096):
+        self.assertGreaterEqual(r["new_files"], P - 10 + 2 + 1)      # the missing slots, the new addon's files, UI.xml ...
+        self.assertIn(f"{P} 个信箱槽位和 proc.ttf 齐全", e.checks()["mailbox"]["detail"])
+        for i in (100, 4096, 16384):
             mailbox.slot_path(e.addons, i).unlink()
         mailbox.proc_path(e.addons).unlink()
         checks = D.run_checks(e.game, source=e.source)
-        self.assertEqual(by_id(checks)["mailbox"]["detail"], "缺少 2 个信箱槽位（共 4096 个），缺少 proc.ttf")
+        self.assertEqual(by_id(checks)["mailbox"]["detail"], f"缺少 3 个信箱槽位（共 {P} 个），缺少 proc.ttf")
         self.assertEqual(D.apply_fixes(checks, e.game, source=e.source), ["create_mail"])
         self.assertEqual(e.checks()["mailbox"]["ok"], True)
-        self.assertEqual(len(list(mail.glob("*.ttf"))), 4097)
+        self.assertEqual(len(list(mail.glob("*.ttf"))), P + 1)
+        self.assertEqual(mailbox.install(e.addons), [])                # nothing missing: nothing made
 
 
 class ClientVersion(unittest.TestCase):

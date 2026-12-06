@@ -89,6 +89,12 @@ one's idle end is told idle=LINGER in its WELCOME (any addon that stands by take
 session rather than pay for one each. Openings for a session always back off from UNANSWERED_WARN unanswered ones on
 (ALWAYS_AGAIN doubling, up to ALWAYS_MAX). slot_rate is the last hour's (RATE_SPAN); the agent hears when the slots left
 last SLOT_HOURS at that rate, as well as at SLOT_WARN.
+The pool (12-06, 0.10.4): an addon with link features POOLED (f=7) says in its HELLO and PONG how many slots it reads in
+this game process (n=, once it has read proc.ttf: 16,384, or 4,096 for a process that started under an older WoWBridge:
+the client found only the files there at its start); the companion writes no further than that or its own MB.POOL, the
+smaller (pool), and an addon that says no n= and no POOLED reads MB.LEGACY_POOL. To an addon with POOLED its WELCOME says
+pool=<MB.POOL>, the most this program writes, so that its panel counts the slots both sides use; an older addon reads
+past it, and an addon that hears no pool= (an older app) counts LEGACY_POOL.
 """
 import os
 import re
@@ -121,6 +127,8 @@ STANDBY = 5                     # ... from which it stands by: a session only wh
 QUIET = 6                       # ... from which it takes "quiet" (topics that wait for the next session rather than
                                 # ring): an older one notes the command in its debug window as unknown, and counts it
                                 # as a request (the session's idle time starts over), so it is not told
+POOLED = 7                      # ... from which it says the slots it reads (n= in HELLO and PONG, once it knows) and
+                                # takes the app's (pool= in a WELCOME) (0.10.4)
 POUR_ACK = 4.0                  # seconds within which a segment of a pour is acknowledged
 OPEN_WAIT = 12.0                # seconds after a stamped packet within which frames must come, else the opening failed:
                                 # longer than the addon's STAMP_TTL (8 s, up to 9 by its whole-second clock) and the
@@ -399,6 +407,8 @@ class Companion(AgentCommands):
                           reloads=0, skipped=0, batches=0, asked=0, sacked=0, given_up=0, bad_parts=0,
                           dropped_records=0, squeezed=0, squeezed_from=0, squeezed_to=0, poured=0, poured_bytes=0)
         self.full = False
+        self.pool = MB.LEGACY_POOL    # the slots this program writes in this game process: what its addon reads (n=)
+                                      # and MB.POOL, the smaller; LEGACY_POOL until the addon says
         self.reload_sent = None       # (when, session) of the last "reload" command, until a new session shows up
         self.reload_later = False     # the player put it off (稍后): no button waits, a reload of their own is still told
         self.last_job = 0             # the AgentCommands state: the last code() job id ...
@@ -456,6 +466,7 @@ class Companion(AgentCommands):
         stale = [r for r in self.outbox if r[0] in (MB.CODE, MB.CALL, MB.COMMAND, MB.WELCOME)]
         self.outbox = [r for r in self.outbox if r[0] not in (MB.CODE, MB.CALL, MB.COMMAND, MB.WELCOME)]
         self.slot, self.addon_slot, self.sessions, self.current, self.full = None, None, {}, None, False
+        self.pool = MB.LEGACY_POOL                  # the next process's addon says its own
         self.written, self.written_at, self.written_as, self.slots_warned = {}, {}, {}, set()
         self.packet_times.clear()                   # the rate is this process's
         self.pings, self.reload_sent, self.reload_later, self.watch_jobs = {}, None, False, {}
@@ -475,14 +486,17 @@ class Companion(AgentCommands):
         already, the last process's stamp, and waits after the slots of that one (standing by it shows nothing to say
         where): proc.ttf is kept and the writing goes on after them, as the addon does (one that reads elsewhere, an
         older app's process or another account's, says so in its login HELLO: floor 1, so the slots below are written
-        again for it)"""
+        again for it). Going on, the pool is taken as MB.POOL when a slot past LEGACY_POOL holds a packet (a program
+        that heard the addon say so wrote it), else LEGACY_POOL, until the addon's next HELLO says"""
         proc = MB.read_proc(self.addons)
         same = self.standby and proc == stamp
+        top = MB.last_written(self.addons) if self.standby and proc is not None else 0
+        pool = MB.POOL if top > MB.LEGACY_POOL else MB.LEGACY_POOL
         old = (self.standby and not same and proc is not None and age is not None and age > OLD_PROCESS
-               and MB.last_written(self.addons) < MB.POOL - OLD_ROOM)
+               and top < pool - OLD_ROOM)
         dropped = self._forget()
         if same or old:
-            self.slot = MB.last_written(self.addons) + 1
+            self.slot, self.pool = top + 1, pool
             self.floor = 1 if old else self.slot
             self.note(f"game process {stamp} goes on: writing from mailbox slot {self.slot}" if same else
                       f"game process {stamp} ran {age:.0f} s before this program saw it: proc.ttf kept ({proc}), "
@@ -560,6 +574,9 @@ class Companion(AgentCommands):
     def _control(self, s, payload, now):
         kind, f = parse_control(payload)
         k, m = _int(f, "k"), _int(f, "m")
+        features = _int(f, "f") or 0
+        if kind in ("HELLO", "PONG"):
+            self._pool_said(f, features, now)
         if k is not None:
             if k != self.addon_slot:
                 self.addon_slot, self.addon_slot_since = k, now
@@ -572,13 +589,13 @@ class Companion(AgentCommands):
             elif self.floor <= k < self.slot and k not in self.written:
                 self._start_over(s, k)              # (below floor: another program's, which the addon reads first;
                                                     # written again, the client's cached font would hide the new one)
-            if self.full and self.slot <= MB.POOL:
+            if self.full and self.slot <= self.pool:
                 # full was the word of an addon that had not read this process's stamp yet (just after a restart of
-                # the game it says the last process's slot, 4097); it reads a slot of the pool now: not full (12-05)
+                # the game it says the last process's slot, pool + 1); it reads a slot of the pool now: not full (12-05)
                 self.full = False
                 self.slots_warned = set()
-                self._tell("SLOTS", f"mailbox: the addon reads slot {k}, {MB.POOL - self.slot + 1} slots left in this "
-                                    f"game process: not full")
+                self._tell("SLOTS", f"mailbox: the addon reads slot {k}, {self.pool - self.slot + 1} slots left in "
+                                    f"this game process: not full")
         bad = _ints(f, "bad")
         if bad:
             self._skipped(bad, "damaged, as its control frame says")
@@ -592,7 +609,6 @@ class Companion(AgentCommands):
         shown = _int(f, "l")
         if shown is not None and s.base is not None and 0 < (shown - s.ack) % WRAP <= NACK_SPAN:
             s.top = newer(s.top, shown)
-        features = _int(f, "f") or 0
         if kind == "PONG" and s.version_text is None and f.get("v"):
             s.version_text = f["v"]                 # which addon, for status only (a session seen without its HELLO)
         if kind in ("HELLO", "PONG") and self.standby and not self.legacy and features < STANDBY:
@@ -659,6 +675,27 @@ class Companion(AgentCommands):
                 self.rtts.append(round(now - sent, 3))
                 del self.rtts[:-500]
                 self.note(f"ping {f.get('id')}: {now - sent:.2f} s round trip")
+
+    def _pool_said(self, f, features, now):
+        """n= of a HELLO or PONG: the slots its addon reads in this game process (POOLED), MB.POOL at most; an addon
+        without POOLED that says none reads LEGACY_POOL, and one with it that says none has not read proc.ttf yet (its
+        k= may still be the last process's): the pool stays as it is"""
+        n = _int(f, "n")
+        if n is None and features >= POOLED or n is not None and n < 1:
+            return
+        pool = min(n or MB.LEGACY_POOL, MB.POOL)
+        if pool == self.pool:
+            return
+        self.pool = pool
+        self.note(f"mailbox: the addon reads {pool} slots in this game process")
+        if self.slot is None:
+            return
+        if self.full and self.slot <= pool:
+            self.full, self.slots_warned = False, set()
+            self._tell("SLOTS", f"mailbox: {pool - self.slot + 1} slots left in this game process (the addon reads "
+                                f"{pool}): not full")
+        elif not self.full and self.slot > pool:
+            self._slots_check(now)
 
     # --- standing by (STANDBY) ---------------------------------------------------------------------------------------
 
@@ -906,7 +943,7 @@ class Companion(AgentCommands):
     def _direct(self, records, now):
         """a packet written now, whether frames come or not (standing by: the addon reads its mailbox all the same);
         the slot it went into, or None"""
-        if self.slot is None or self.slot > MB.POOL:
+        if self.slot is None or self.slot > self.pool:
             return None
         s = self.sessions.get(self.current)
         sid, ack = (s.sid, s.ack) if s is not None else (0, 0)
@@ -1005,6 +1042,8 @@ class Companion(AgentCommands):
             names = [t for t in map(by_title, self.by) if t][:BY_MOST] if self.always else []
             if names:                               # (0.10.0) the apps that keep it: the addon's panel says who
                 params.update(by=",".join(names), byn=len(self.by))
+        if s.features >= POOLED:                    # (0.10.4) the most this program writes: the addon's panel counts
+            params["pool"] = MB.POOL                # the slots of both sides
         text = f"v={VERSION};s={s.sid};" + ";".join(f"{a}={b}" for a, b in params.items())
         self.outbox = [r for r in self.outbox if r[0] != MB.WELCOME]
         self.outbox.insert(0, (MB.WELCOME, text.encode()))
@@ -1383,11 +1422,12 @@ class Companion(AgentCommands):
                 or since is None or since >= s.hb
         if not due:
             return
-        if self.slot > MB.POOL:
+        if self.slot > self.pool:
             if not self.full:
                 self.full = True
-                self._tell("SLOTS", f"mailbox full: all {MB.POOL} slots of this game process are used, nothing reaches the "
-                                    f"addon any more; only a full restart of the game (not a /reload) makes them usable again")
+                self._tell("SLOTS", f"mailbox full: all {self.pool} slots of this game process are used, nothing "
+                                    f"reaches the addon any more; only a full restart of the game (not a /reload) makes "
+                                    f"them usable again")
             return
         if s.online_at is not None and (self.last_ping is None or now - self.last_ping >= self.ping_every):
             self.pings = {i: t for i, t in self.pings.items() if now - t < PING_FORGET}
@@ -1469,13 +1509,13 @@ class Companion(AgentCommands):
     def _slots_check(self, now, s=None):
         """after a packet: none left (the mailbox is full), or the agent told when SLOT_WARN slots are left, and when
         those left last SLOT_HOURS at the last hour's rate (once this process has packets enough to say: RATE_TRUST)"""
-        left = MB.POOL - self.slot + 1
+        left = self.pool - self.slot + 1
         if left <= 0:
             if not self.full:
                 self.full = True
-                self._tell("SLOTS", f"mailbox full: all {MB.POOL} slots of this game process are used, nothing reaches "
-                                    f"the addon any more; only a full restart of the game (not a /reload) makes them "
-                                    f"usable again")
+                self._tell("SLOTS", f"mailbox full: all {self.pool} slots of this game process are used, nothing "
+                                    f"reaches the addon any more; only a full restart of the game (not a /reload) makes "
+                                    f"them usable again")
             return
         rate = self.slot_rate(now, s)
         hours = left / rate / 3600
@@ -1515,7 +1555,7 @@ class Companion(AgentCommands):
         """the hours the slots left last at slot_rate, or None while no slot is known (for the status)"""
         if self.slot is None:
             return None
-        return max(0, MB.POOL - self.slot + 1) / self.slot_rate(now, s) / 3600
+        return max(0, self.pool - self.slot + 1) / self.slot_rate(now, s) / 3600
 
     def _prune_written(self):
         """slots the addon read long since: their records will not be needed again"""
@@ -1605,7 +1645,7 @@ class Companion(AgentCommands):
     def report(self):
         rtts = sorted(self.rtts)
         return dict(
-            stats=self.stats, events=list(self.events),
+            stats=self.stats, events=list(self.events), pool=self.pool,
             quiet=dict(now=list(self.quiet) if self.quiet is not None else None,
                        told=list(self.quiet_told) if self.quiet_told is not None else None),
             ping=dict(n=len(rtts), min=rtts[0] if rtts else None, avg=round(sum(rtts) / len(rtts), 3) if rtts else None,

@@ -17,11 +17,11 @@ the agent; its game half, if it has one, lives inside an addon.
 Five things agents get wrong. Each has its section below.
 
 - **Hear the game. Never poll it.** Every call to the game (`ext.call("<id>_game.state")`, a `wk_` tool of the game)
-  takes a slot of the game's mailbox: 4,096 slots for each game process, freed only when the game restarts (a UI
-  reload does not free them). A loop that asks every 0.3 seconds uses them all in 20 to 45 minutes; after that every
-  call to the game fails with `mailbox_full` until the player restarts the game. Do this instead: the game half emits
-  an event when its state changes (`ext:Event`, then `self:Emit` with only the fields that changed), and the process
-  hears it with `@ext.on`. Read the state once when the process starts, then follow the events. See Hearing.
+  takes a slot of the game's mailbox: 16,384 slots for each game process, freed only when the game restarts (a UI
+  reload does not free them). A loop that asks every 0.3 seconds uses them all in 80 minutes to three hours; after
+  that every call to the game fails with `mailbox_full` until the player restarts the game. Do this instead: the game
+  half emits an event when its state changes (`ext:Event`, then `self:Emit` with only the fields that changed), and the
+  process hears it with `@ext.on`. Read the state once when the process starts, then follow the events. See Hearing.
 - **Name the values an argument may take.** Write `"cmd": "go|pause|stop"`, not `"cmd": "string"`: a call with
   `"resume"` is then refused with the reason, instead of doing nothing. The same in the game half's `args`.
   `extension_check` compares each `ext.call` it can read with the capability's `args`. See Capabilities.
@@ -266,10 +266,10 @@ def setup():
 - The game half emits on change only, and only what changed: not a heartbeat, not the whole state every frame.
 - `extension_check` warns of a `bus:` topic the game half does not declare.
 
-Never poll the game instead. Each `ext.call` to the game takes a slot of its mailbox: 4,096 for each game process,
-freed only by a restart of the game. A loop that asks every 0.3 seconds empties it in 20 to 45 minutes, and then every
-call to the game fails with `mailbox_full` until the player restarts the game. The same holds for an agent that calls
-a game tool in a loop: wait on events (`events` with `wait`) instead.
+Never poll the game instead. Each `ext.call` to the game takes a slot of its mailbox: 16,384 for each game process,
+freed only by a restart of the game. A loop that asks every 0.3 seconds empties it in 80 minutes to three hours, and
+then every call to the game fails with `mailbox_full` until the player restarts the game. The same holds for an agent
+that calls a game tool in a loop: wait on events (`events` with `wait`) instead.
 
 A reaction (`reaction_set`, or `reactions` of an app) also hears these entries, but it calls one capability, lasts
 until the workshop exits (one of an app: while the app runs), and its `cooldown` (default 10 seconds) drops what comes
@@ -894,7 +894,7 @@ def collected(seconds=60):
   what it missed in order; another `epoch` is a reload. (When the workshop merged the entry into a wider one,
   because something else hears above it, `prev` counts that wider entry: the mirror then checks no more often
   than every few seconds.) A record that nothing follows shows no gap until the next record of that entry comes:
-  the mirror does not ask the game to find out (each call takes one of the game's 4,096 mailbox slots).
+  the mirror does not ask the game to find out (each call takes one of the game's 16,384 mailbox slots).
 - An item is small: WuxianKit ends a text at 500 bytes (with `…`) and drops tables deeper than six levels, and
   an item of more than 1,700 bytes has its texts ended at 120 bytes, then loses its tables altogether, and says
   `cut: true`. The mirror marks such a cell and reads it with `lab.state.get` at its next tick instead: once for
@@ -1075,7 +1075,7 @@ with an error), `extension_logs` what the function printed and raised, and `t.wa
   thread and returns at once (`{"job": ...}`), a source item when it is done, and a `see` capability for progress.
   When a call is cancelled, stop its work.
 - Never poll the game: no loop of `ext.call` to it with a pause between. Every call takes one of the game process's
-  4,096 mailbox slots until the game restarts. Read once at the start, then hear the events (`@ext.on`).
+  16,384 mailbox slots until the game restarts. Read once at the start, then hear the events (`@ext.on`).
 - Logs go to stderr. Nothing but protocol lines on stdout. The Python library sees to that from the start of
   `ext.run`: it keeps its own copy of stdout and points file descriptor 1 at stderr, so `print`, C libraries (CUDA, a
   speech engine) and child processes all write to the log. Import and load such libraries in `setup`, not at the top

@@ -12,14 +12,14 @@ BUILD_INFO_HEADER = ("Branch!STRING:0|Active!DEC:1|Build Key!HEX:16|CDN Key!HEX:
                      "KeyRing!HEX:16|Product!STRING:0")
 CLIENT_VERSION = "1.60.1.70235"
 USED_SLOTS = {1: b"used-1", 2: b"used-2", 9: b"used-9"}          # non-empty mailbox slots the install must not touch
-MAIL_SLOTS = 64                    # the mailbox the installs make here: 4,096 empty files were most of each test
+MAIL_SLOTS = 64                    # the mailbox the installs make here: 16,384 empty files were most of each test
 FOREIGN_SLOT = 7                                                   # WoWBridge_S007 holds a file we did not write: left alone
 EXPERIMENT_FILES = {"ack": ["001.wav", "256.wav"], "fresh": ["001.wav"], "never": ["001.wav"], "flag": ["001.wav"],
                     "poll": ["001.wav"], "ctl": ["empty.wav", "valid.wav"], "play": ["rt1.wav"], "font": ["levels.ttf"]}
 
 
 def small_mailbox():
-    """a patch that makes install() and the doctor use MAIL_SLOTS slots (FullMailbox keeps the real 4,096)"""
+    """a patch that makes install() and the doctor use MAIL_SLOTS slots (FullMailbox keeps the real 16,384)"""
     return mock.patch.object(mailbox, "SLOTS", MAIL_SLOTS)
 
 

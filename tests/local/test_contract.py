@@ -137,8 +137,8 @@ class MiniSample(Folder):
         self.assertEqual(poll[0]["where"], "main.py:11: poll")
         self.assertIn("mini_game.state", poll[0]["message"])
         self.assertIn("waits 0.3 s a round (line 13)", poll[0]["message"])
-        self.assertIn("4096", poll[0]["message"])
-        self.assertIn("about 20 minutes", poll[0]["message"])
+        self.assertIn("16384", poll[0]["message"])
+        self.assertIn("about 82 minutes", poll[0]["message"])
         self.assertIn('@ext.on("bus:mini_game.<topic>")', poll[0]["hint"])
         self.assertIn("self:Emit", poll[0]["hint"])
         self.assertEqual(len(found), 2, found)            # take and state are called right: nothing of them
@@ -310,7 +310,7 @@ class Polls(Folder):
         self.assertEqual(len(found), 1, found)
         self.assertIn("this loop calls mail.count in the game; and read() (line 17), which calls mail.state in the "
                       "game, and waits 0.5 s", found[0]["message"])
-        self.assertIn("about 17 minutes", found[0]["message"])           # two calls a round
+        self.assertIn("about 68 minutes", found[0]["message"])           # two calls a round
 
     def test_a_fixed_plan_is_no_poll(self):
         # a fixed plan: six steps, each a mark, a take, 2.2 s, a count
@@ -374,7 +374,7 @@ class Polls(Folder):
         self.assertEqual(len(found), 1, found)
         self.assertEqual(found[0]["where"], "main.py:12: poll")
         self.assertIn("mail.count, mail.state", found[0]["message"])
-        self.assertIn("about 9 minutes", found[0]["message"])    # two calls a round of 0.25 s
+        self.assertIn("about 34 minutes", found[0]["message"])   # two calls a round of 0.25 s
 
 
 class Hears(Folder):
