@@ -23,25 +23,25 @@ from wuxianworkshop.daemon.api import ApiError
 
 wk = load_sdk()
 lab = wk.lab
-WALK = "sm.demo.walk"
+COLLECT = "sm.demo.collect"
 
-# an extension in the game: its machine walks (W held, one tap as it sets out), turns when told (another tap), ends
-# when the program reports it arrived; its exit lets the keys go. plan: it publishes what it is given
+# an extension in the game: its machine collects (F held, one tap as it sets out), sorts when told (another tap),
+# ends when the program reports it taken; its exit lets the keys go. plan: it publishes what it is given
 MACHINE = """
 local demo = WuxianKit:Extension("demo", { title = "Demo" })
-demo:Scope("move", "Moving")
-__walk = WuxianKit:Lab("sm"):Machine(demo, "walk", {
-    title = "Walk", doc = "walks a route", args = { route = "string" },
-    confirm = { title = "Walk the route", category = "move" }, accepts = { "arrived", "turn", "plan" }, beat = 1,
-    initial = "walking", states = {
-        walking = {
-            enter = function(m) m:Publish("keys", { W = true }) m:Publish("pulse", { n = 1, key = "1", ms = 50 }) end,
+demo:Scope("mail", "Mail")
+__collect = WuxianKit:Lab("sm"):Machine(demo, "collect", {
+    title = "Collect", doc = "collects the mail", args = { sender = "string" },
+    confirm = { title = "Collect the mail", category = "mail" }, accepts = { "taken", "sort", "plan" }, beat = 1,
+    initial = "taking", states = {
+        taking = {
+            enter = function(m) m:Publish("keys", { F = true }) m:Publish("pulse", { n = 1, key = "1", ms = 50 }) end,
             exit = function(m) m:Publish("keys", {}) end,
-            on = { arrived = { done = "arrived" },
+            on = { taken = { done = "taken" },
                 plan = function(m, ev) m:Publish("plan", ev.data) end,
-                turn = function(m)
+                sort = function(m)
                     m.data.n = (m.data.n or 1) + 1
-                    m:Publish("pulse", { n = m.data.n, key = "A", ms = 80 })
+                    m:Publish("pulse", { n = m.data.n, key = "H", ms = 80 })
                 end } } } })
 """
 
@@ -67,12 +67,12 @@ class StateLayer(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         # the local extension's program: it follows the machine and aligns an executor to it
-        self.ext = wk.Extension("walker", folder=Path(tmp.name))
+        self.ext = wk.Extension("collector", folder=Path(tmp.name))
         self.clock = lab.FakeClock()                                      # this computer's time
-        self.mirror = lab.state.follow(self.ext, [WALK], ticker=False, clock=self.clock)
+        self.mirror = lab.state.follow(self.ext, [COLLECT], ticker=False, clock=self.clock)
         self.told, self.synced = [], []
         self.mirror.on_sync(self.synced.append)
-        self.ex = lab.Executor(self.mirror, "demo.walk", keys=lambda held: self.told.append(("keys", held)),
+        self.ex = lab.Executor(self.mirror, "demo.collect", keys=lambda held: self.told.append(("keys", held)),
                                pulse=lambda p: self.told.append(("pulse", p["n"], p["key"])),
                                release=lambda why: self.told.append(("release", why)))
         self.addCleanup(self.ex.close)
@@ -84,14 +84,14 @@ class StateLayer(unittest.TestCase):
         self.t.initialize()
         # the daemon's side: the reactions engine hears for the extension and hands it what it hears
         self.reactor, self.cursor, self.drop, self.heard = game.svc.reactor, 0, None, []
-        self.reactor._listeners = lambda: {"walker": self.ext.describe()["hears"]}
+        self.reactor._listeners = lambda: {"collector": self.ext.describe()["hears"]}
         self.reactor._heard_by = self.hand
         self.hear()
         self.mirror.tick()                                                # its first read
 
     def define(self):
         self.game.lua(MACHINE)
-        self.assertTrue(self.game.ns[b"Act"](b"grant", b"demo.move", True))      # the player lets Moving go unasked
+        self.assertTrue(self.game.ns[b"Act"](b"grant", b"demo.mail", True))      # the player lets Mail go unasked
         self.game.run(1)
 
     def ask(self, name, args):
@@ -101,7 +101,7 @@ class StateLayer(unittest.TestCase):
     def hear(self):
         """the extension runs and hears: the temporary app is opened in the game with its entries"""
         asyncio.run(self.reactor.refresh())
-        self.assertEqual(self.game.svc.localext.reactions_open, {"reactions": ["state:sm.demo.walk"]})
+        self.assertEqual(self.game.svc.localext.reactions_open, {"reactions": ["state:sm.demo.collect"]})
 
     def hand(self, eid, entry, item):
         """(Host.heard) the notification to the extension's process"""
@@ -134,64 +134,64 @@ class StateLayer(unittest.TestCase):
         return told
 
     def start(self, **more):
-        res = self.game.call("demo.walk.start", dict({"route": "north"}, **more))
+        res = self.game.call("demo.collect.start", dict({"sender": "bank"}, **more))
         self.assertEqual((res["state"], res["auto"]), ("done", True), res)
         self.step(1)
         return res["steps"][0]["result"]["run"]
 
     def cells(self):
-        return self.mirror.snapshot(WALK)
+        return self.mirror.snapshot(COLLECT)
 
     def test_the_machine_followed_and_the_executor_aligned(self):
         game, mirror = self.game, self.mirror
         self.assertEqual((mirror.ready, mirror.stale, self.cells()), (True, False, {}))
         self.assertEqual(self.asked, ["lab.state.watch", "lab.state.get", "lab.state.changes"])
         leases = kitgame.kitmock.py(game.ns[b"State"][b"leases"])
-        self.assertEqual(list(leases), [f"out:agent:{mirror.who}|{WALK}"])        # a lease of its own
-        self.assertRegex(mirror.who, r"^walker\.\d+$")
+        self.assertEqual(list(leases), [f"out:agent:{mirror.who}|{COLLECT}"])     # a lease of its own
+        self.assertRegex(mirror.who, r"^collector\.\d+$")
         del self.asked[:]
 
         self.assertEqual(self.start(), 1)
-        self.assertEqual(self.took(), [("keys", {"W": True}), ("pulse", 1, "1")])
+        self.assertEqual(self.took(), [("keys", {"F": True}), ("pulse", 1, "1")])
         self.assertEqual({k: self.cells()[k] for k in ("run", "phase", "state", "pub")},
-                         {"run": 1, "phase": "running", "state": "walking",
-                          "pub": {"keys": {"W": True}, "pulse": {"n": 1, "key": "1", "ms": 50}}})
+                         {"run": 1, "phase": "running", "state": "taking",
+                          "pub": {"keys": {"F": True}, "pulse": {"n": 1, "key": "1", "ms": 50}}})
         first = [item for _, item in self.heard]
-        self.assertEqual([i["path"][len(WALK) + 1:] for i in first[:6]],
+        self.assertEqual([i["path"][len(COLLECT) + 1:] for i in first[:6]],
                          ["beat", "phase", "pub.keys", "pub.pulse", "run", "state"])      # one batch, by its paths
         self.assertEqual([i["prev"] for i in first], [0] + [i["seq"] for i in first[:-1]])
         self.assertEqual(({i["epoch"] for i in first}, {i["source"] for i in first}), ({mirror.epoch}, {"state"}))
-        self.assertEqual({entry for entry, _ in self.heard}, {"state:sm.demo.walk"})
+        self.assertEqual({entry for entry, _ in self.heard}, {"state:sm.demo.collect"})
 
         self.step(5)                                                      # its heart beats: held, nothing asked
         self.assertEqual((self.took(), self.asked, mirror.gaps), ([], [], 0))
         self.assertGreaterEqual(self.cells()["beat"], 5)
         remote = lab.Game.of(self.ext)                                    # what the program tells the game
-        self.assertEqual(remote.post("demo.walk", 1, "turn"), {"run": 1, "phase": "running"})
+        self.assertEqual(remote.post("demo.collect", 1, "sort"), {"run": 1, "phase": "running"})
         self.step(1)
-        self.assertEqual(self.took(), [("pulse", 2, "A")])
+        self.assertEqual(self.took(), [("pulse", 2, "H")])
 
-        self.assertEqual(remote.pause("demo.walk"), {"run": 1, "phase": "paused"})      # (a) paused: let go
+        self.assertEqual(remote.pause("demo.collect"), {"run": 1, "phase": "paused"})   # (a) paused: let go
         self.step(1)
         self.assertEqual((self.took(), self.ex.held, self.cells()["phase"]), ([("release", "phase")], False, "paused"))
         self.step(5)                                                      # no beat while it is paused: nothing more
         self.assertEqual(self.took(), [])
 
-        proposal = remote.resume("demo.walk", 1)                          # (b) resumed: the player confirms it
+        proposal = remote.resume("demo.collect", 1)                       # (b) resumed: the player confirms it
         self.assertEqual((proposal["state"], proposal["steps"][0]["cap"]), ("pending", "lab.sm.resume"))
         self.step(1)
         self.assertEqual(self.took(), [])
         game.click_run()
         self.step(1)
-        self.assertEqual((self.took(), self.cells()["phase"]), ([("keys", {"W": True})], "running"))
-        self.assertEqual(remote.post("demo.walk", 1, "arrived"), {"run": 1, "phase": "done"})    # ... and finished
+        self.assertEqual((self.took(), self.cells()["phase"]), ([("keys", {"F": True})], "running"))
+        self.assertEqual(remote.post("demo.collect", 1, "taken"), {"run": 1, "phase": "done"})   # ... and finished
         self.step(1)
         self.assertEqual(self.took(), [("release", "phase")])
         self.assertEqual({k: self.cells()[k] for k in ("phase", "end")},
-                         {"phase": "done", "end": {"reason": "done", "detail": "arrived"}})
+                         {"phase": "done", "end": {"reason": "done", "detail": "taken"}})
         self.assertEqual(self.cells()["pub"]["keys"], [])                 # the keys let go: an empty table is []
-        self.assertEqual(mirror.machine("demo.walk").wait_end(1, 0),
-                         {"ok": True, "run": 1, "phase": "done", "reason": "done", "detail": "arrived"})
+        self.assertEqual(mirror.machine("demo.collect").wait_end(1, 0),
+                         {"ok": True, "run": 1, "phase": "done", "reason": "done", "detail": "taken"})
         self.assertEqual((mirror.gaps, mirror.reads, mirror.rereads, self.asked[:3]),
                          (0, 1, 0, ["lab.sm.post", "lab.sm.pause", "lab.sm.resume"]))
         self.assertEqual(game.errors(), [])
@@ -199,21 +199,21 @@ class StateLayer(unittest.TestCase):
     def test_a_second_run_whose_first_pulse_reads_like_the_first_runs(self):
         self.start()
         self.took()
-        self.game.call("lab.sm.post", {"machine": "demo.walk", "run": 1, "event": "arrived"})
+        self.game.call("lab.sm.post", {"machine": "demo.collect", "run": 1, "event": "taken"})
         self.step(1)
         self.assertEqual(self.took(), [("release", "phase")])
         before = len(self.heard)
         self.assertEqual(self.start(), 2)
-        paths = [item["path"][len(WALK) + 1:] for _, item in self.heard[before:before + 5]]
+        paths = [item["path"][len(COLLECT) + 1:] for _, item in self.heard[before:before + 5]]
         self.assertEqual(paths, ["beat", "end", "phase", "pub.keys", "run"])      # no record of the pulse (nor of the
-        self.assertEqual(self.took(), [("keys", {"W": True}), ("pulse", 1, "1")])           # state): it reads the same.
+        self.assertEqual(self.took(), [("keys", {"F": True}), ("pulse", 1, "1")])           # state): it reads the same.
         self.assertEqual(self.game.errors(), [])                                  # It is one all the same
 
     def test_the_heartbeat_stops(self):
         """(c) the link goes quiet while the machine runs: the game's clock stands still, this computer's goes on"""
         self.start()
         self.step(3)
-        self.assertEqual(self.took(), [("keys", {"W": True}), ("pulse", 1, "1")])
+        self.assertEqual(self.took(), [("keys", {"F": True}), ("pulse", 1, "1")])
         self.step(1.75, game=False)                                       # (its last beat: up to a second ago)
         self.assertEqual((self.took(), self.ex.held), ([], True))
         self.step(1.5, game=False)                                        # 3 s without a beat: let go
@@ -221,7 +221,7 @@ class StateLayer(unittest.TestCase):
         self.step(20, game=False)
         self.assertEqual(self.took(), [])
         self.step(2)                                                      # the game is back, its heart beats on
-        self.assertEqual(self.took(), [("keys", {"W": True})])            # as it is now: no pulse fired late
+        self.assertEqual(self.took(), [("keys", {"F": True})])            # as it is now: no pulse fired late
         self.assertEqual(self.game.errors(), [])
 
     def test_the_ui_reloads(self):
@@ -237,16 +237,16 @@ class StateLayer(unittest.TestCase):
         game.svc.localext.reactions_open.clear()                          # kit.ready: the app is opened again
         asyncio.run(game.svc.localext.reactions_hear_again())
         got = []
-        mirror.on(WALK, lambda rec: got.append((rec["path"][len(WALK) + 1:], rec.get("to"), rec.get("reload"))))
+        mirror.on(COLLECT, lambda rec: got.append((rec["path"][len(COLLECT) + 1:], rec.get("to"), rec.get("reload"))))
         self.assertEqual(self.start(), 1)                                 # the machine counts from 1 again
-        self.assertEqual(self.took(), [("release", "reload"), ("keys", {"W": True})])    # the new run: held as it is
+        self.assertEqual(self.took(), [("release", "reload"), ("keys", {"F": True})])    # the new run: held as it is
         self.assertNotEqual(mirror.epoch, epoch)                          # (its pulse came with the read: not fired)
-        game.call("lab.sm.post", {"machine": "demo.walk", "run": 1, "event": "turn"})
+        game.call("lab.sm.post", {"machine": "demo.collect", "run": 1, "event": "sort"})
         self.step(1)
-        self.assertEqual(self.took(), [("pulse", 2, "A")])                # the next one is
+        self.assertEqual(self.took(), [("pulse", 2, "H")])                # the next one is
         self.assertLess(mirror.seq, seq + 20)
         reload = [i for i in self.synced if i["reload"]]
-        self.assertEqual([(i["full"], i["ended"], i["epoch"]) for i in reload], [(True, ["demo.walk"], mirror.epoch)])
+        self.assertEqual([(i["full"], i["ended"], i["epoch"]) for i in reload], [(True, ["demo.collect"], mirror.epoch)])
         self.assertEqual(got[:2], [("phase", "failed", True), ("end", {"reason": "reload"}, True)])
         self.assertEqual((self.cells()["run"], self.cells()["phase"]), (1, "running"))
         self.assertEqual(game.errors(), [])
@@ -260,7 +260,7 @@ class StateLayer(unittest.TestCase):
         self.assertEqual(self.took(), [("release", "silent")])            # first the beat that no longer comes
         self.step(477, game=False)                                        # then, 80 % of a lease on, the renewal
         self.assertEqual(self.took(), [("release", "reload")])
-        self.assertEqual((self.synced[-1]["reload"], self.synced[-1]["ended"], self.cells()), (True, ["demo.walk"], {}))
+        self.assertEqual((self.synced[-1]["reload"], self.synced[-1]["ended"], self.cells()), (True, ["demo.collect"], {}))
 
     def test_an_item_lost_on_its_way(self):
         """the record that lets the keys go never arrives: the next item's prev shows it, and state.changes brings it
@@ -271,20 +271,20 @@ class StateLayer(unittest.TestCase):
         self.took()
         del self.asked[:]
         lost = []
-        self.drop = lambda item: item["path"] == f"{WALK}.pub.keys" and not lost and not lost.append(item)
+        self.drop = lambda item: item["path"] == f"{COLLECT}.pub.keys" and not lost and not lost.append(item)
         order = []
-        mirror.on(WALK, lambda rec: order.append(rec["seq"]))
-        self.game.call("lab.sm.post", {"machine": "demo.walk", "run": 1, "event": "arrived"})
+        mirror.on(COLLECT, lambda rec: order.append(rec["seq"]))
+        self.game.call("lab.sm.post", {"machine": "demo.collect", "run": 1, "event": "taken"})
         self.step(1)
         self.assertEqual(len(lost), 1)
         self.assertEqual((mirror.gaps, self.asked), (0, []))              # end and phase came; nothing shows yet
         self.assertEqual(self.took(), [("release", "phase")])             # (the phase said it already)
-        self.assertEqual(mirror.get(f"{WALK}.pub.keys"), {"W": True})     # the copy is behind by that one cell
+        self.assertEqual(mirror.get(f"{COLLECT}.pub.keys"), {"F": True})  # the copy is behind by that one cell
         run = self.start()                                                # the next run's first item: its prev
         self.assertEqual((run, mirror.gaps, self.asked), (2, 1, ["lab.state.changes"]))
         self.assertEqual(order, sorted(order))                            # the copy went through them in order
         self.assertIn(lost[0]["seq"], order)
-        self.assertEqual(self.took(), [("keys", {"W": True}), ("pulse", 1, "1")])
+        self.assertEqual(self.took(), [("keys", {"F": True}), ("pulse", 1, "1")])
         self.assertEqual(self.game.errors(), [])
 
     def test_a_value_too_large_for_an_item(self):
@@ -294,19 +294,19 @@ class StateLayer(unittest.TestCase):
         self.start()
         del self.asked[:]
         plan = {"steps": [{"n": i, "to": f"节点 {i}", "note": "x" * 40} for i in range(1, 41)]}
-        game.call("lab.sm.post", {"machine": "demo.walk", "run": 1, "event": "plan", "data": plan})
+        game.call("lab.sm.post", {"machine": "demo.collect", "run": 1, "event": "plan", "data": plan})
         self.step(1)
-        item = next(i for _, i in self.heard if i["path"] == f"{WALK}.pub.plan")
+        item = next(i for _, i in self.heard if i["path"] == f"{COLLECT}.pub.plan")
         self.assertEqual((item.get("cut"), "to" in item), (True, False))  # as the game sent it
-        self.assertEqual(mirror.get(f"{WALK}.pub.plan"), plan)            # whole
+        self.assertEqual(mirror.get(f"{COLLECT}.pub.plan"), plan)         # whole
         self.assertEqual((self.asked, mirror.rereads), (["lab.state.get"], 1))
         text = {"say": "路" * 300}                                         # 900 bytes: the core ends it at 500 with
-        game.call("lab.sm.post", {"machine": "demo.walk", "run": 1, "event": "plan", "data": text})   # "…", no cut
+        game.call("lab.sm.post", {"machine": "demo.collect", "run": 1, "event": "plan", "data": text})  # "…", no cut
         self.step(1)
-        item = [i for _, i in self.heard if i["path"] == f"{WALK}.pub.plan"][-1]
+        item = [i for _, i in self.heard if i["path"] == f"{COLLECT}.pub.plan"][-1]
         self.assertEqual(("cut" in item, item["to"]["say"]), (False, "路" * 166 + "…"))
         self.assertEqual(item, lab.item_as_sent(dict(item, to=text)))     # (FakeGame cuts an item the same way)
-        self.assertEqual((mirror.get(f"{WALK}.pub.plan"), mirror.rereads), (text, 2))
+        self.assertEqual((mirror.get(f"{COLLECT}.pub.plan"), mirror.rereads), (text, 2))
         self.assertEqual(game.errors(), [])
 
 
@@ -323,9 +323,9 @@ class TheGamesWaits(unittest.TestCase):
     def setUp(self):
         self.game = game = kitgame.KitGame(self, lab=("sm",), standby=True)    # the link as an installed one's
         game.lua(MACHINE)
-        self.assertTrue(game.ns[b"Act"](b"grant", b"demo.move", True))
+        self.assertTrue(game.ns[b"Act"](b"grant", b"demo.mail", True))
         game.run(1)
-        self.assertEqual(game.call("demo.walk.start", {"route": "north"})["state"], "done")
+        self.assertEqual(game.call("demo.collect.start", {"sender": "bank"})["state"], "done")
         game.run(1)
 
         def events(topics, since, wait):                                  # Client.events over this game
@@ -336,8 +336,8 @@ class TheGamesWaits(unittest.TestCase):
         self.client = lab.Game(game.call, events, clock=GameClock(game))
         self.local = lab.Game(game.call, clock=GameClock(game))                      # an extension's: no events
 
-    def arrive_in(self, seconds, run=1):
-        self.game.lua(f"C_Timer.After({seconds}, function() __walk:Post({run}, 'arrived') end)")
+    def take_in(self, seconds, run=1):
+        self.game.lua(f"C_Timer.After({seconds}, function() __collect:Post({run}, 'taken') end)")
 
     def sent(self):
         return [text for kind, text in self.game.got if kind == "EVENT" and "kit.state.waited" in text]
@@ -345,32 +345,32 @@ class TheGamesWaits(unittest.TestCase):
     def test_nobody_listens_nothing_is_sent(self):
         game = self.game
         self.assertIn("kit.state.waited", game.svc.quiet.current())       # the link told the game so
-        answer = game.call("lab.sm.wait", {"machine": "demo.walk", "timeout": 60})
+        answer = game.call("lab.sm.wait", {"machine": "demo.collect", "timeout": 60})
         self.assertEqual(set(answer), {"wait", "seq", "epoch"})          # (epoch: whose session the wait is of)
-        self.arrive_in(1)
+        self.take_in(1)
         game.run(5)
-        self.assertEqual(game.call("lab.sm.status", {"machine": "demo.walk"})["phase"], "done")
+        self.assertEqual(game.call("lab.sm.status", {"machine": "demo.collect"})["phase"], "done")
         self.assertEqual(self.sent(), [])                                 # the wait ended and told nobody
         self.assertEqual(game.errors(), [])
 
     def test_a_machines_end_seen_through(self):
         game = self.game
-        self.arrive_in(3)
-        got = self.client.wait_end("demo.walk", timeout=60)               # listens, then asks
+        self.take_in(3)
+        got = self.client.wait_end("demo.collect", timeout=60)            # listens, then asks
         self.assertEqual({k: got[k] for k in ("ok", "machine", "run", "phase", "reason", "detail")},
-                         {"ok": True, "machine": "demo.walk", "run": 1, "phase": "done", "reason": "done",
-                          "detail": "arrived"})
+                         {"ok": True, "machine": "demo.collect", "run": 1, "phase": "done", "reason": "done",
+                          "detail": "taken"})
         self.assertEqual(got["epoch"], game.call("lab.state.changes", {"since": got["seq"]})["epoch"])
         self.assertEqual(len(self.sent()), 1)
-        self.assertEqual(self.client.wait_end("demo.walk")["phase"], "done")      # over: as it is asked
-        self.assertEqual(game.call("demo.walk.start", {"route": "back"})["state"], "done")
-        got = self.client.wait_end("demo.walk", timeout=3)
+        self.assertEqual(self.client.wait_end("demo.collect")["phase"], "done")   # over: as it is asked
+        self.assertEqual(game.call("demo.collect.start", {"sender": "back"})["state"], "done")
+        got = self.client.wait_end("demo.collect", timeout=3)
         self.assertEqual((got["ok"], got["timeout"], got["run"]), (False, True, 2))
-        self.arrive_in(2, run=2)
+        self.take_in(2, run=2)
         with self.assertRaises(RuntimeError):                             # without events: refused, not asked again
-            self.local.wait_end("demo.walk", timeout=30)                  # and again (it would use up the mailbox)
-        got = self.client.wait_end("demo.walk", timeout=30)
-        self.assertEqual((got["ok"], got["phase"], got["detail"]), (True, "done", "arrived"))
+            self.local.wait_end("demo.collect", timeout=30)               # and again (it would use up the mailbox)
+        got = self.client.wait_end("demo.collect", timeout=30)
+        self.assertEqual((got["ok"], got["phase"], got["detail"]), (True, "done", "taken"))
         with self.assertRaises(ApiError) as cm:
             self.client.wait_end("demo.fly")
         self.assertIn("no machine demo.fly", cm.exception.message)
@@ -378,23 +378,23 @@ class TheGamesWaits(unittest.TestCase):
 
     def test_a_condition_seen_through(self):
         game = self.game
-        done = {"path": f"{WALK}.phase", "eq": "done"}
-        self.assertEqual(self.client.wait({"path": f"{WALK}.phase", "eq": "running"})["ok"], True)
-        self.arrive_in(3)
-        got = self.client.wait({"all": [done, {"none": {"path": f"{WALK}.pub.keys", "has": False}}]}, 30)
+        done = {"path": f"{COLLECT}.phase", "eq": "done"}
+        self.assertEqual(self.client.wait({"path": f"{COLLECT}.phase", "eq": "running"})["ok"], True)
+        self.take_in(3)
+        got = self.client.wait({"all": [done, {"none": {"path": f"{COLLECT}.pub.keys", "has": False}}]}, 30)
         # a batch is judged once its last record has come (the game never shows it half written), and a condition
         # with no edge test names that last record: the run's end is one batch (end, phase, what it publishes)
-        self.assertEqual((got["ok"], got["rec"]["path"].startswith(WALK + "."), "batch" in got["rec"]), (True, True, True))
-        self.assertEqual(self.client.get(path=f"{WALK}.phase")["value"], "done")
-        got = self.client.wait({"path": f"{WALK}.phase", "eq": "running"}, 2, fail={"path": f"{WALK}.run", "gt": 1})
+        self.assertEqual((got["ok"], got["rec"]["path"].startswith(COLLECT + "."), "batch" in got["rec"]), (True, True, True))
+        self.assertEqual(self.client.get(path=f"{COLLECT}.phase")["value"], "done")
+        got = self.client.wait({"path": f"{COLLECT}.phase", "eq": "running"}, 2, fail={"path": f"{COLLECT}.run", "gt": 1})
         self.assertEqual((got["ok"], got.get("timeout")), (False, True))
-        self.game.lua("C_Timer.After(2, function() __walk:Start({ route = 'back' }) end)")
+        self.game.lua("C_Timer.After(2, function() __collect:Start({ sender = 'back' }) end)")
         with self.assertRaises(RuntimeError):                             # an extension's: no events to hear
-            self.local.wait({"path": f"{WALK}.run", "eq": 2}, 30)
-        self.assertEqual(self.client.wait({"path": f"{WALK}.run", "eq": 2}, 30)["ok"], True)
+            self.local.wait({"path": f"{COLLECT}.run", "eq": 2}, 30)
+        self.assertEqual(self.client.wait({"path": f"{COLLECT}.run", "eq": 2}, 30)["ok"], True)
         with self.assertRaises(ApiError) as cm:                           # the game's own words for a path it has not
-            self.client.wait({"path": f"{WALK}.fase", "eq": "done"})
-        self.assertIn("until: sm.demo.walk.fase names no cell or signal", cm.exception.message)
+            self.client.wait({"path": f"{COLLECT}.fase", "eq": "done"})
+        self.assertIn("until: sm.demo.collect.fase names no cell or signal", cm.exception.message)
         self.assertEqual(game.errors(), [])
 
 

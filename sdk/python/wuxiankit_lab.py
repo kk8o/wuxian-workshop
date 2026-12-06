@@ -24,11 +24,11 @@ import lab` (or `wuxiankit.lab`) loads it, `import wuxiankit_lab as lab` is the 
     from wuxiankit import Extension, lab
 
     ext = Extension()
-    mirror = lab.state.follow(ext, ["sm.act.drive"])       # hears state:sm.act.drive, reads the game when it must
-    mirror.get("sm.act.drive.phase")                       # "running"; nothing is asked of the game
-    mirror.wait({"path": "sm.act.drive.phase", "among": ["done", "failed", "cancelled"]}, 30)
+    mirror = lab.state.follow(ext, ["sm.mail.collect"])    # hears state:sm.mail.collect, reads the game when it must
+    mirror.get("sm.mail.collect.phase")                    # "running"; nothing is asked of the game
+    mirror.wait({"path": "sm.mail.collect.phase", "among": ["done", "failed", "cancelled"]}, 30)
 
-The game keeps what is so now in a state tree: cells by dotted path (sm.act.drive.phase), each change one record
+The game keeps what is so now in a state tree: cells by dotted path (sm.mail.collect.phase), each change one record
 {seq, t, by, cause?, path, to} (or gone: true, or note: data for something that happened; the records of one Patch
 carry batch). What is here:
 
@@ -195,7 +195,7 @@ class FakeClock(Clock):
 # ---- paths and values ------------------------------------------------------------------------------------------------
 
 SEGMENT = re.compile(r"[A-Za-z0-9_]+\Z")
-PATH_HINT = "a path is names of letters, digits and _ joined by dots, such as sm.act.drive.phase"
+PATH_HINT = "a path is names of letters, digits and _ joined by dots, such as sm.mail.collect.phase"
 
 
 def parts_of(path, what: str = "path") -> tuple:
@@ -383,8 +383,8 @@ def tree_in(answer):
 # ---- conditions ------------------------------------------------------------------------------------------------------
 
 JUDGES = ("eq", "ne", "has", "among", "match", "gt", "lt", "near", "changed", "note")
-COND_HINT = ('a condition is a leaf {"path": "sm.act.drive.phase", "eq": "running"} (one of eq, ne, has, among, match, '
-             'gt, lt, near with within, changed, note), or {"all": [...]}, {"any": [...]} of conditions, or '
+COND_HINT = ('a condition is a leaf {"path": "sm.mail.collect.phase", "eq": "running"} (one of eq, ne, has, among, '
+             'match, gt, lt, near with within, changed, note), or {"all": [...]}, {"any": [...]} of conditions, or '
              '{"none": condition}')
 
 
@@ -432,7 +432,7 @@ class Cond:
         note         True, or a table matched as match: a note came to this cell since the wait began
 
     and {"all": [...]}, {"any": [...]} join conditions, {"none": cond} holds while cond does not (a list: while none
-    of them does). The path may go on into a cell whose value is a table (sm.act.drive.end.reason). holds(get)
+    of them does). The path may go on into a cell whose value is a table (sm.mail.collect.end.reason). holds(get)
     judges it now: get(path) gives the value or MISSING (a nested dict will do); changed and note need the latches
     of a wait (begin(), saw(...)), which Store.when and wait keep. Cond.wire(spec): the same condition as the game's
     capabilities take it (state.wait's until and fail)"""
@@ -1270,7 +1270,7 @@ class Mirror(Store):
             if p not in wanted:
                 wanted.append(p)
         if not wanted:
-            raise ValueError('Mirror: name the prefixes to copy, such as ["sm.act.drive"]')
+            raise ValueError('Mirror: name the prefixes to copy, such as ["sm.mail.collect"]')
         self.prefixes = tuple(p for p in wanted if not any(p != q and under(p, q) for q in wanted))
         self.game = Game(call) if call is not None else None
         self.usable = usable
@@ -1946,21 +1946,21 @@ NAME = re.compile(r"[A-Za-z0-9_]+\Z")
 class Machine:
     """a state machine of this process, with the meaning of the game's (ext:Machine). spec:
 
-        {"initial": "walking",
+        {"initial": "taking",
          "beat": 1,                                        # seconds: the beat cell counts up while it runs
          "needs": {"when": cond, "timeout": 30},           # waits (phase waiting) until it holds; blocked after 30 s
          "states": {
-           "walking": {
+           "taking": {
              "enter": fn(m, ev), "exit": fn(m, ev),        # clean up in exit: it runs however the state is left
-             "every": {"steer": 0.1},                      # timers post events; only `on` says what an event does
+             "every": {"peek": 0.1},                       # timers post events; only `on` says what an event does
              "after": {"give_up": 120},
-             "when": {"stuck": cond},                      # posts the event each time the condition comes to hold
+             "when": {"full": cond},                       # posts the event each time the condition comes to hold
              "activity": gen(m, ev),                       # a generator: yield m.wait(1.0); m.wait_for(cond, 3)
-             "on": {"steer": fn(m, ev),                    # an action
-                    "turn": "turning",                     # a transition
-                    "arrived": {"done": "arrived"},        # ends: done (its detail), or {"fail": "<a reason>"}
-                    "stuck": {"to": "turning", "guard": fn(m, ev), "action": fn(m, ev)}},
-             "states": {...}, "initial": "..."}}}          # one level of substates (named walking.side from outside)
+             "on": {"peek": fn(m, ev),                     # an action
+                    "sort": "sorting",                     # a transition
+                    "taken": {"done": "taken"},            # ends: done (its detail), or {"fail": "<a reason>"}
+                    "full": {"to": "sorting", "guard": fn(m, ev), "action": fn(m, ev)}},
+             "states": {...}, "initial": "..."}}}          # one level of substates (named taking.side from outside)
 
     start(args) -> run begins a run (MachineError "busy" while one is active; restart=True ends that one with reason
     replaced). Everything then happens on the machine's own thread, one event at a time: handlers never run side by
@@ -2041,7 +2041,7 @@ class Machine:
             raise ValueError(f"Machine: the spec has no {', '.join(extra)} (it takes {', '.join(MACHINE_KEYS)})")
         states = spec.get("states")
         if not isinstance(states, dict) or not states:
-            raise ValueError('Machine: states is a dict of one state or more: {"walking": {...}}')
+            raise ValueError('Machine: states is a dict of one state or more: {"taking": {...}}')
         for name, s in states.items():
             self._state(name, s, None)
         self._initial = self._leaf_of(spec.get("initial"), None, "initial")
@@ -2098,7 +2098,7 @@ class Machine:
             if not isinstance(timers, dict) or any(not isinstance(ev, str) or not _number(sec) or sec < 0
                                                    or (key == "every" and sec <= 0) for ev, sec in timers.items()):
                 raise ValueError(f"Machine: state {path}: {key} is {{event: seconds}}, such as "
-                                 f'{{"steer": 0.1}} (the event\'s name is the key)')
+                                 f'{{"peek": 0.1}} (the event\'s name is the key)')
             setattr(st, key, dict(timers))
         whens = s.get("when") or {}
         if not isinstance(whens, dict):
@@ -2163,7 +2163,7 @@ class Machine:
         elif "done" in h:
             r.end = ("done", "done")
             if isinstance(h["done"], str) and r.detail is None:
-                r.detail = h["done"]                     # {"done": "arrived"}: the behaviour's own word
+                r.detail = h["done"]                     # {"done": "taken"}: the behaviour's own word
             elif h["done"] is not True and not isinstance(h["done"], str) and r.result is None:
                 r.result = h["done"]
         elif "fail" in h:
@@ -2712,7 +2712,7 @@ class Executor:
     machine); machine: "<ext>.<name>".
 
         keys(held)      the keys that should be down now, {name: True}: called when that set changes while the machine
-                        runs (pub.keys, e.g. {"W": True}; the names of a list count too)
+                        runs (pub.keys, e.g. {"F": True}; the names of a list count too)
         pulse(p)        a new pulse: pub.pulse {n, ...} whose n was not seen yet in this run (never the one that was
                         there when the executor came or that a whole read of the game brought: nobody knows how old
                         it is; nor one that arrives while it has let go). Each run counts anew: the first pulse of
@@ -3020,11 +3020,11 @@ class FakeGame:
         game = lab.FakeGame()                              # alone: game.call is a Mirror's call, game.feed(mirror)
         game = lab.FakeGame(ExtensionTest(main.ext))       # with an extension: answers its ext.call of lab.state.*
                                                            # and lab.sm.*, hands each record to what hears state:...
-        game.set("sm.act.drive.phase", "running")          # the game writes: a record (delete, note, patch likewise)
-        game.begin("act.drive", state="walking", beat=True, pub={"keys": {"W": True}})    # a run's first batch
-        game.finish("act.drive", "done", detail="arrived", pub={"keys": {}})              # ... and its last
-        game.machine("act.drive", phase="paused")          # any cells of a machine, one batch
-        game.beat("act.drive")                             # its beat cell counts up
+        game.set("sm.mail.collect.phase", "running")       # the game writes: a record (delete, note, patch likewise)
+        game.begin("mail.collect", state="taking", beat=True, pub={"keys": {"F": True}})  # a run's first batch
+        game.finish("mail.collect", "done", detail="taken", pub={"keys": {}})             # ... and its last
+        game.machine("mail.collect", phase="paused")       # any cells of a machine, one batch
+        game.beat("mail.collect")                          # its beat cell counts up
         game.lose(2)                                       # the next two records do not arrive (they stay readable)
         game.forget()                                      # the kept records are gone: changes answers lost
         game.reload()                                      # a UI reload: empty tree, seq from 1, another epoch

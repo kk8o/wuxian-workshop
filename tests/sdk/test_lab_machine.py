@@ -80,10 +80,10 @@ class Specs(Base):
             ({"initial": "a", "states": {"a": 3}}, "is a dict"),
             ({"initial": "a", "states": {"a": {"entry": fn}}}, "has no entry"),
             ({"initial": "a", "states": {"a": {"enter": "x"}}}, "enter is a function"),
-            ({"initial": "a", "states": {"a": {"every": {0.1: "steer"}}}}, "the event's name is the key"),
-            ({"initial": "a", "states": {"a": {"every": {"steer": 0}}}}, "every is {event: seconds}"),
+            ({"initial": "a", "states": {"a": {"every": {0.1: "peek"}}}}, "the event's name is the key"),
+            ({"initial": "a", "states": {"a": {"every": {"peek": 0}}}}, "every is {event: seconds}"),
             ({"initial": "a", "states": {"a": {"after": {"t": "1"}}}}, "after is {event: seconds}"),
-            ({"initial": "a", "states": {"a": {"when": {"stuck": {"path": "x"}}}}}, "one judgement"),
+            ({"initial": "a", "states": {"a": {"when": {"full": {"path": "x"}}}}}, "one judgement"),
             ({"initial": "a", "states": {"a": {"on": {"go": "nowhere"}}}}, "'nowhere' is no state"),
             ({"initial": "a", "states": {"a": {"on": {"go": 3}}}}, "a state's name, a function"),
             ({"initial": "a", "states": {"a": {"on": {"go": {"to": "a", "done": True}}}}}, "one of to, done and fail"),
@@ -100,7 +100,7 @@ class Specs(Base):
             ({"initial": "a", "states": {"a": {}}, "on_manual": "panic"}, "on_manual is"),
             ({"initial": "a", "states": {"a": {}}, "pause": 1}, "pause is a function"),
             ({"initial": "a", "states": {"a": {}}, "needs": {"claims": ["keys"]}}, "claims are the game's"),
-            ({"initial": "a", "states": {"a": {}}, "needs": {"machines": {"act.cal": "finished"}}}, "is no phase"),
+            ({"initial": "a", "states": {"a": {}}, "needs": {"machines": {"mail.sort": "finished"}}}, "is no phase"),
         ]:
             with self.subTest(spec=spec):
                 with self.assertRaises(ValueError) as cm:
@@ -113,8 +113,8 @@ class Specs(Base):
 
     def test_names(self):
         self.assertEqual(lab.Machine(SIMPLE).path, "sm.local.machine")
-        self.assertEqual(lab.Machine(dict(SIMPLE, name="drive")).path, "sm.local.drive")
-        self.assertEqual(lab.Machine(SIMPLE, name="drive", ext="act").path, "sm.act.drive")
+        self.assertEqual(lab.Machine(dict(SIMPLE, name="collect")).path, "sm.local.collect")
+        self.assertEqual(lab.Machine(SIMPLE, name="collect", ext="mail").path, "sm.mail.collect")
 
     def test_every_reason_may_fail_a_run(self):
         for reason in lab.REASONS[1:]:
@@ -125,19 +125,19 @@ class Specs(Base):
 
 class Runs(Base):
     def test_a_run_and_its_records(self):
-        m = self.machine(SIMPLE, name="drive")
+        m = self.machine(SIMPLE, name="collect")
         self.assertEqual((m.run, m.phase, m.state, self.cells(m)), (0, None, None, {}))
-        self.assertEqual(m.start({"route": "home"}), 1)
+        self.assertEqual(m.start({"sender": "home"}), 1)
         self.settle(m)
-        self.assertEqual((m.run, m.phase, m.state, m.args, m.data), (1, "running", "idle", {"route": "home"}, {}))
+        self.assertEqual((m.run, m.phase, m.state, m.args, m.data), (1, "running", "idle", {"sender": "home"}, {}))
         self.assertEqual(self.cells(m), {"run": 1, "phase": "running", "state": "idle"})
         self.clock.advance(2.5)
         self.post(m, "go")
         self.assertEqual(m.log(), [
-            {"seq": 1, "t": 0.0, "by": "start", "path": "sm.local.drive.run", "to": 1, "batch": 1},
-            {"seq": 2, "t": 0.0, "by": "start", "path": "sm.local.drive.phase", "to": "running", "batch": 1},
-            {"seq": 3, "t": 0.0, "by": "start", "path": "sm.local.drive.state", "to": "idle", "batch": 3},
-            {"seq": 4, "t": 2.5, "by": "go", "path": "sm.local.drive.state", "to": "busy", "batch": 4}])
+            {"seq": 1, "t": 0.0, "by": "start", "path": "sm.local.collect.run", "to": 1, "batch": 1},
+            {"seq": 2, "t": 0.0, "by": "start", "path": "sm.local.collect.phase", "to": "running", "batch": 1},
+            {"seq": 3, "t": 0.0, "by": "start", "path": "sm.local.collect.state", "to": "idle", "batch": 3},
+            {"seq": 4, "t": 2.5, "by": "go", "path": "sm.local.collect.state", "to": "busy", "batch": 4}])
         self.assertEqual(m.log(since=3), m.log()[3:])
         view = m.view()
         self.assertEqual((view.run, view.phase, view.state, view.running), (1, "running", "busy", True))
@@ -158,7 +158,7 @@ class Runs(Base):
         left = self.say("exit busy")
         m = self.started({"initial": "busy", "states": {"busy": {"exit": left}}})
         m.data["mine"] = 1
-        m.publish("keys", {"W": True})
+        m.publish("keys", {"F": True})
         ends = []
         m.tree.on(m.path + ".end", lambda rec: ends.append((rec.get("to"), rec.get("gone"))))
         self.assertEqual(m.start(restart=True), 2)
@@ -350,20 +350,20 @@ class OneAtATime(Base):
 class Timers(Base):
     def test_every_and_after(self):
         m = self.started({"initial": "a", "states": {"a": {
-            "every": {"steer": 0.25}, "after": {"late": 1.0, "later": 2.0},
-            "on": {"steer": lambda m, ev: self.log.append(("steer", m.clock.now())),
+            "every": {"peek": 0.25}, "after": {"late": 1.0, "later": 2.0},
+            "on": {"peek": lambda m, ev: self.log.append(("peek", m.clock.now())),
                    "late": self.say("late"), "later": self.say("later")}}}})
         self.advance(m, 1.0, step=0.25)
-        self.assertEqual(self.log, [("steer", 0.25), ("steer", 0.5), ("steer", 0.75), ("late", "late"),
-                                    ("steer", 1.0)])                                # due together: after, then every
+        self.assertEqual(self.log, [("peek", 0.25), ("peek", 0.5), ("peek", 0.75), ("late", "late"),
+                                    ("peek", 1.0)])                                 # due together: after, then every
         del self.log[:]
         self.advance(m, 0.125)
         self.assertEqual(self.log, [])
         self.advance(m, 5.0)                                                        # far behind: one catches up
-        self.assertEqual(self.log, [("steer", 6.125), ("later", "later")])
+        self.assertEqual(self.log, [("peek", 6.125), ("later", "later")])
         del self.log[:]
         self.advance(m, 0.25)                                                       # and on from there
-        self.assertEqual(self.log, [("steer", 6.375)])
+        self.assertEqual(self.log, [("peek", 6.375)])
 
     def test_every_counts_from_when_it_was_due(self):
         m = self.started({"initial": "a", "states": {"a": {
@@ -432,54 +432,54 @@ class Whens(Base):
     def setUp(self):
         super().setUp()
         self.world = lab.Tree(clock=self.clock)
-        self.spec = {"initial": "walking", "states": {
-            "walking": {"when": {"stuck": {"path": "player.moving", "eq": False}},
-                        "on": {"stuck": lambda m, ev: self.log.append(("stuck", ev.cause, ev["seq"])),
-                               "turn": "turning"}},
-            "turning": {"on": {"stuck": self.say("turning: stuck"), "turned": "walking"}}}}
+        self.spec = {"initial": "taking", "states": {
+            "taking": {"when": {"full": {"path": "player.casting", "eq": False}},
+                        "on": {"full": lambda m, ev: self.log.append(("full", ev.cause, ev["seq"])),
+                               "sort": "sorting"}},
+            "sorting": {"on": {"full": self.say("sorting: full"), "stacked": "taking"}}}}
 
     def test_posted_each_time_it_comes_to_hold(self):
-        self.world.set("player.moving", True)
+        self.world.set("player.casting", True)
         m = self.started(self.spec, source=self.world)
         self.assertEqual(self.log, [])
-        self.world.set("player.moving", False)
+        self.world.set("player.casting", False)
         self.settle(m)
         self.world.set("player.speed", 0)                                           # another cell: it holds on
-        self.world.set("player.moving", True)
-        self.world.set("player.moving", False)
+        self.world.set("player.casting", True)
+        self.world.set("player.casting", False)
         self.settle(m)
-        self.assertEqual(self.log, [("stuck", 2, 2), ("stuck", 5, 5)])              # the record that made it hold
+        self.assertEqual(self.log, [("full", 2, 2), ("full", 5, 5)])                # the record that made it hold
 
     def test_it_holds_when_the_state_is_entered(self):
-        self.world.set("player.moving", False)
+        self.world.set("player.casting", False)
         m = self.started(self.spec, source=self.world)
-        self.assertEqual(self.log, [("stuck", 1, 1)])
+        self.assertEqual(self.log, [("full", 1, 1)])
 
     def test_it_ends_with_its_state(self):
-        self.world.set("player.moving", True)
+        self.world.set("player.casting", True)
         m = self.started(self.spec, source=self.world)
         self.assertEqual(len(self.world._watches), 1)
-        self.post(m, "turn")
+        self.post(m, "sort")
         self.assertEqual(self.world._watches, {})
-        self.world.set("player.moving", False)
+        self.world.set("player.casting", False)
         self.settle(m)
         self.assertEqual(self.log, [])
-        self.post(m, "turned")                                                      # entered again: it holds
-        self.assertEqual(self.log, [("stuck", 2, 2)])
+        self.post(m, "stacked")                                                     # entered again: it holds
+        self.assertEqual(self.log, [("full", 2, 2)])
         m.cancel()
         self.settle(m)
         self.assertEqual(self.world._watches, {})
 
     def test_conditions_read_a_mirror_of_the_game(self):
         game = lab.FakeGame(clock=self.clock)
-        mirror = lab.Mirror(["player", "sm.act"], call=game.call, clock=self.clock)
+        mirror = lab.Mirror(["player", "sm.mail"], call=game.call, clock=self.clock)
         game.feed(mirror)
-        game.set("player.moving", True)
+        game.set("player.casting", True)
         m = self.started(self.spec, source=mirror)
-        game.set("player.moving", False)
+        game.set("player.casting", False)
         self.settle(m)
-        self.assertEqual(self.log, [("stuck", 2, 2)])
-        self.assertEqual(m.get("player.moving"), False)
+        self.assertEqual(self.log, [("full", 2, 2)])
+        self.assertEqual(m.get("player.casting"), False)
         self.assertNotIn("player", m.tree.snapshot())                               # its own cells are elsewhere
         self.assertNotIn("local", game.tree.snapshot().get("sm", {}))               # and never in the game's tree
         with self.assertRaises(ValueError) as cm:
@@ -493,47 +493,47 @@ class Activities(Base):
         super().setUp()
         self.world = lab.Tree(clock=self.clock)
 
-    def calibrate(self, m, ev):
+    def tidy(self, m, ev):
         self.log.append(("begins", ev.name))
         for step in (1, 2):
             m.publish("pulse", {"n": step})
             yield m.wait(1.0)
             self.log.append(("waited", step, m.clock.now()))
-            r = yield m.wait_for({"path": "player.moving", "eq": False}, 3)
+            r = yield m.wait_for({"path": "player.casting", "eq": False}, 3)
             self.log.append(("stopped", step, r["ok"], r.get("timeout"), (r.get("rec") or {}).get("seq")))
-        m.post("calibrated")
+        m.post("settled")
 
     def spec(self, activity=None):
-        return {"initial": "calibrating", "states": {
-            "calibrating": {"activity": activity or self.calibrate, "exit": self.say("exit"),
-                            "on": {"calibrated": {"done": "calibrated"}, "skip": "idle"}},
+        return {"initial": "settling", "states": {
+            "settling": {"activity": activity or self.tidy, "exit": self.say("exit"),
+                            "on": {"settled": {"done": "settled"}, "skip": "idle"}},
             "idle": {}}}
 
     def test_wait_and_wait_for(self):
-        self.world.set("player.moving", True)
+        self.world.set("player.casting", True)
         m = self.started(self.spec(), source=self.world)
         self.assertEqual((self.log, m.view().pub("pulse")), ([("begins", "start")], {"n": 1}))
         self.advance(m, 1.0)
         self.assertEqual(self.log[1:], [("waited", 1, 1.0)])
-        self.world.set("player.moving", False)                                      # seq 2
+        self.world.set("player.casting", False)                                     # seq 2
         self.settle(m)
         self.assertEqual(self.log[2:], [("stopped", 1, True, None, 2)])
         self.assertEqual(m.view().pub("pulse"), {"n": 2})
-        self.world.set("player.moving", True)
+        self.world.set("player.casting", True)
         self.advance(m, 1.0)
         self.advance(m, 2.5)
         self.assertEqual(self.log[3:], [("waited", 2, 2.0)])
         self.advance(m, 0.5)                                                        # 3 s: it did not stop
-        self.assertEqual(self.log[4:], [("stopped", 2, False, True, None), ("exit", "calibrated")])
-        self.assertEqual((m.phase, m.end), ("done", {"reason": "done", "detail": "calibrated"}))
+        self.assertEqual(self.log[4:], [("stopped", 2, False, True, None), ("exit", "settled")])
+        self.assertEqual((m.phase, m.end), ("done", {"reason": "done", "detail": "settled"}))
         self.assertEqual(self.world._watches, {})
 
     def test_it_goes_on_through_the_mailbox(self):
         def activity(m, ev):
-            yield m.wait_for({"path": "player.moving", "eq": False})
+            yield m.wait_for({"path": "player.casting", "eq": False})
             self.log.append(("goes on", threading.current_thread().name))
 
-        self.world.set("player.moving", False)                                      # it holds already
+        self.world.set("player.casting", False)                                     # it holds already
         m = self.started(self.spec(activity), source=self.world, name="cal")
         self.assertEqual(self.log, [("goes on", "wuxiankit-lab-cal")])
 
@@ -542,7 +542,7 @@ class Activities(Base):
             try:
                 yield m.wait(1.0)
                 self.log.append("never: after the wait")
-                yield m.wait_for({"path": "player.moving", "eq": False})
+                yield m.wait_for({"path": "player.casting", "eq": False})
             finally:
                 self.log.append("the generator was closed")
 
@@ -551,14 +551,14 @@ class Activities(Base):
         self.post(m, "skip")
         self.assertEqual(self.log, ["the generator was closed", ("exit", "skip")])   # clean-up belongs in exit
         self.advance(m, 5.0)
-        self.world.set("player.moving", False)
+        self.world.set("player.casting", False)
         self.settle(m)
         self.assertEqual(self.log, ["the generator was closed", ("exit", "skip")])
         self.assertEqual((m.state, m.phase, self.world._watches), ("idle", "running", {}))
 
     def test_a_wait_for_ends_with_its_state_too(self):
         def activity(m, ev):
-            yield m.wait_for({"path": "player.moving", "eq": False}, 2)
+            yield m.wait_for({"path": "player.casting", "eq": False}, 2)
             self.log.append("never")
 
         m = self.started(self.spec(activity), source=self.world)
@@ -577,7 +577,7 @@ class Activities(Base):
         with quiet() as err:
             self.advance(m, 1.0)
         self.assertEqual((m.phase, m.end), ("failed", {"reason": "error",
-                                                       "detail": "calibrating: activity: RuntimeError: no model"}))
+                                                       "detail": "settling: activity: RuntimeError: no model"}))
         self.assertEqual(self.log, [("exit", "activity")])                          # exit ran all the same
         self.assertIn("Traceback", err.getvalue())                                  # the stack goes to the log
         self.assertIn("activity failed: RuntimeError: no model", self.notes[-1])
@@ -604,7 +604,7 @@ class Pausing(Base):
     def spec(self):
         return {"initial": "a", "pause": lambda m: (self.log.append("pause hook"), m.publish("keys", {})),
                 "resume": lambda m: self.log.append("resume hook"),
-                "states": {"a": {"enter": lambda m, ev: m.publish("keys", {"W": True}),
+                "states": {"a": {"enter": lambda m, ev: m.publish("keys", {"F": True}),
                                  "exit": self.say("exit a"), "every": {"e": 0.25}, "after": {"t": 1.0},
                                  "on": {"e": self.say("e"), "t": self.say("t"), "x": self.say("x")}}}}
 
@@ -649,16 +649,16 @@ class Pausing(Base):
 
     def test_a_when_is_kept_and_posted_after(self):
         world = lab.Tree(clock=self.clock)
-        m = self.started({"initial": "a", "states": {"a": {"when": {"stuck": {"path": "p.moving", "eq": False}},
-                                                           "on": {"stuck": self.say("stuck")}}}}, source=world)
+        m = self.started({"initial": "a", "states": {"a": {"when": {"full": {"path": "p.casting", "eq": False}},
+                                                           "on": {"full": self.say("full")}}}}, source=world)
         m.pause()
         self.settle(m)
-        world.set("p.moving", False)
+        world.set("p.casting", False)
         self.settle(m)
         self.assertEqual(self.log, [])
         m.resume()
         self.settle(m)
-        self.assertEqual(self.log, [("stuck", "stuck")])
+        self.assertEqual(self.log, [("full", "full")])
 
     def test_cancel_while_paused(self):
         m = self.started(self.spec())
@@ -686,14 +686,14 @@ class Pausing(Base):
 class Ending(Base):
     def test_done_and_fail_in_on(self):
         spec = {"initial": "a", "states": {"a": {"exit": self.say("exit a"), "on": {
-            "arrived": {"done": "arrived"}, "fine": {"done": True}, "found": {"done": {"x": 1}, "detail": "by luck"},
-            "give_up": {"fail": "timeout"}, "lost": {"fail": "lost", "detail": "off the route",
+            "taken": {"done": "taken"}, "fine": {"done": True}, "found": {"done": {"x": 1}, "detail": "by luck"},
+            "give_up": {"fail": "timeout"}, "lost": {"fail": "lost", "detail": "off the list",
                                                      "action": self.say("action")}}}}}
-        for event, phase, end in (("arrived", "done", {"reason": "done", "detail": "arrived"}),
+        for event, phase, end in (("taken", "done", {"reason": "done", "detail": "taken"}),
                                   ("fine", "done", {"reason": "done"}),
                                   ("found", "done", {"reason": "done", "detail": "by luck", "result": {"x": 1}}),
                                   ("give_up", "failed", {"reason": "timeout"}),
-                                  ("lost", "failed", {"reason": "lost", "detail": "off the route"})):
+                                  ("lost", "failed", {"reason": "lost", "detail": "off the list"})):
             del self.log[:]
             m = self.started(spec)
             self.post(m, event)
@@ -711,7 +711,7 @@ class Ending(Base):
 
         m = self.started({"initial": "a", "states": {"a": {"exit": self.say("exit a"),
                                                            "on": {"finish": finish, "more": self.say("more"),
-                                                                  "bad": lambda m, ev: m.fail("blocked", "a wall"),
+                                                                  "bad": lambda m, ev: m.fail("blocked", "bags full"),
                                                                   "worse": lambda m, ev: m.fail("tired")}}}})
         self.post(m, "finish")
         self.assertEqual((m.phase, m.end), ("done", {"reason": "done", "detail": "home", "result": {"at": 3}}))
@@ -719,7 +719,7 @@ class Ending(Base):
         m.start()
         self.settle(m)
         self.post(m, "bad")
-        self.assertEqual((m.phase, m.end), ("failed", {"reason": "blocked", "detail": "a wall"}))
+        self.assertEqual((m.phase, m.end), ("failed", {"reason": "blocked", "detail": "bags full"}))
         m.start()
         self.settle(m)
         with quiet():
@@ -739,15 +739,15 @@ class Ending(Base):
 
     def test_a_handler_that_raises(self):
         def boom(m, ev):
-            raise KeyError("route")
+            raise KeyError("sender")
 
         spec = {"initial": "a", "states": {
-            "a": {"exit": self.say("exit a"), "on": {"act": boom, "move": {"to": "b", "action": boom},
+            "a": {"exit": self.say("exit a"), "on": {"act": boom, "shift": {"to": "b", "action": boom},
                                                      "enter": "c", "guard": {"to": "b", "guard": boom}}},
             "b": {"enter": self.say("enter b")},
             "c": {"enter": boom, "exit": self.say("exit c")}}}
         for event, where, log in (("act", "a: on.act", [("exit a", "act")]),
-                                  ("move", "a: on.move", [("exit a", "move")]),            # b was never entered
+                                  ("shift", "a: on.shift", [("exit a", "shift")]),         # b was never entered
                                   ("guard", "a: on.guard: guard", [("exit a", "guard")]),
                                   ("enter", "c: enter", [("exit a", "enter"), ("exit c", "enter")])):
             del self.log[:]
@@ -757,13 +757,13 @@ class Ending(Base):
                 self.settle(m)
                 self.post(m, event)
             self.assertEqual((m.phase, m.end), ("failed", {"reason": "error",
-                                                           "detail": f"{where}: KeyError: 'route'"}), event)
+                                                           "detail": f"{where}: KeyError: 'sender'"}), event)
             self.assertEqual(self.log, log, event)
             self.assertIn("Traceback", err.getvalue())
 
     def test_an_exit_that_raises_does_not_hide_why_it_ended(self):
         def boom(m, ev):
-            raise KeyError("route")
+            raise KeyError("sender")
 
         m = self.started({"initial": "a", "states": {"a": {"exit": boom, "on": {"x": {"fail": "timeout"}}}}})
         with quiet():
@@ -781,14 +781,14 @@ class Ending(Base):
 
     def test_publish(self):
         m = self.started(SIMPLE)
-        m.publish("keys", {"W": True})
-        m.publish("pulse", {"n": 1, "key": "A", "ms": 120})
-        m.publish("keys", {"W": True})                                              # the same: no record
-        self.assertEqual(self.cells(m)["pub"], {"keys": {"W": True}, "pulse": {"n": 1, "key": "A", "ms": 120}})
+        m.publish("keys", {"F": True})
+        m.publish("pulse", {"n": 1, "key": "H", "ms": 120})
+        m.publish("keys", {"F": True})                                              # the same: no record
+        self.assertEqual(self.cells(m)["pub"], {"keys": {"F": True}, "pulse": {"n": 1, "key": "H", "ms": 120}})
         self.assertEqual([(r["path"], r["by"]) for r in m.log()[-2:]],
                          [(m.path + ".pub.keys", "publish"), (m.path + ".pub.pulse", "publish")])
         m.publish("pulse", None)
-        self.assertEqual(self.cells(m)["pub"], {"keys": {"W": True}})
+        self.assertEqual(self.cells(m)["pub"], {"keys": {"F": True}})
         for bad in ("a.b", "", 3):
             with self.assertRaises(ValueError):
                 m.publish(bad, 1)
@@ -799,7 +799,7 @@ class Needs(Base):
         super().setUp()
         self.world = lab.Tree(clock=self.clock)
         self.spec = {"initial": "a", "needs": {"when": {"path": "ui.window.MailFrame.open", "ne": True},
-                                               "machines": {"act.calibrate": "done"}, "timeout": 30},
+                                               "machines": {"mail.sort": "done"}, "timeout": 30},
                      "states": {"a": {"enter": self.say("enter a")}}}
 
     def test_it_waits_for_what_it_needs(self):
@@ -808,13 +808,13 @@ class Needs(Base):
         self.assertEqual((m.phase, m.state, self.log), ("waiting", None, []))
         self.assertEqual(self.cells(m), {"run": 1, "phase": "waiting", "waiting": [
             {"when": {"path": "ui.window.MailFrame.open", "ne": True}},
-            {"machine": "act.calibrate", "phase": "done"}]})
+            {"machine": "mail.sort", "phase": "done"}]})
         self.post(m, "x")                                                           # not running yet: dropped
         self.assertEqual(m.stats["stale"], 1)
         self.world.delete("ui.window.MailFrame.open")
         self.settle(m)
         self.assertEqual(m.phase, "waiting")                                        # one of two
-        self.world.set("sm.act.calibrate.phase", "done")
+        self.world.set("sm.mail.sort.phase", "done")
         self.settle(m)
         self.assertEqual((m.phase, m.state, self.log), ("running", "a", [("enter a", "start")]))
         self.assertEqual(self.cells(m), {"run": 1, "phase": "running", "state": "a"})
@@ -824,7 +824,7 @@ class Needs(Base):
 
     def test_blocked_after_its_timeout(self):
         m = self.started(self.spec, source=self.world)
-        self.assertEqual(self.cells(m)["waiting"], [{"machine": "act.calibrate", "phase": "done"}])
+        self.assertEqual(self.cells(m)["waiting"], [{"machine": "mail.sort", "phase": "done"}])
         self.advance(m, 29)
         self.assertEqual(m.phase, "waiting")
         self.advance(m, 1)
@@ -833,10 +833,10 @@ class Needs(Base):
         self.assertEqual((self.log, self.cells(m).get("waiting"), self.world._watches), ([], None, {}))
 
     def test_nothing_lacking_begins_at_once_and_cancel_ends_the_wait(self):
-        self.world.set("sm.act.calibrate.phase", "done")
+        self.world.set("sm.mail.sort.phase", "done")
         m = self.started(self.spec, source=self.world)
         self.assertEqual((m.phase, self.log), ("running", [("enter a", "start")]))
-        self.world.delete("sm.act.calibrate.phase")
+        self.world.delete("sm.mail.sort.phase")
         m.start(restart=True)
         self.settle(m)
         self.assertEqual(m.phase, "waiting")

@@ -301,7 +301,7 @@ STATE_PATH = re.compile(r"^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+){0,%d}\Z" % (STATE_SEGM
 STATE_HINT = ("the state source is heard by a path of the state tree, which hears that path and all under it: "
               f"segments of letters, digits and _ joined by dots, written as the tree writes them (capitals too), at "
               f"most {STATE_SEGMENTS} segments and {STATE_PATH_BYTES} bytes, such as state:ui.window.MailFrame or "
-              f"state:sm.act.drive (a trailing .* means the same; not *: hear a branch, state:ui)")
+              f"state:sm.mail.collect (a trailing .* means the same; not *: hear a branch, state:ui)")
 WHEN_HINT = ("when is an object of conditions on the item heard, each a dotted path into it and the value it must "
              "have, or a list of values (any of them): {\"data.unit.classification\": [\"elite\", \"rareelite\"], "
              "\"kind\": \"combat.start\"}; all must hold")

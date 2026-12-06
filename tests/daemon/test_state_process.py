@@ -20,7 +20,7 @@ from pathlib import Path
 from unittest import mock
 
 from tests.daemon.test_server import MUTEX
-from tests.daemon.test_state_kit import MACHINE, WALK
+from tests.daemon.test_state_kit import MACHINE, COLLECT
 from tests.local.util import until
 from tests.support import kitgame
 from tests.support.wowmock import Session
@@ -34,22 +34,22 @@ PROGRAM = '''
 from wuxiankit import Extension, lab
 
 ext = Extension()
-walk = lab.state.follow(ext, ["sm.demo.walk"])
+collect = lab.state.follow(ext, ["sm.demo.collect"])
 told = []
-executor = lab.sm.Executor(walk, "demo.walk", keys=lambda held: told.append(["keys", sorted(held)]),
+executor = lab.sm.Executor(collect, "demo.collect", keys=lambda held: told.append(["keys", sorted(held)]),
                            pulse=lambda p: told.append(["pulse", p["n"]]),
                            release=lambda why: told.append(["release", why]), silence=1.5)
 
 
 @ext.see("told", title="Told", doc="What the executor was told so far, and how the mirror is.")
 def what():
-    return {"told": list(told), "ready": walk.ready, "stale": walk.stale, "error": walk.error, "epoch": walk.epoch,
-            "gaps": walk.gaps, "reads": walk.reads, "who": walk.who, "cells": walk.snapshot("sm.demo.walk")}
+    return {"told": list(told), "ready": collect.ready, "stale": collect.stale, "error": collect.error, "epoch": collect.epoch,
+            "gaps": collect.gaps, "reads": collect.reads, "who": collect.who, "cells": collect.snapshot("sm.demo.collect")}
 
 
 ext.run()
 '''
-MANIFEST = {"id": "walker", "title": "Walker", "version": "0.1.0", "run": ["python", "main.py"],
+MANIFEST = {"id": "collector", "title": "Collector", "version": "0.1.0", "run": ["python", "main.py"],
             "lab": {"state": 1, "sm": 1}}
 
 
@@ -115,7 +115,7 @@ class Process(unittest.TestCase):
     def define(self):
         def do():
             self.loop.session.lua.execute(MACHINE.encode())
-            return self.ns[b"Act"](b"grant", b"demo.move", True)
+            return self.ns[b"Act"](b"grant", b"demo.mail", True)
         self.assertTrue(self.on_loop(do))
 
     def api(self, method, path, body=None):
@@ -135,7 +135,7 @@ class Process(unittest.TestCase):
         return self.api("POST", "/api/call", {"addon": "WuxianKit", "name": name, "args": args or {}})["result"]
 
     def told(self):
-        return self.api("POST", "/api/local/call", {"cap": "walker.told"})["result"]
+        return self.api("POST", "/api/local/call", {"cap": "collector.told"})["result"]
 
     def new(self, since):
         return [tuple(x) for x in self.told()["told"][since:]]
@@ -150,10 +150,10 @@ class Process(unittest.TestCase):
         return since + len(want)
 
     def row(self):
-        return next(r for r in self.api("GET", "/api/local")["extensions"] if r["id"] == "walker")
+        return next(r for r in self.api("GET", "/api/local")["extensions"] if r["id"] == "collector")
 
     def test_a_program_follows_the_machine(self):
-        folder = self.root / "ext" / "walker"
+        folder = self.root / "ext" / "collector"
         folder.mkdir(parents=True)
         (folder / "wuxian-extension.json").write_text(json.dumps(MANIFEST), encoding="utf-8")
         (folder / "main.py").write_text(PROGRAM, encoding="utf-8")
@@ -161,52 +161,52 @@ class Process(unittest.TestCase):
         self.assertTrue(until(lambda: self.told()["ready"], 60), self.told())              # its first read went through
         state = self.told()
         self.assertEqual((state["stale"], state["error"], state["told"], state["cells"]), (False, None, [], {}))
-        self.assertRegex(state["who"], r"^walker\.\d+$")
+        self.assertRegex(state["who"], r"^collector\.\d+$")
         # the daemon heard for it: the temporary app with its entry, and its row knows the lab modules are on
-        self.assertTrue(until(lambda: self.svc.localext.reactions_open == {"reactions": ["state:sm.demo.walk"]}))
+        self.assertTrue(until(lambda: self.svc.localext.reactions_open == {"reactions": ["state:sm.demo.collect"]}))
         self.assertTrue(until(lambda: self.row().get("lab") == {"state": 1, "sm": 1} and self.row()["lab_unmet"] == []
                               and self.svc.labside.known() is not None), self.row())
-        self.assertEqual(self.row()["hears"], [{"entry": "state:sm.demo.walk"}])
+        self.assertEqual(self.row()["hears"], [{"entry": "state:sm.demo.collect"}])
 
-        res = self.kit("demo.walk.start", {"route": "north"})
+        res = self.kit("demo.collect.start", {"sender": "bank"})
         self.assertEqual((res["state"], res["auto"], res["steps"][0]["result"]), ("done", True, {"run": 1}))
-        n = self.wait_told(0, [("keys", ["W"]), ("pulse", 1)])
-        self.assertEqual(self.kit("lab.sm.post", {"machine": "demo.walk", "run": 1, "event": "turn"})["phase"], "running")
+        n = self.wait_told(0, [("keys", ["F"]), ("pulse", 1)])
+        self.assertEqual(self.kit("lab.sm.post", {"machine": "demo.collect", "run": 1, "event": "sort"})["phase"], "running")
         n = self.wait_told(n, [("pulse", 2)])
-        self.assertEqual(self.kit("lab.sm.pause", {"machine": "demo.walk"}), {"run": 1, "phase": "paused"})   # (a)
+        self.assertEqual(self.kit("lab.sm.pause", {"machine": "demo.collect"}), {"run": 1, "phase": "paused"})  # (a)
         n = self.wait_told(n, [("release", "phase")])
-        self.assertEqual(self.kit("lab.sm.resume", {"machine": "demo.walk"})["state"], "pending")            # (b)
+        self.assertEqual(self.kit("lab.sm.resume", {"machine": "demo.collect"})["state"], "pending")         # (b)
 
         def click():
             run = self.loop.session.lua.globals()[b"WuxianKitProposal"][b"run"]
             run.Click(run)
         self.on_loop(click)                                               # the player confirms it
-        n = self.wait_told(n, [("keys", ["W"])])
-        self.assertEqual(self.kit("lab.sm.post", {"machine": "demo.walk", "run": 1, "event": "arrived"})["phase"], "done")
+        n = self.wait_told(n, [("keys", ["F"])])
+        self.assertEqual(self.kit("lab.sm.post", {"machine": "demo.collect", "run": 1, "event": "taken"})["phase"], "done")
         n = self.wait_told(n, [("release", "phase")])
         state = self.told()
         self.assertEqual((state["cells"]["phase"], state["cells"]["end"], state["cells"]["pub"]["keys"], state["gaps"],
-                          state["reads"]), ("done", {"reason": "done", "detail": "arrived"}, [], 0, 1))
+                          state["reads"]), ("done", {"reason": "done", "detail": "taken"}, [], 0, 1))
         self.assertGreater(self.row()["heard"]["count"], 10)              # its beats came through the host's pipe
         self.assertEqual(self.row()["heard"]["dropped"], 0)
 
-        self.assertEqual(self.kit("demo.walk.start", {"route": "back"})["steps"][0]["result"], {"run": 2})    # (c)
-        n = self.wait_told(n, [("keys", ["W"]), ("pulse", 1)])
+        self.assertEqual(self.kit("demo.collect.start", {"sender": "back"})["steps"][0]["result"], {"run": 2})  # (c)
+        n = self.wait_told(n, [("keys", ["F"]), ("pulse", 1)])
         self.loop.frozen = True                                           # the game stands still: no beat comes
         n = self.wait_told(n, [("release", "silent")])
         self.loop.frozen = False
-        n = self.wait_told(n, [("keys", ["W"])])
+        n = self.wait_told(n, [("keys", ["F"])])
 
         epoch = self.told()["epoch"]                                      # (d) /reload
         self.on_loop(lambda: self.enter(self.loop.session))
         self.assertTrue(until(lambda: len([e for e in self.events("kit.ready")]) >= 2, 30))
         self.define()
         self.assertTrue(until(lambda: self.kit("kit.lab.list")[1]["on"], 30))
-        self.assertEqual(self.kit("demo.walk.start", {"route": "north"})["steps"][0]["result"], {"run": 1})
+        self.assertEqual(self.kit("demo.collect.start", {"sender": "bank"})["steps"][0]["result"], {"run": 1})
         self.assertTrue(until(lambda: self.told()["epoch"] != epoch, 30), self.told())
         told = self.new(n)
         self.assertIn(("release", "reload"), told)                        # it let go for the reload (or, when the
-        self.assertEqual(told[-1], ("keys", ["W"]))                       # beat's silence came first, for that) and
+        self.assertEqual(told[-1], ("keys", ["F"]))                       # beat's silence came first, for that) and
         self.assertEqual(self.told()["cells"]["run"], 1)                  # holds what the new run asks for
         errors = self.on_loop(lambda: kitgame.kitmock.py(self.loop.session.lua.eval(b"__errors")) or [])
         self.assertEqual(errors, [])

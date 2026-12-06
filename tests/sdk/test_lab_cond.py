@@ -15,10 +15,10 @@ TREE = {
     "ui": {"popup": "confirm", "soft": False, "count": 3, "ratio": 1.5, "empty": {}, "list": ["a", "b", "c"],
            "window": {"MailFrame": {"open": True, "tab": 2,
                                     "state": {"take": {"phase": "done", "got": 3, "items": [{"id": 7}, {"id": 9}]}}}}},
-    "sm": {"act": {"drive": {"run": 3, "phase": "running", "state": "walking.side", "beat": 17,
-                             "end": {"reason": "timeout", "detail": "stuck at 3"},
-                             "pub": {"keys": {"W": True}, "pulse": {"n": 4, "key": "A", "ms": 120}}}}},
-    "player": {"facing": 1.6, "moving": False},
+    "sm": {"mail": {"collect": {"run": 3, "phase": "running", "state": "taking.side", "beat": 17,
+                             "end": {"reason": "timeout", "detail": "full at 3"},
+                             "pub": {"keys": {"F": True}, "pulse": {"n": 4, "key": "H", "ms": 120}}}}},
+    "player": {"facing": 1.6, "casting": False},
 }
 
 LEAVES = [
@@ -32,15 +32,15 @@ LEAVES = [
     ({"path": "ui.soft", "eq": 0}, False),
     ({"path": "ui.nothing", "eq": False}, False),                    # no value is not false
     ({"path": "ui.nothing", "eq": None}, False),
-    ({"path": "sm.act.drive.pub.keys", "eq": {"W": True}}, True),    # tables deep
-    ({"path": "sm.act.drive.pub.keys", "eq": {"W": 1}}, False),
-    ({"path": "sm.act.drive.pub.keys", "eq": {"W": True, "A": True}}, False),
+    ({"path": "sm.mail.collect.pub.keys", "eq": {"F": True}}, True),  # tables deep
+    ({"path": "sm.mail.collect.pub.keys", "eq": {"F": 1}}, False),
+    ({"path": "sm.mail.collect.pub.keys", "eq": {"F": True, "H": True}}, False),
     ({"path": "ui.list", "eq": ["a", "b", "c"]}, True),
     ({"path": "ui.list", "eq": ["a", "b"]}, False),
     ({"path": "ui.empty", "eq": {}}, True),
     ({"path": "ui.empty", "eq": []}, True),                          # an empty table, however JSON wrote it
     # into a cell whose value is a table, into a list (1 the first)
-    ({"path": "sm.act.drive.end.reason", "eq": "timeout"}, True),
+    ({"path": "sm.mail.collect.end.reason", "eq": "timeout"}, True),
     ({"path": "ui.window.MailFrame.state.take.items.2.id", "eq": 9}, True),
     ({"path": "ui.list.1", "eq": "a"}, True),
     ({"path": "ui.list.4", "has": True}, False),
@@ -58,8 +58,8 @@ LEAVES = [
     ({"path": "ui.menu", "has": False}, True),
     ({"path": "ui.window", "has": True}, True),                      # a branch is there while a cell is under it
     # among
-    ({"path": "sm.act.drive.phase", "among": ["done", "failed"]}, False),
-    ({"path": "sm.act.drive.phase", "among": ["running", "paused"]}, True),
+    ({"path": "sm.mail.collect.phase", "among": ["done", "failed"]}, False),
+    ({"path": "sm.mail.collect.phase", "among": ["running", "paused"]}, True),
     ({"path": "ui.count", "among": [1, 2, 3]}, True),
     ({"path": "ui.nothing", "among": [None, False]}, False),
     # match: only the fields given; a list by its first items
@@ -104,13 +104,13 @@ JOINED = [
     ({"none": [{"path": "ui.popup", "eq": "x"}, {"path": "ui.count", "gt": 3}]}, True),
     ({"none": [{"path": "ui.popup", "eq": "x"}, {"path": "ui.count", "gt": 2}]}, False),
     ({"none": [{"path": "ui.window.MailFrame.open", "eq": True}]}, False),              # none of one: not
-    ({"all": [{"any": [{"path": "sm.act.drive.phase", "among": ["done", "failed"]},
-                       {"path": "sm.act.drive.beat", "gt": 10}]},
-              {"none": [{"path": "player.moving", "eq": True}]}]}, True),
+    ({"all": [{"any": [{"path": "sm.mail.collect.phase", "among": ["done", "failed"]},
+                       {"path": "sm.mail.collect.beat", "gt": 10}]},
+              {"none": [{"path": "player.casting", "eq": True}]}]}, True),
     # the design's example, as it is written here
     ({"all": [{"path": "ui.window.MailFrame.open", "eq": True},
               {"path": "ui.window.MailFrame.state.take", "match": {"phase": "done"}},
-              {"path": "sm.act.drive.phase", "among": ["running", "paused"]},
+              {"path": "sm.mail.collect.phase", "among": ["running", "paused"]},
               {"path": "player.facing", "near": 1.57, "within": 0.05}]}, True),
 ]
 
@@ -185,14 +185,14 @@ class Leaves(unittest.TestCase):
                 self.assertIn(words, str(cm.exception))
 
     def test_paths_and_touches(self):
-        cond = lab.Cond({"all": [{"path": "sm.act.drive.phase", "eq": "done"},
-                                 {"any": [{"path": "sm.act.drive.end.reason", "eq": "done"},
-                                          {"path": "sm.act.drive.phase", "eq": "failed"}]}]})
-        self.assertEqual(cond.paths, ("sm.act.drive.phase", "sm.act.drive.end.reason"))      # each once, in order
+        cond = lab.Cond({"all": [{"path": "sm.mail.collect.phase", "eq": "done"},
+                                 {"any": [{"path": "sm.mail.collect.end.reason", "eq": "done"},
+                                          {"path": "sm.mail.collect.phase", "eq": "failed"}]}]})
+        self.assertEqual(cond.paths, ("sm.mail.collect.phase", "sm.mail.collect.end.reason"))  # each once, in order
         self.assertFalse(cond.latching)
-        for path, want in (("sm.act.drive.phase", True), ("sm.act.drive.end", True),        # the cell a field is in
-                           ("sm.act.drive.end.reason.x", True), ("sm.act.drive", True),
-                           ("sm.act.drive.state", False), ("sm.act.driver.phase", False), ("ui.popup", False)):
+        for path, want in (("sm.mail.collect.phase", True), ("sm.mail.collect.end", True),  # the cell a field is in
+                           ("sm.mail.collect.end.reason.x", True), ("sm.mail.collect", True),
+                           ("sm.mail.collect.state", False), ("sm.mail.driver.phase", False), ("ui.popup", False)):
             self.assertIs(cond.touches(path), want, path)
 
 
@@ -200,31 +200,31 @@ class Latches(unittest.TestCase):
     """changed and note hold once a record came since the wait began"""
 
     def test_changed(self):
-        cond = lab.Cond({"path": "sm.act.drive.pub.keys", "changed": True})
+        cond = lab.Cond({"path": "sm.mail.collect.pub.keys", "changed": True})
         self.assertTrue(cond.latching)
         latches = cond.begin()
         self.assertFalse(cond.holds(TREE, latches))
-        cond.saw(latches, {"seq": 1, "path": "sm.act.drive.phase", "to": "paused"})          # another cell
-        cond.saw(latches, {"seq": 2, "path": "sm.act.drive.pub.keys", "note": {"x": 1}})    # a note is no write
+        cond.saw(latches, {"seq": 1, "path": "sm.mail.collect.phase", "to": "paused"})       # another cell
+        cond.saw(latches, {"seq": 2, "path": "sm.mail.collect.pub.keys", "note": {"x": 1}})  # a note is no write
         self.assertFalse(cond.holds(TREE, latches))
-        cond.saw(latches, {"seq": 3, "path": "sm.act.drive.pub.keys", "to": {}})
+        cond.saw(latches, {"seq": 3, "path": "sm.mail.collect.pub.keys", "to": {}})
         self.assertTrue(cond.holds(TREE, latches))
         self.assertFalse(cond.holds(TREE, cond.begin()))             # another wait has not seen it
         gone = cond.begin()
-        cond.saw(gone, {"seq": 4, "path": "sm.act.drive.pub.keys", "gone": True})
+        cond.saw(gone, {"seq": 4, "path": "sm.mail.collect.pub.keys", "gone": True})
         self.assertTrue(cond.holds(TREE, gone))                      # gone is a change too
 
     def test_changed_above_and_inside_a_cell(self):
-        branch = lab.Cond({"path": "sm.act.drive.pub", "changed": True})
+        branch = lab.Cond({"path": "sm.mail.collect.pub", "changed": True})
         latches = branch.begin()
-        branch.saw(latches, {"seq": 1, "path": "sm.act.drive.pub.pulse", "to": {"n": 5}})   # a cell below it
+        branch.saw(latches, {"seq": 1, "path": "sm.mail.collect.pub.pulse", "to": {"n": 5}})  # a cell below it
         self.assertTrue(branch.holds(TREE, latches))
-        field = lab.Cond({"path": "sm.act.drive.end.reason", "changed": True})
+        field = lab.Cond({"path": "sm.mail.collect.end.reason", "changed": True})
         latches = field.begin()
-        field.saw(latches, {"seq": 2, "path": "sm.act.drive.end", "to": {"reason": "timeout", "detail": "other"}},
-                  before={"reason": "timeout", "detail": "stuck"}, after={"reason": "timeout", "detail": "other"})
+        field.saw(latches, {"seq": 2, "path": "sm.mail.collect.end", "to": {"reason": "timeout", "detail": "other"}},
+                  before={"reason": "timeout", "detail": "full"}, after={"reason": "timeout", "detail": "other"})
         self.assertFalse(field.holds(TREE, latches))                 # the cell was written, this field is the same
-        field.saw(latches, {"seq": 3, "path": "sm.act.drive.end", "to": {"reason": "done"}},
+        field.saw(latches, {"seq": 3, "path": "sm.mail.collect.end", "to": {"reason": "done"}},
                   before={"reason": "timeout"}, after={"reason": "done"})
         self.assertTrue(field.holds(TREE, latches))
 
