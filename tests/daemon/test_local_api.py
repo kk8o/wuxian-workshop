@@ -251,6 +251,8 @@ class LocalDaemon:
         self.svc.kitside.kit_manifest_known = lambda: KIT_MANIFEST
         self.svc.apps.sync_missing = None
         self.svc.apps.ready_session = None                      # (one UI session for all the tests: each a new one)
+        self.svc.apps.up_session = None
+        self.svc.apps.sync_known.clear()
 
     def tearDown(self):
         self.ok("POST", "/api/reactions/clear", {})
@@ -698,8 +700,10 @@ class LocalApi(LocalDaemon, unittest.TestCase):
         self.assertEqual(self.kit.asked("kit.app.forget"), [{"app": "companion"}])
 
     def test_apps_synced(self):
-        """I3: a WuxianKit that takes kit.local.sync gets a round in one call, and one more with the declarations it
-        lacks; nothing else is asked (no kit.apps, describe, declare, forget, kit.local.set)"""
+        """I3: a WuxianKit that takes kit.local.sync gets a round in one call: a declaration it did not say it has in
+        this UI session goes with its hash at once (slotsave: else it answers need, one call more), and one more call
+        with the declarations it lacks all the same; nothing else is asked (no kit.apps, describe, declare, forget,
+        kit.local.set)"""
         self.svc.kitside.kit_manifest_known = lambda: SYNC_MANIFEST
         self.kit.syncs = True
         app = {"app": "companion", "title": "语音搭子", "prompt": "companion", "hear": ["game:combat"]}
@@ -708,9 +712,10 @@ class LocalApi(LocalDaemon, unittest.TestCase):
         app = dict(app, local={"id": "fx", "title": title})
         self.assertTrue(until(lambda: self.kit.apps.get("companion") == app), self.kit.calls)
         time.sleep(0.3)
-        syncs = self.kit.asked("kit.local.sync")
-        self.assertEqual([[a.get("decl") for a in s["apps"]] for s in syncs[-2:]], [[None], [app]])
-        self.assertEqual(syncs[-1]["apps"][0]["hash"], self.svc.apps.sync_hash(app))
+        syncs = [s for s in self.kit.asked("kit.local.sync") if s["apps"]]
+        self.assertEqual([[a.get("decl") for a in s["apps"]] for s in syncs][0], [app])     # the first one names it
+        self.assertEqual([a.get("decl") for s in syncs[1:] for a in s["apps"]], [None] * (len(syncs) - 1))
+        self.assertEqual(syncs[0]["apps"][0]["hash"], self.svc.apps.sync_hash(app))
         self.assertEqual([r["id"] for r in self.kit.roster], ["fx"])
         # (the list itself goes when it changes, as before: kit.local.set; the round's sync then has the same one)
         lone = {n for n, _ in self.kit.calls} - {"kit.local.sync", "kit.local.set", "kit.revision", "kit.manifest"}
@@ -727,6 +732,7 @@ class LocalApi(LocalDaemon, unittest.TestCase):
         self.kit.emit("kit.ready", ready)
         self.assertTrue(until(lambda: len(self.kit.asked("kit.local.sync")) == 2), self.kit.calls)
         self.assertIn("extensions", self.kit.asked("kit.local.sync")[0])        # a second kit.ready: told anew
+        self.assertNotIn("decl", self.kit.asked("kit.local.sync")[0]["apps"][0])     # it said it had it: need
         self.assertEqual(self.kit.asked("kit.local.sync")[1]["apps"][0]["decl"], app)
         self.kit.refuse.add("companion")
         self.kit.hashes.clear()
@@ -739,6 +745,38 @@ class LocalApi(LocalDaemon, unittest.TestCase):
         self.assertTrue(until(lambda: self.kit.apps == {}), self.kit.calls)
         self.assertEqual(self.kit.asked("kit.app.forget"), [])
         self.assertTrue(until(lambda: [n for n in self.notes() if "companion is no longer declared" in n]))
+
+    def test_a_reload_syncs_once(self):
+        """12-05: a reload asked kit.local.sync three times (the link up: the hashes, then the declarations WuxianKit
+        no longer had; its kit.ready: the hashes again). Now once: the link up of the new UI session sends the
+        declarations with their hashes, and its kit.ready, nothing owed since, asks nothing"""
+        self.svc.kitside.kit_manifest_known = lambda: SYNC_MANIFEST
+        self.kit.syncs = True
+        app = {"app": "companion", "title": "语音搭子", "prompt": "companion", "hear": ["game:combat"]}
+        self.add(apps=[app])
+        self.assertTrue(until(lambda: "companion" in self.kit.apps), self.kit.calls)
+        time.sleep(0.3)
+        sid = self.svc.ui_session()
+        new = (sid or 0) + 100
+        with mock.patch.object(self.svc, "ui_session", return_value=new):
+            self.kit.hashes.clear()                                    # a reload: WuxianKit keeps none
+            self.kit.calls.clear()
+            self.svc.session_started(new, None)
+            self.svc.link_came_up(new)
+            self.assertTrue(until(lambda: self.kit.asked("kit.local.sync")), self.kit.calls)
+            time.sleep(0.3)
+            syncs = self.kit.asked("kit.local.sync")
+            self.assertEqual(len(syncs), 1, syncs)
+            self.assertEqual(syncs[0]["apps"][0]["decl"]["title"], "语音搭子")
+            self.assertIn("extensions", syncs[0])                     # (the list, as before)
+            self.kit.calls.clear()
+            self.kit.emit("kit.ready", {"version": "0.10.4", "revision": "r1"})
+            time.sleep(0.5)
+            self.assertEqual([n for n, _ in self.kit.calls if n in ("kit.local.sync", "kit.apps", "kit.local.set")
+                              or n.startswith("kit.app.")], [], self.kit.calls)
+            self.assertFalse(self.svc.apps.reconcile_owed)
+            self.kit.emit("kit.ready", {"version": "0.10.4", "revision": "r1"})    # a second: WuxianKit anew
+            self.assertTrue(until(lambda: self.kit.asked("kit.local.sync")), self.kit.calls)
 
     def test_synced_before_any_manifest(self):
         """no manifest known yet (the daemon's first start, 12-05): a kit.ready that says 0.10.3 or later is enough for

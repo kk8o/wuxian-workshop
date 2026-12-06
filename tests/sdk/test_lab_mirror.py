@@ -387,7 +387,7 @@ class FirstRead(unittest.TestCase):
         m.on_sync(infos.append)
         m.tick()
         self.assertEqual(game.calls, [
-            ("lab.state.watch", {"prefixes": [COLLECT], "seconds": 600.0, "who": m.who}),   # a lease of its own
+            ("lab.state.watch", {"prefixes": [COLLECT], "seconds": 43200.0, "who": m.who}),  # a lease of its own
             ("lab.state.get", {"prefix": COLLECT}),
             ("lab.state.changes", {"since": 4, "prefixes": [COLLECT]})])
         self.assertEqual((m.ready, m.stale, m.epoch, m.seq, m.reads), (True, False, 1, 4, 1))
@@ -396,7 +396,7 @@ class FirstRead(unittest.TestCase):
                                   "seq": 4}])
         m.tick()
         self.assertEqual(len(game.calls), 3)                                        # nothing is due
-        self.assertEqual(game.leases, {m.who: {COLLECT: 600.0}})
+        self.assertEqual(game.leases, {m.who: {COLLECT: 43200.0}})
 
     def test_what_differs_is_told_as_records(self):
         game, m = pair(["sm.mail", "ui"], feed=False)
@@ -648,7 +648,7 @@ class Reloads(unittest.TestCase):
             with self.subTest(epochs=epochs):
                 game, m = self.follow(epochs=epochs)
                 game.reload()
-                game.advance(474.0)
+                game.advance(34554.0)
                 m.tick()
                 self.assertEqual(m.epoch, 1)                                        # nothing told it yet
                 game.advance(1.5)                                                   # 80 % of the lease
@@ -661,7 +661,7 @@ class Reloads(unittest.TestCase):
         game.answer("state.changes", lambda args: {k: v for k, v in game.tree.changes(
             args.get("since") or 0, args.get("prefixes")).items() if k != "epoch"})
         game.reload()
-        game.advance(475.0)
+        game.advance(34555.0)
         m.tick()                                                                    # the watch's seq went back
         self.assertEqual([(i["reload"], i["ended"]) for i in self.infos], [(True, ["mail.collect"])])
         self.assertEqual(self.records[:2], [(f"{COLLECT}.phase", "failed", None, "reload"),
@@ -732,7 +732,7 @@ class Away(unittest.TestCase):
     def test_a_copy_that_was_read_goes_stale_and_catches_up(self):
         game, m = pair()
         game.set(f"{COLLECT}.run", 1)
-        game.advance(481.0)
+        game.advance(34561.0)
         game.down = True
         with quiet():
             m.tick()                                                                # the watch's renewal fails
@@ -770,9 +770,31 @@ class Away(unittest.TestCase):
 
 class Lease(unittest.TestCase):
     def test_renewed_at_four_fifths(self):
-        """600 s (WuxianKit's longest), renewed at 480: one call every 8 minutes"""
+        """12 hours (WuxianKit's longest), renewed at 80 % of what the game gave: one call every 9.6 hours, where a
+        lease of 600 s was one every 8 minutes (7.5 an hour, a session from standby each)"""
         game, m = pair(epochs=True)
         game.set(f"{COLLECT}.run", 1)
+        watches = []
+        for _ in range(3 * 36):                                                     # 3 x 9.6 h, 16 minutes a tick
+            game.advance(960.0)
+            before = len(game.asked("state.watch"))
+            m.tick()
+            if len(game.asked("state.watch")) > before:
+                watches.append(game.clock.now())
+        self.assertEqual(watches, [34560.0, 69120.0, 103680.0])
+        self.assertEqual(m.granted, 43200.0)
+        self.assertEqual(set(names(game, 3)), {"lab.state.watch"})          # the tree stood still: no more asked
+        self.assertEqual(game.leases[m.who][COLLECT], 103680.0 + 43200.0)
+        self.assertEqual({a["who"] for a in game.asked("state.watch")}, {m.who})    # the same name each time
+        self.assertEqual({a["seconds"] for a in game.asked("state.watch")}, {43200.0})
+
+    def test_an_older_wuxiankit_gives_600_and_says_no_seconds(self):
+        """its answer has no seconds: as 600 (its longest), renewed at 480 as before"""
+        game = lab.FakeGame(old_watch=True)
+        m = lab.Mirror([COLLECT], call=game.call, clock=game.clock)
+        game.feed(m)
+        game.set(f"{COLLECT}.run", 1)
+        self.assertNotIn("seconds", game.call("lab.state.watch", {"prefixes": [COLLECT], "seconds": 43200.0}))
         watches = []
         for _ in range(1500):
             game.advance(1.0)
@@ -781,16 +803,35 @@ class Lease(unittest.TestCase):
             if len(game.asked("state.watch")) > before:
                 watches.append(game.clock.now())
         self.assertEqual(watches, [480.0, 960.0, 1440.0])
-        self.assertEqual(set(names(game, 3)), {"lab.state.watch"})                  # the tree stood still: no more asked
-        self.assertEqual(game.leases[m.who][COLLECT], 2040.0)
-        self.assertEqual({a["who"] for a in game.asked("state.watch")}, {m.who})    # the same name each time
-        self.assertEqual({a["seconds"] for a in game.asked("state.watch")}, {600.0})
+        self.assertEqual(m.granted, 600.0)
+        self.assertEqual(game.leases[m.who][COLLECT], 2040.0)                       # the game kept 600 of the 43200
+        self.assertEqual({a["seconds"] for a in game.asked("state.watch")[1:]}, {43200.0})
+
+    def test_renewed_by_what_the_game_said_it_gave(self):
+        """a watch that gave less than asked (seconds 3600): renewed at 80 % of that; a mirror that asks for less than
+        an older WuxianKit's longest renews by its own"""
+        game, m = pair()
+        game.answer("state.watch", lambda args: {"seq": game.seq, "epoch": game.epoch, "seconds": 3600})
+        game.set(f"{COLLECT}.run", 1)
+        game.advance(2879.0)
+        m.tick()
+        self.assertEqual(names(game, 3), [])
+        game.advance(1.0)
+        m.tick()
+        self.assertEqual((names(game, 3), m.granted), (["lab.state.watch"], 3600.0))
+        game = lab.FakeGame(old_watch=True)
+        m = lab.Mirror([COLLECT], call=game.call, clock=game.clock, lease=100)
+        game.feed(m)
+        game.set(f"{COLLECT}.run", 1)
+        game.advance(80.0)
+        m.tick()
+        self.assertEqual((names(game, 3), m.granted), (["lab.state.watch"], 100.0))
 
     def test_a_watch_that_names_no_epoch_reads_nothing_more(self):
         game, m = pair()
         game.set(f"{COLLECT}.run", 1)
         game.answer("state.watch", lambda args: {"seq": game.seq})                  # (WuxianKit's names it)
-        game.advance(480.0)
+        game.advance(34560.0)
         m.tick()
         self.assertEqual(names(game, 3), ["lab.state.watch"])
 
@@ -801,7 +842,7 @@ class Lease(unittest.TestCase):
         game.lose(1)
         game.set(f"{COLLECT}.pub.keys", {})                                         # lost, and nothing comes after it
         game.set("ui.hover", 1)                                                     # (the tree moves on elsewhere)
-        game.advance(480.0, step=1.0)
+        game.advance(34560.0, step=60.0)
         m.tick()                                                                    # the watch: nothing more is read
         self.assertEqual(names(game, base), ["lab.state.watch"])
         self.assertEqual(m.get(f"{COLLECT}.pub.keys"), {"F": True})
@@ -839,6 +880,120 @@ class Lease(unittest.TestCase):
         clock.advance(479.0)
         m.tick()
         self.assertEqual(len(game.calls), 4)
+
+
+class AwayIdle(unittest.TestCase):
+    """reads that keep failing: the RETRY steps, then only every AWAY_IDLE s while the link is not known to be online
+    (each ask of a game that stands by opens a session: 12-06, one every 60 s for as long as it was away); a record,
+    a kit.ready or the link back asks at once"""
+
+    def tries(self, game, m, seconds):
+        tried = []
+        with quiet():
+            for _ in range(int(seconds)):
+                before = len(game.calls)
+                m.tick()
+                if len(game.calls) > before:
+                    tried.append(game.clock.now())
+                game.advance(1.0)
+        return tried
+
+    def test_after_the_retry_steps_every_900_s(self):
+        for link in (None, "standby", "offline"):                                   # None: an extension's (not known)
+            with self.subTest(link=link):
+                game, m = pair(feed=False, link=(lambda: link) if link else None)
+                game.down = True
+                self.assertEqual(self.tries(game, m, 2000), [0.0, 1.0, 3.0, 8.0, 18.0, 48.0, 948.0, 1848.0])
+                self.assertEqual((m.idle, m.stale, lab.AWAY_TRIES, lab.AWAY_IDLE), (True, True, 6, 900.0))
+
+    def test_online_it_keeps_to_the_retry_steps(self):
+        game, m = pair(feed=False, link=lambda: "online")                         # (a session is open anyway)
+        game.down = True
+        self.assertEqual(self.tries(game, m, 200), [0.0, 1.0, 3.0, 8.0, 18.0, 48.0, 108.0, 168.0])
+        self.assertFalse(m.idle)
+
+    def test_a_record_asks_at_once(self):
+        game, m = pair()
+        game.set(f"{COLLECT}.run", 1)
+        game.down = True
+        with quiet():
+            for _ in range(6):
+                m.resync()
+        self.assertTrue(m.idle)
+        base = len(game.calls)
+        game.down = None
+        game.set(f"{COLLECT}.run", 2)                                               # the game writes: it is there
+        self.assertEqual(names(game, base)[:1], ["lab.state.changes"])
+        self.assertEqual((m.idle, m.stale, m.get(f"{COLLECT}.run")), (False, False, 2))
+
+    def test_the_link_back_asks_at_once(self):
+        word = ["standby"]
+        looked = []
+
+        def link():
+            looked.append(word[0])
+            return word[0]
+        game, m = pair(feed=False, link=link)
+        game.set(f"{COLLECT}.run", 1)
+        game.down = True
+        self.assertEqual(len(self.tries(game, m, 60)), 6)
+        self.assertTrue(m.idle)
+        looked.clear()
+        self.assertEqual(self.tries(game, m, 100), [])                              # standby: waits
+        self.assertEqual(len(looked), 10)                                           # a look every LINK_LOOK s, no more
+        game.down, word[0] = None, "online"
+        self.assertEqual(len(self.tries(game, m, 11)), 1)                           # read at its next look
+        self.assertEqual((m.idle, m.ready, m.stale, m.get(f"{COLLECT}.run")), (False, True, False, 1))
+
+    def test_a_pump_that_hears_kit_ready_asks_at_once(self):
+        game = lab.FakeGame()
+        client = FakeClient(game)
+        game.set(f"{COLLECT}.run", 1)
+        m = lab.state.follow(client, [COLLECT], ticker=False, clock=game.clock)
+        game.down = True
+        with quiet():
+            for _ in range(6):
+                m.resync()
+        self.assertTrue(m.idle)
+        game.down = None
+        client.queue.clear()                                                        # (no record comes: only that)
+        client.ready = True                                                         # kit.ready on the bus
+        m.pump.step()
+        self.assertFalse(m.idle)
+        base = len(game.calls)
+        m.tick()
+        self.assertEqual((names(game, base), m.ready, m.stale), (["lab.state.watch", "lab.state.get",
+                                                                   "lab.state.changes"], True, False))
+        m.close()
+
+    def test_a_pump_that_hears_kit_ready_finds_a_reload_nothing_tells_of(self):
+        """no record comes after the reload, and the watch's renewal is hours away: kit.ready has the copy checked"""
+        game = lab.FakeGame()
+        client = FakeClient(game)
+        m = lab.state.follow(client, [COLLECT], ticker=False, clock=game.clock)
+        game.machine("mail.collect", run=1, phase="running")
+        m.pump.step()
+        self.assertEqual((m.ready, m.epoch, m.get(f"{COLLECT}.phase")), (True, 1, "running"))
+        ended = []
+        m.on_sync(ended.append)
+        game.reload()
+        game.advance(600.0)
+        m.tick()
+        self.assertEqual(m.epoch, 1)                                                # nothing told it yet
+        client.ready = True
+        m.pump.step()
+        m.tick()
+        self.assertEqual((m.epoch, m.get(f"{COLLECT}.phase"), [i["ended"] for i in ended]),
+                         (2, None, [["mail.collect"]]))
+        m.close()
+
+    def test_starting_counts_no_try(self):
+        game, m = pair(feed=False)
+        game.down = lab.GameDown("ext.call works after initialize is answered", "starting")
+        with quiet():
+            for _ in range(20):
+                m.tick()
+        self.assertEqual((len(game.calls), m.idle), (20, False))
 
 
 class Machines(unittest.TestCase):
@@ -903,6 +1058,7 @@ class FakeClient:
     def __init__(self, game):
         self.game, self.queue, self.next, self.session, self.truncated = game, [], 0, "s1", False
         self.asked = []
+        self.ready = False                                                          # a kit.ready to come with the next
         self.lock = threading.Lock()
         game.event_sink(self.put)
 
@@ -920,6 +1076,9 @@ class FakeClient:
         with self.lock:
             queued, self.queue = self.queue, []
         events = [{"id": self.next + i + 1, "topic": "kit.state", "data": d} for i, d in enumerate(queued)]
+        if self.ready:
+            events.append({"id": self.next + len(events) + 1, "topic": "kit.ready", "data": {"version": "0.10.5"}})
+            self.ready = False
         self.next += len(events)
         out = {"events": events, "next": self.next, "truncated": self.truncated, "session": self.session}
         self.truncated = False
@@ -935,10 +1094,10 @@ class FollowingAClient(unittest.TestCase):
         game.machine("mail.collect", run=1, phase="running")
         self.assertEqual(m.pump.step(), 2)
         self.assertEqual(m.snapshot(COLLECT), {"run": 1, "phase": "running"})
-        self.assertEqual(client.asked, [("kit.state", -1)])
+        self.assertEqual(client.asked, [(["kit.state", "kit.ready"], -1)])
         game.set(f"{COLLECT}.state", "taking")
         m.pump.step()
-        self.assertEqual((client.asked[-1], m.get(f"{COLLECT}.state")), (("kit.state", 2), "taking"))
+        self.assertEqual((client.asked[-1], m.get(f"{COLLECT}.state")), ((["kit.state", "kit.ready"], 2), "taking"))
         base = len(game.calls)
         game.lose(1)                                                                # an event the daemon left out
         game.set(f"{COLLECT}.state", "sorting")
@@ -1001,7 +1160,7 @@ class FollowingAnExtension(unittest.TestCase):
         self.assertEqual((self.m.ready, self.m.stale), (True, False))
         self.assertEqual([c["cap"] for c in self.t.calls],
                          ["lab.state.watch", "lab.state.get", "lab.state.get", "lab.state.changes"])
-        self.assertEqual(self.t.calls[0]["args"], {"prefixes": [COLLECT, "ui.window.MailFrame"], "seconds": 600.0,
+        self.assertEqual(self.t.calls[0]["args"], {"prefixes": [COLLECT, "ui.window.MailFrame"], "seconds": 43200.0,
                                                    "who": self.m.who})
         self.assertRegex(self.m.who, r"^act\.\d+$")                                # the extension's id and a number
         self.assertEqual(self.m.snapshot(COLLECT), {"run": 1, "phase": "running"})
@@ -1117,7 +1276,7 @@ class FollowingAnExtension(unittest.TestCase):
         game.machine("mail_game.collect", phase="failed", end={"reason": "blocked", "detail": "bags full"})
         self.assertEqual(t.call("collected", {"seconds": 5}), {"ok": True, "run": 1, "phase": "failed",
                                                                "reason": "blocked", "detail": "bags full"})
-        game.advance(481.0)                                                         # taken: advance ticks it
+        game.advance(34561.0)                                                       # taken: advance ticks it
         self.assertEqual([c["cap"] for c in t.calls][-1], "lab.state.watch")        # (the watch's renewal)
         for word in ("lab.PREFIX", "lab.sm.Machine", "lab.sm.Executor", "lab.FakeGame", "kit.state", "reload",
                      "lab.Game.of(ext)", "prev", "epoch", "cut: true", "kit.state.waited", "game.begin("):

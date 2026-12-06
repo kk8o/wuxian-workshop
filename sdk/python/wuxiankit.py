@@ -152,7 +152,8 @@ ANSWER_WAIT = 3600                     # seconds a call's answer may take after 
                                        # minutes; the daemon gives up by itself when nothing more comes)
 SHORT_ANSWER = 256 * 1024              # bytes: an answer no longer than this (Client.call's most) comes within seconds
 POLL_WAIT = 25.0                       # seconds one long-poll waits at most
-ASK_EVERY = 15.0                       # wait(): seconds it waits for kit.proposal before it asks the game itself
+ASK_EVERY = 60.0                       # wait(): seconds it waits for kit.proposal before it asks the game itself (not
+                                       # while the link stands by: the MCP's wk_wait has it so, mcp/kit.py)
 LEASE = 600                            # an app's lease when its status gives none
 CATCHUP = 100                          # the items a catch-up asks kit.app.recent for: all an app keeps
 STATUS_WAIT = 5.0                      # seconds the daemon's status may take (the heartbeat asks how the link is)
@@ -165,6 +166,35 @@ def beat_rule(lease) -> tuple:
     (slack; lease 600: every 200 s online, after 400 s standing by)"""
     lease = lease if isinstance(lease, (int, float)) and not isinstance(lease, bool) and lease > 0 else LEASE
     return max(30.0, lease / 3), lease - max(90.0, lease / 3)
+
+
+CARRIES = (0, 10, 3)                   # the WuxianKit and WoWBridge from which the game keeps a run its local program
+                                       # drives alive itself (WuxianKit's Run.lua Carried: driver "local" only)
+
+
+def version_of(text) -> Optional[tuple]:
+    """(major, minor, patch) of a version such as "0.10.4" (or "0.10.4-dev"); None for anything else"""
+    if not isinstance(text, str):
+        return None
+    parts = text.split("-", 1)[0].split(".")
+    if len(parts) < 3 or not all(p.isdigit() for p in parts[:3]):
+        return None
+    return tuple(int(p) for p in parts[:3])
+
+
+def carried(status, app) -> bool:
+    """whether an app needs no heartbeat while the link stands by: the game keeps its run alive itself. status: the
+    daemon's (link.addon_version is WoWBridge's, kit.version WuxianKit's), app: the app's kit.app.status. Only an app
+    a local extension's program drives (driver "local"), with both 0.10.3 or later; an agent's app would end at its
+    lease without one. (The workshop's local/wakes.py has the same.)"""
+    if not isinstance(status, dict) or not isinstance(app, dict):
+        return False
+    if app.get("driver") != "local" and app.get("by") != "local":
+        return False
+    link, kit = status.get("link"), status.get("kit")
+    bridge = version_of(link.get("addon_version")) if isinstance(link, dict) else None
+    kit = version_of(kit.get("version")) if isinstance(kit, dict) else None
+    return bridge is not None and kit is not None and bridge >= CARRIES and kit >= CARRIES
 
 
 def daemon_json_path(override: Union[str, os.PathLike, None] = None) -> Path:
@@ -381,21 +411,30 @@ class Client:
 
     def wait(self, proposal_id: int, timeout: float = 120) -> dict:
         """the proposal once it ended (state done, failed, declined, expired or undone). After timeout seconds: the
-        proposal as it is then, with timeout = True. Hears kit.proposal; asks the game (kit.proposal) when none comes.
+        proposal as it is then, with timeout = True. Hears kit.proposal, which ends it; with none for ASK_EVERY s it
+        asks the game (kit.proposal: an event may have been lost), not while the link stands by (each ask would open
+        a session, and an event of the game comes up with the next one anyway), and at once when the game's UI session
+        changed (a reload drops the proposals that have not run), as the MCP's wk_wait does.
         WuxianError code no_proposal: the game has no such proposal (a UI reload drops the ones that have not run)"""
-        mark = self.events("kit.proposal", since=-1, wait=0, limit=1).get("next", -1)
+        first = self.events("kit.proposal", since=-1, wait=0, limit=1)
+        mark, session = first.get("next", -1), first.get("session")
         now = self.proposal(proposal_id)
         if now is None:
             raise WuxianError(f"no proposal #{proposal_id} in the game: it never ran and is gone", "no_proposal")
         deadline = self.clock() + max(0.0, float(timeout))
+        asked = self.clock()
         while now.get("state") not in FINAL:
             left = deadline - self.clock()
             if left <= 0:
                 return dict(now, timeout=True)
             t0 = self.clock()
-            ans = self.events("kit.proposal", since=mark, wait=min(left, ASK_EVERY))
+            ans = self.events("kit.proposal", since=mark, wait=min(left, max(0.0, asked + ASK_EVERY - t0)))
             mark = ans.get("next", mark)
-            mine = [e["data"] for e in ans["events"] if isinstance(e.get("data"), dict)
+            said = ans.get("session")
+            reloaded = said is not None and session is not None and said != session
+            session = said if said is not None else session
+            events = ans.get("events") or []
+            mine = [e["data"] for e in events if isinstance(e.get("data"), dict)
                     and e["data"].get("id") == proposal_id]
             if mine:
                 now = dict(now, **mine[-1])
@@ -403,12 +442,15 @@ class Client:
                     full = self.proposal(proposal_id)
                     return full if full and full.get("state") in FINAL else now
                 continue
-            fresh = self.proposal(proposal_id)          # nothing heard: an event may have been lost
-            if fresh and fresh.get("state"):
-                now = fresh
-                if now["state"] in FINAL:
-                    return now
-            if self.clock() - t0 < 0.5:                  # nothing came, at once: do not spin
+            if reloaded or not events and self.clock() - asked >= ASK_EVERY:
+                asked = self.clock()                    # (standing by: looked again in ASK_EVERY s)
+                if reloaded or self.link_state() != "standby":
+                    fresh = self.proposal(proposal_id)  # nothing heard: an event may have been lost
+                    if fresh and fresh.get("state"):
+                        now = fresh
+                        if now["state"] in FINAL:
+                            return now
+            if not events and self.clock() - t0 < 0.5:  # nothing came, at once: do not spin
                 self.sleep(min(1.0, max(0.0, deadline - self.clock())))
         return now
 
@@ -636,14 +678,28 @@ class AppStream:
 
     def _beat_due(self, now: float) -> bool:
         """whether the heartbeat goes now: it is due (beat_every after the last), unless the link stands by and the
-        lease has room until lease - max(90, lease / 3) s after the last one (beat_rule: then it moves there). The
-        daemon's status says how the link is; one that cannot be read: it goes as it is due"""
+        lease has room until lease - max(90, lease / 3) s after the last one (beat_rule: then it moves there); while it
+        stands by not at all when the game keeps the run alive itself (carried: an app a local program drives,
+        WuxianKit and WoWBridge 0.10.3 on; looked at again every beat_every s). The daemon's status says how the link
+        is; one that cannot be read: it goes as it is due"""
         if now < self._beat_at:
             return False
         slack = beat_rule(self.status.get("lease"))[1]
-        if self._beaten is None or now - self._beaten >= slack:
+        if self._beaten is None:
             return True
-        if self.client.link_state() != "standby":
+        local = self.status.get("driver") == "local" or self.status.get("by") == "local"
+        if not local and now - self._beaten >= slack:
+            return True                                  # no room, and the game carries no agent's run
+        try:
+            daemon = self.client.status()
+        except WuxianError:
+            return True
+        link = daemon.get("link") if isinstance(daemon, dict) else None
+        word = link.get("state") if isinstance(link, dict) else None
+        if word == "standby" and carried(daemon, self.status):
+            self._beat_at = now + self.beat_every
+            return False
+        if now - self._beaten >= slack or word != "standby":
             return True
         self._beat_at = self._beaten + slack
         return False

@@ -9,7 +9,9 @@ each such app one task here, for as long as that holds:
              of a run of this task the app's status is read: one the player stopped (why "player") is theirs, and is
              not opened until they start it (the card's 开始: WuxianKit's kit.app {on: true}) or the next kit.ready.
              WuxianKit's refusal (no such app yet, blocked): again after REFUSED seconds, twice as long each time,
-             REFUSED_MOST at most, and at once after a kit.ready. The game away: when it is back
+             REFUSED_MOST at most, after REFUSED_TRIES in a row only every REFUSED_IDLE seconds, and at once after
+             a kit.ready or a kit.changed (the manifest changed: what it lacked may be there). The game away: when
+             it is back
     feed     first a wake with reason "open" (no items; status: the app's status), then what its wakes brought while
              nobody read them (kit.app.recent, reason "catchup"), then each app.<id> event as it comes. A wake is the
              request wake {app, wake} to the extension, one at a time: the next goes when the one before was
@@ -58,6 +60,10 @@ from .wakes import AWAY_IDLE, AWAY_TRIES, CATCHUP, LEASE, beat_rule  # noqa: F40
 REOPEN = 5.0                  # seconds before an app that ended (not by the player) is opened again
 REFUSED, REFUSED_MOST = 5.0, 60.0     # seconds before an app WuxianKit would not open is tried again: the first wait,
                                       # twice as long each time, and the longest
+REFUSED_TRIES, REFUSED_IDLE = 5, AWAY_IDLE    # refusals in a row (5 + 10 + 20 + 40 + 60 s) after which it is tried only
+                                      # every REFUSED_IDLE s: what it lacks (its check, an extension off, a source
+                                      # missing, not declared yet) comes with a kit.changed or a kit.ready, which try
+                                      # at once (each try takes a slot of the game's mailbox, from standby a session)
 AWAY, AWAY_MOST = 5.0, 60.0   # ... and while the game does not answer (a link that stands by is asked: each try
                               # costs it a packet); a link that is offline is only looked at, every AWAY seconds
 WAKES_MOST = 64               # wakes of one app that wait for its program at most: older ones are dropped, and
@@ -89,8 +95,9 @@ def first_line(text, most=300):
 
 class App:
     """one app that is driven: who drives it, what waits for its task (inbox: ("wake", data), ("app", data),
-    ("ready", None), ("up", None)), and where it stands. state: starting | away (the game cannot be reached) |
-    no_kit | opening | refused | stopped (by the player) | running | gone (its process went); why: the words for it"""
+    ("ready", None), ("up", None), ("changed", None)), and where it stands. state: starting | away (the game cannot
+    be reached) | no_kit | opening | refused | stopped (by the player) | running | gone (its process went); why: the
+    words for it"""
 
     def __init__(self, app, eid):
         self.app, self.eid = app, eid
@@ -292,10 +299,15 @@ class Drive:
         return [a.view() for _, a in sorted(self.apps.items())]
 
     def heard(self, topic, data):
-        """WuxianKit's event: a wake of an app driven here (app.<id>) or its kit.app go to its task"""
+        """WuxianKit's event: a wake of an app driven here (app.<id>) or its kit.app go to its task; kit.changed to
+        the tasks of the apps WuxianKit refused to open (tried again at once)"""
         if not isinstance(topic, str) or not isinstance(data, dict):
             return
-        if topic == "kit.app":
+        if topic == "kit.changed":
+            for a in self.apps.values():
+                if a.state == "refused":
+                    a.put("changed")
+        elif topic == "kit.app":
             a = self.apps.get(data.get("app"))
             if a is not None and isinstance(data.get("on"), bool):
                 a.put("app", data)
@@ -390,12 +402,13 @@ class Drive:
             return status
 
     def refuse(self, a, why):
-        """WuxianKit would not open it: the seconds until the next try (a kit.ready tries at once)"""
-        wait = min(REFUSED_MOST, REFUSED * 2 ** a.refused)
+        """WuxianKit would not open it: the seconds until the next try (a kit.ready or a kit.changed tries at once);
+        after REFUSED_TRIES in a row REFUSED_IDLE"""
+        wait = REFUSED_IDLE if a.refused >= REFUSED_TRIES else min(REFUSED_MOST, REFUSED * 2 ** a.refused)
         a.refused += 1
         a.state, a.why = "refused", why
-        self.say(a, f"WuxianKit did not open it ({why}): tried again after the next login or UI reload, or in "
-                    f"{wait:g} s")
+        self.say(a, f"WuxianKit did not open it ({why}): tried again after the next login or UI reload, when what "
+                    f"WuxianKit declares changes, or in {wait:g} s")
         return wait
 
     def away_wait(self, a):
@@ -434,6 +447,8 @@ class Drive:
             elif kind == "app":
                 if data.get("on") is False and data.get("why") != "replaced":
                     return str(data.get("why") or "stopped"), False
+            elif kind == "changed":                      # (for an app that was refused: this one runs)
+                continue
             else:                                        # ready, up: does it still run, and what was missed
                 if kind == "up" and self.lately(a):      # read a moment ago: a session that came up for something
                     if a.missed and not a.away:          # else asks nothing of it (a gap known is caught up)

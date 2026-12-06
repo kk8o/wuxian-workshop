@@ -813,7 +813,8 @@ if __name__ == "__main__":
 The program names the app and gets its wakes; the workshop runs the app. While the extension is enabled, approved
 and its process runs, and the game is online with WuxianKit 0.7.0 or newer, the workshop declares the app, opens it
 (`kit.app.open`), sends its heartbeat (`wuxian listen`'s rule: every max(30, lease / 3) seconds while the link is
-online, and while it stands by only when the lease needs it) and hands the program its wakes, one at a time: the
+online, and while it stands by only when the lease needs it; with WuxianKit and WoWBridge 0.10.3 or newer the game
+keeps the run alive itself, and none goes while it stands by) and hands the program its wakes, one at a time: the
 next comes when the function returned, however long that took. What the program names (`@ext.app`) and what the
 manifest declares with `"driver": "local"` must be the same apps: otherwise the extension does not start, and its
 row's `error` and `extension_check` say which app is missing on which side.
@@ -826,7 +827,8 @@ row's `error` and `extension_check` say which app is missing on which side.
 - When the app ends: stopped by the player (`why` `player`), it stays stopped until they press 开始 on its card, or
   until the next login or UI reload; anything else (`expired`, `left`, `extension`, ...), the workshop opens it
   again after 5 seconds. When WuxianKit will not open it, the workshop tries again after 5 seconds, then twice as
-  long each time (60 at most), and at once after a login or UI reload. While the game is away it waits.
+  long each time (60 at most); after 5 refusals in a row only every 15 minutes, and at once after a login or UI
+  reload or when what WuxianKit declares changes (`kit.changed`). While the game is away it waits.
 - When the process stops (stopped, set off, crashed), the workshop stops the app in the game (`why` `extension`),
   and its reactions and its hold on the link go with it.
 - Reports: `ext.report(app, key, state, step=None, text=None, done=None, total=None, retry=None, data=None)` tells
@@ -903,10 +905,17 @@ def collected(seconds=60):
   small.
 - An empty Lua table has no kind: over the link it is `[]`, whatever it was meant to be. `{}` and `[]` are the
   same empty table to the conditions and the executor; do not test `== {}` yourself.
-- The mirror's watch is a lease of its own in the game, for 600 seconds (WuxianKit's longest) and renewed every 8
-  minutes: `who`, its name there, is `<extension id>.<n>` (give
-  `lab.state.follow(ext, prefixes, who="...")` another to share one on purpose). Hearing the source keeps the
-  branch recorded while the workshop's app for the extension runs in the game; the lease covers the rest.
+- The mirror's watch is a lease of its own in the game. It asks for 12 hours (43,200 seconds, WuxianKit's longest)
+  and is renewed when 80 % of what the game gave is gone: every 9.6 hours. A WuxianKit that does not say what it
+  gave (`seconds` in the answer) gives 600 seconds: renewed every 8 minutes then. `who`, its name there, is
+  `<extension id>.<n>` (give `lab.state.follow(ext, prefixes, who="...")` another to share one on purpose).
+  Hearing the source keeps the branch recorded while the workshop's app for the extension runs in the game; the
+  lease covers the rest: for 600 seconds after each call, and past that only while someone reads `kit.state`
+  (hearing the source does not count). What was not recorded meanwhile `lab.state.changes` answers as `lost`, and
+  the mirror then reads the branch whole. A reload that no record tells of shows at the next renewal; a record of
+  the new session shows it at once.
+- A read that fails is tried again after 1, 2, 5, 10, 30 and 60 seconds, then only every 15 minutes: each call to
+  a game that stands by opens a session first. A record that comes asks at once.
 - `mirror.get(path)` (the path may go into a table: `sm.mail_game.collect.end.reason`), `mirror.snapshot(prefix)`,
   `mirror.on(prefix, fn)` (`fn(record)` for each record), `mirror.when(cond, fn)`, `mirror.wait(cond, timeout)`
   (blocks; `{ok, seq, rec?}` or `{ok: False, timeout: True}`), `mirror.machine(name).wait_end(run, timeout)`. All

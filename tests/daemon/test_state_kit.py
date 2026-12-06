@@ -258,7 +258,9 @@ class StateLayer(unittest.TestCase):
         self.game.reload()
         self.step(3.5, game=False)
         self.assertEqual(self.took(), [("release", "silent")])            # first the beat that no longer comes
-        self.step(477, game=False)                                        # then, 80 % of a lease on, the renewal
+        # then, 80 % of what the watch gave on (12 hours where WuxianKit says seconds; before: 600 s), the renewal
+        self.clock.advance(self.mirror.granted * lab.RENEW - 4.5)
+        self.step(1, game=False)
         self.assertEqual(self.took(), [("release", "reload")])
         self.assertEqual((self.synced[-1]["reload"], self.synced[-1]["ended"], self.cells()), (True, ["demo.collect"], {}))
 

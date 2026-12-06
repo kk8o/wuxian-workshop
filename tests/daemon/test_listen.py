@@ -27,8 +27,9 @@ class Game:
     """the game with WuxianKit's app `guild`: a clock that moves by what is waited for, the items the app heard (each
     from its time on), whether it runs, when the link is down"""
 
-    def __init__(self, heard=(), lease=90, on=True, why=None, known=True, sent=None):
+    def __init__(self, heard=(), lease=90, on=True, why=None, known=True, sent=None, driver=None):
         self.now, self.lease, self.on, self.why, self.known = 1000.0, lease, on, why, known
+        self.driver = driver                  # "local": its local extension's program drives it
         self.ring = [(1000.0, item(n)) for n in heard]
         self.sents = [(1000.0, sent)]         # where the app's wakes got, from each time on (None: a WuxianKit before `sent`)
         self.stops, self.down, self.calls = [], [], []
@@ -65,6 +66,8 @@ class Game:
             why = next((why for at, why in self.stops if at <= self.now), None if self.on else self.why or "")
             out = {"app": "guild", "title": "公会聊天", "on": why is None, "lease": self.lease,
                    "next": heard[-1]["id"] if heard else 0}
+            if self.driver:
+                out["driver"] = self.driver
             sent = [n for at, n in self.sents if at <= self.now][-1]
             if sent is not None:
                 out["sent"] = sent
@@ -469,16 +472,18 @@ class Linked(Daemon):
     """a daemon whose status says how the link is: states [(from s, state)], the last that has begun; None: the
     status cannot be read"""
 
-    def __init__(self, game, states, **kw):
+    def __init__(self, game, states, versions=None, **kw):
         super().__init__(game, **kw)
-        self.states, self.looked = states, []
+        self.states, self.looked, self.versions = states, [], versions     # versions: (WoWBridge's, WuxianKit's)
 
     def status(self):
         self.looked.append(round(self.game.now - 1000.0, 3))
         state = [st for at, st in self.states if 1000.0 + at <= self.game.now][-1]
         if state is None:
             raise ApiError(503, "stopping", "the daemon is shutting down")
-        return {"link": {"state": state}}
+        if self.versions is None:
+            return {"link": {"state": state}}
+        return {"link": {"state": state, "addon_version": self.versions[0]}, "kit": {"version": self.versions[1]}}
 
 
 class StandingBy(unittest.TestCase):
@@ -520,9 +525,9 @@ class Heartbeat(unittest.TestCase):
     """the heartbeat while the link stands by waits until lease - max(90, lease / 3) s after the last one (a beat would
     open a session for itself alone); online, or the status not read: every max(30, lease / 3) s as ever"""
 
-    def beats(self, states, lease=600):
-        game = Game(heard=[40], lease=lease)
-        daemon = Linked(game, states)
+    def beats(self, states, lease=600, driver=None, versions=None):
+        game = Game(heard=[40], lease=lease, driver=driver)
+        daemon = Linked(game, states, versions=versions)
         code, out, _ = listen(daemon, "--once")                                     # --once: 1500 s
         self.assertEqual((code, out[1:]), (0, ["NEXT 40", "TIMEOUT"]))
         return [at for _, _, at in game.calls], daemon.looked
@@ -552,6 +557,25 @@ class Heartbeat(unittest.TestCase):
         beats, looked = self.beats([(0, "standby")], lease=90)                      # 90 - 90: every 30 s
         self.assertEqual(beats, [30.0 * n for n in range(50)])
         self.assertEqual(looked, [])
+
+    def test_a_run_the_game_carries_beats_not_while_standing_by(self):
+        """an app its local program drives, WuxianKit and WoWBridge 0.10.3 on: the game keeps the run alive while
+        WoWBridge hears the App, so no heartbeat opens a session (as local/drive.py due); online it beats as ever"""
+        beats, looked = self.beats([(0, "standby")], driver="local", versions=("0.10.4", "0.10.5"))
+        self.assertEqual(beats, [0.0])
+        self.assertEqual(looked, [200.0 * n for n in range(1, 8)])                  # looked at every `every` s
+        beats, _ = self.beats([(0, "standby"), (500, "online")], driver="local", versions=("0.10.3", "0.10.3"))
+        self.assertEqual(beats, [0.0, 600.0, 800.0, 1000.0, 1200.0, 1400.0])
+
+    def test_not_carried_beats_as_before(self):
+        for driver, versions in ((None, ("0.10.4", "0.10.5")),                     # an agent's app: it would lapse
+                                 ("local", ("0.10.2", "0.10.5")),                  # an older WoWBridge cannot say
+                                 ("local", ("0.10.4", "0.10.2")),
+                                 ("local", ("dev", "0.10.5")),
+                                 ("local", None)):
+            with self.subTest(driver=driver, versions=versions):
+                beats, _ = self.beats([(0, "standby")], driver=driver, versions=versions)
+                self.assertEqual(beats, [0.0, 400.0, 800.0, 1200.0])
 
     def test_no_lease_no_heartbeat(self):
         beats, looked = self.beats([(0, "standby")], lease=0)

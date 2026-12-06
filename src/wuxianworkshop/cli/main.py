@@ -68,7 +68,7 @@ from ..i18n import tr
 from ..daemon.api import ApiError, read_daemon_json
 from . import mcpconfig
 from .client import connect, reconnect
-from ..local.wakes import AWAY_IDLE, AWAY_TRIES, CATCHUP    # (as the drive waits: local/wakes.py)
+from ..local.wakes import AWAY_IDLE, AWAY_TRIES, CATCHUP, carried    # (as the drive waits: local/wakes.py)
 
 PROGRAMS = {                # sub-command -> (the module whose main() runs it, one line for the help)
     "app": ("wuxianworkshop.ui.shell", "the desktop window with the daemon and the tray icon (--background: hidden)"),
@@ -710,6 +710,7 @@ class Listening:
         self.away = 0                       # asks of the game in a row that it did not answer
         self.idle = False                   # ... AWAY_TRIES of them while the link stood by: waiting AWAY_IDLE s
         self.held = []                      # wakes that wait for the cursor or behind a catch-up that failed, in order
+        self.app_status = {}                # the app's last kit.app.status (driver: whether the game carries it)
         self.said, self.wide = None, False
 
     def out(self, line):
@@ -736,10 +737,15 @@ class Listening:
     def link(self):
         """the link's state as the daemon's status says it ("online", "standby", "offline"); None when it cannot be
         read (the daemon gone, slow, or a stand-in without status)"""
+        return ((self.daemon_status() or {}).get("link") or {}).get("state")
+
+    def daemon_status(self):
+        """the daemon's status (GET /api/status), or None when it cannot be read"""
         try:
-            return ((self.client.status() or {}).get("link") or {}).get("state")
+            status = self.client.status()
         except Exception:
             return None
+        return status if isinstance(status, dict) else None
 
     def answered(self):
         """the game answered (or a kit.ready says it is back): asked as before"""
@@ -788,15 +794,27 @@ class Listening:
         self.slack = lease - max(90.0, lease / 3) if self.every else None
         self.beaten = clock()
         self.beat = self.beaten + self.every if self.every else None
+        self.app_status = status
         return status
 
     def spare(self, now):
         """whether the heartbeat due now waits: the link stands by (no session: a heartbeat would open one for itself
         alone) and the lease still has room, until lease - max(90, lease / 3) s after the last one (then beat moves
-        there). The daemon's status says how the link is; one that cannot be read: the beat goes as it is due"""
-        if self.slack is None or self.beaten is None or now - self.beaten >= self.slack:
+        there); while it stands by not at all when the game keeps the run alive itself (wakes.carried: an app its
+        local program drives, WuxianKit and WoWBridge 0.10.3 on; looked at again every `every` s), as the drive
+        has it (local/drive.py due). The daemon's status says how the link is; one that cannot be read: the beat
+        goes as it is due"""
+        if self.slack is None or self.beaten is None:
             return False
-        if self.link() != "standby":        # (not known: the daemon gone, slow, a stand-in: beat as before)
+        local = self.app_status.get("driver") == "local" or self.app_status.get("by") == "local"
+        if not local and now - self.beaten >= self.slack:
+            return False                    # (no room, and the game carries no agent's run: no need to look)
+        status = self.daemon_status()
+        word = ((status or {}).get("link") or {}).get("state")
+        if word == "standby" and carried(status, self.app_status):
+            self.beat = now + self.every
+            return True
+        if now - self.beaten >= self.slack or word != "standby":   # (not known: the daemon gone, slow, a stand-in)
             return False
         self.beat = self.beaten + self.slack
         return True

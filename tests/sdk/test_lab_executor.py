@@ -172,10 +172,10 @@ class Following(Base):
         self.executor(self.mirror)
         self.running()
         self.game.reload()
-        self.game.advance(480.0, step=5.0)                                          # the watch's renewal finds it
+        self.game.advance(34560.0, step=60.0)                                       # the watch's renewal finds it
         self.assertEqual(self.took(), [("release", "reload")])
         self.game.reload()
-        self.game.advance(480.0, step=5.0)                                          # no machine was in the copy
+        self.game.advance(34560.0, step=60.0)                                       # no machine was in the copy
         self.assertEqual(self.took(), [("release", "reload")])
 
     def test_a_lost_record_does_no_harm(self):

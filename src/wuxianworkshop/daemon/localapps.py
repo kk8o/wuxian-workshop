@@ -61,7 +61,12 @@ class LocalApps:
         self.roster_sent = 0                 # how many times it was told (local_option: once for a change)
         self.roster_lock = None              # an asyncio.Lock: one telling at a time
         self.sync_missing = None             # the UI session in which WuxianKit answered it has no kit.local.sync
+        self.sync_known = {}                 # app -> (UI session, hash) WuxianKit said it has (same, declared): only
+                                             # those go without their declaration (it keeps hashes for a UI session)
         self.ready_session = None            # the UI session whose kit.ready had its round: a second one is a new start
+        self.up_session = None               # the UI session whose link came up after a round of another one (a
+                                             # reload, another game process): its first kit.ready asks nothing when
+                                             # that round got through and nothing was owed since
         self.apps_seen = None                # (UI session, kit.apps rows) as the last round read them, kept by kit.app
         self.reconciling = None              # the Future of the last round reconcile_later started
         self.reacting = None                 # an asyncio.Lock: the apps' own reactions are put and taken one at a time
@@ -77,6 +82,8 @@ class LocalApps:
         kit.app.describe of each app, each session longer for it"""
         last = self.reconciled
         if self.reconcile_owed or last is None or last[0] != sid or time.monotonic() - last[1] >= RECONCILE_STALE:
+            if last is not None and last[0] != sid:
+                self.up_session = sid        # (a reload: the kit.ready that follows may find this round enough)
             self.soon(self.reconcile_local_apps())
         else:
             self.soon(self.drive_sync("up"))
@@ -240,11 +247,13 @@ class LocalApps:
         A WuxianKit that takes kit.local.sync (I3) does all of it in one call, and one more with the declarations it
         lacks (sync_round); an older one gets the calls above. Either way kit.ready forgets what was agreed only while
         this UI session has had no round yet: after a reload link_came_up's round comes first, and kit.ready's then
-        finds everything agreed (12-05: a reload reconciled twice, roster and every describe again)"""
+        finds everything agreed (12-05: a reload reconciled twice, roster and every describe again); when nothing
+        was owed since, it asks the game nothing at all (the rows that round read stand)"""
         if self.declaring is None:
             self.declaring = asyncio.Lock()
         try:
             async with self.declaring:
+                owed = self.reconcile_owed
                 self.reconcile_owed = True    # until this round gets through (one before it may have cleared it)
                 session = self.ui_session()
                 if session is None or not self.link_is_up():
@@ -268,12 +277,24 @@ class LocalApps:
                     return
                 fresh = ready and (self.reconciled is None or self.reconciled[0] != session
                                    or self.ready_session == session)    # (a second kit.ready: WuxianKit loaded anew)
+                seen = self.apps_seen
+                again = ready and not fresh and not owed and self.up_session == session and seen is not None \
+                    and seen[0] == session
                 if ready:
                     self.ready_session = session
                 want = {}
                 for eid, decl in await asyncio.to_thread(self.local.declarations):
                     if isinstance(decl, dict) and isinstance(decl.get("app"), str):
                         want.setdefault(decl["app"], (eid, decl))
+                if again:
+                    # the first kit.ready of a UI session whose round (the link came up) got through, nothing owed
+                    # since: WuxianKit has it all, so the game is asked nothing more; the reactions of the apps that
+                    # do not run go and the drive hears ready by the rows that round read (kept by kit.app). 12-05:
+                    # a reload asked kit.local.sync three times
+                    await self.apps_running(copy.deepcopy(seen[1]), want, True)
+                    await self.drive_sync("ready", want)
+                    self.reconciled_in(session)
+                    return
                 held = self.held_apps(want, await asyncio.to_thread(self.local.held_games))
                 if self.kit_syncs(session):
                     done = await self.sync_round(session, ready, fresh, want, held)
@@ -450,18 +471,22 @@ class LocalApps:
 
     async def sync_round(self, session, ready, fresh, want, held):
         """a round with kit.local.sync (I3): one call with the list of extensions (when WuxianKit was not told this
-        one in this UI session) and each app's hash, then, when WuxianKit lacks some of them (need), one more with
-        their declarations. WuxianKit forgets the local apps that are in neither apps nor keep (held ones are kept),
-        and answers its revision and the kit.apps rows: the holders, the reactions and the drive as an older one's
-        round has them. True: it got through; False: the game went away (owed); None: this WuxianKit has no
-        kit.local.sync after all (the round goes the older way)"""
+        one in this UI session) and each app's hash, the app's declaration with it unless WuxianKit said in this UI
+        session that it has that hash (sync_known: it keeps them in memory, so after a reload, or for a declaration
+        that changed, it would only answer need); then, when WuxianKit lacks some of them all the same (need), one
+        more with their declarations. WuxianKit forgets the local apps that are in neither apps nor keep (held ones
+        are kept), and answers its revision and the kit.apps rows: the holders, the reactions and the drive as an
+        older one's round has them. True: it got through; False: the game went away (owed); None: this WuxianKit has
+        no kit.local.sync after all (the round goes the older way)"""
         if fresh:
             self.roster_told = None
         roster = await asyncio.to_thread(self.local.roster)
         told = (session, json.dumps(roster, sort_keys=True, ensure_ascii=False))
         ours = {app: (eid, decl, self.sync_hash(decl)) for app, (eid, decl) in want.items() if app not in held}
         keep = sorted(app for app in want if app in held)
-        body = {"apps": [dict(app=app, extension=eid, hash=h) for app, (eid, _, h) in ours.items()], "keep": keep}
+        body = {"apps": [dict(app=app, extension=eid, hash=h) if self.sync_known.get(app) == (session, h)
+                         else dict(app=app, extension=eid, hash=h, decl=decl)
+                         for app, (eid, decl, h) in ours.items()], "keep": keep}
         if self.roster_told != told:
             body["extensions"] = roster
         try:
@@ -494,7 +519,17 @@ class LocalApps:
                                              + text.partition("\n")[0][:300])
                 return False
         last = answers[-1]
+        for app in [a for a in self.sync_known if a not in ours]:
+            del self.sync_known[app]
         for a in answers:
+            for key in ("same", "declared", "need", "refused"):
+                for app in a.get(key) or []:
+                    app = app.get("app") if isinstance(app, dict) else app
+                    if isinstance(app, str) and app in ours:
+                        if key in ("same", "declared"):
+                            self.sync_known[app] = (session, ours[app][2])
+                        else:
+                            self.sync_known.pop(app, None)
             for r in a.get("refused") or []:
                 if isinstance(r, dict) and r.get("app") in ours:
                     first_line = str(r.get("why") or "refused").partition("\n")[0][:300]

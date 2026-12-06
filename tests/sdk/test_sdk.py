@@ -57,8 +57,11 @@ class FakeDaemon:
         self.requests = []                    # (path, body, auth, clock time)
         self.link_down = False
         self.link_state = None                # GET /api/status: link.state (None: a daemon without it, 404)
+        self.versions = None                  # GET /api/status: (WoWBridge's, WuxianKit's) version, or None
+        self.session = 7                      # the game's UI session the polls name
         self.idle = 0.0                       # real seconds an empty long-poll takes (threads that poll: not a spin)
         self.lease = 600
+        self.driver = None                    # kit.app.status: driver ("local": a local extension's program drives it)
         self.app_on = True                    # the app demo runs
         self.app_why = None                   # why it does not
         self.app_known = True                 # it is declared at all
@@ -97,7 +100,11 @@ class FakeDaemon:
                 if auth != f"Bearer {TOKEN}":
                     return self.answer(401, {"error": {"code": "unauthorized", "message": "bad token"}})
                 if self.path == "/api/status" and fake.link_state is not None:
-                    return self.answer(200, {"link": {"state": fake.link_state}, "version": "0.10.0"})
+                    status = {"link": {"state": fake.link_state}, "version": "0.10.0"}
+                    if fake.versions is not None:
+                        status["link"]["addon_version"] = fake.versions[0]
+                        status["kit"] = {"version": fake.versions[1]}
+                    return self.answer(200, status)
                 self.answer(404, {"error": {"code": "not_found", "message": self.path}})
 
             def answer(self, status, obj):
@@ -151,6 +158,8 @@ class FakeDaemon:
                "next": self.app_next}
         if not self.old_kit:
             out["sent"] = self.app_sent
+        if self.driver:
+            out["driver"] = self.driver
         if not self.app_on and self.app_why:
             out["why"] = self.app_why
         return out
@@ -212,7 +221,7 @@ class FakeDaemon:
             if self.idle:
                 time.sleep(self.idle)
         truncated, self.truncated = self.truncated, False
-        return 200, {"events": hits, "next": nxt, "truncated": truncated, "session": 7}
+        return 200, {"events": hits, "next": nxt, "truncated": truncated, "session": self.session}
 
     # ---- what came
 
@@ -368,6 +377,33 @@ class Proposals(Base):
                 self.fake.proposals[pid]["state"] = "declined"   # and the event was lost
         self.fake.on_call["kit.proposal"] = later
         self.assertEqual(self.kit.wait(pid)["state"], "declined")
+
+    def test_wait_asks_every_60_s_and_not_while_the_link_stands_by(self):
+        """no event: the game is asked every ASK_EVERY (60) s while the link is online; while it stands by (each ask
+        would open a session) not at all, and at once when the UI session changed (a reload drops proposals)"""
+        self.assertEqual(wk.ASK_EVERY, 60.0)
+        pid = self.kit.propose([("chat.send", {})])["id"]
+        self.fake.link_state = "online"
+        t0 = self.clock.t
+        p = self.kit.wait(pid, timeout=200)
+        self.assertEqual((p["state"], p["timeout"]), ("pending", True))
+        self.assertEqual([round(t - t0) for t in self.fake.call_times("kit.proposal")], [0, 60, 120, 180])
+        self.fake.link_state = "standby"
+        base = len(self.fake.calls("kit.proposal"))
+        p = self.kit.wait(pid, timeout=200)
+        self.assertEqual((p["state"], p["timeout"]), ("pending", True))
+        self.assertEqual(len(self.fake.calls("kit.proposal")) - base, 1)          # its first look only
+
+        def reload(body):                                 # the UI reloads while it waits: asked although standing by
+            if body.get("since") != -1 and self.fake.session == 7:
+                self.fake.session = 8
+                self.fake.proposals.pop(pid)
+        self.fake.on_call.clear()
+        orig = self.fake.pick
+        self.fake.pick = lambda body: (reload(body), orig(body))[1]
+        base = len(self.fake.calls("kit.proposal"))
+        p = self.kit.wait(pid, timeout=200)
+        self.assertEqual(len(self.fake.calls("kit.proposal")) - base, 2)          # the first look, and the reload's
 
     def test_wait_times_out_and_unknown_proposals(self):
         pid = self.kit.propose([("chat.send", {})])["id"]

@@ -330,6 +330,28 @@ class Ends(Case):
                 self.assertTrue(await self.until(lambda: self.state() == "running", 3), self.view())
         self.assertTrue(any("WuxianKit did not open it (no app cocreate" in n for n in self.notes))
 
+    async def test_refused_again_and_again_waits_for_kit_changed(self):
+        """after REFUSED_TRIES refusals in a row it is tried only every REFUSED_IDLE s (each try takes a slot of the
+        game's mailbox, from standby a session); a kit.changed (what WuxianKit declares changed) tries at once"""
+        self.assertEqual((D.REFUSED_TRIES, D.REFUSED_IDLE), (5, 900.0))
+        self.game.declared = False
+        with mock.patch.multiple(D, REFUSED_TRIES=3, REFUSED_IDLE=30):
+            self.drive.sync({"cocreate": "fx"})
+            self.assertTrue(await self.until(lambda: len(self.game.calls) >= 4))     # 0, 0.05, 0.15, 0.35: then 30 s
+            await asyncio.sleep(0.4)
+            self.assertEqual(len(self.game.calls), 4, self.view())
+            self.assertTrue(any("or in 30 s" in n for n in self.notes), self.notes)
+            self.drive.heard("kit.changed", {"revision": 8})               # still not declared: once, then 30 s again
+            self.assertTrue(await self.until(lambda: len(self.game.calls) == 5))
+            await asyncio.sleep(0.3)
+            self.assertEqual((len(self.game.calls), self.state()), (5, "refused"))
+            self.game.declared = True
+            self.drive.heard("kit.changed", {"revision": 9})
+            self.assertTrue(await self.until(lambda: self.state() == "running"), self.view())
+            self.drive.heard("kit.changed", {"revision": 10})              # one that runs: nothing
+            await asyncio.sleep(0.1)
+            self.assertEqual(len(self.game.asked("kit.app.open")), 1)
+
     async def test_blocked_is_a_refusal(self):
         self.game.blocked = "the extension cocreate is off"
         self.drive.sync({"cocreate": "fx"})

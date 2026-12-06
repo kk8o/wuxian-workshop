@@ -1507,9 +1507,10 @@ class Service:
         reactions' own app that expired is opened again), kit.option (an app's activity changed: to the reactions),
         kit.local.option (the player changed a local extension's option in the /wk window: local_option). The wakes of
         the apps (app.<id>) and kit.app also go to the drive: those of an app a local extension's program drives are
-        its to feed"""
+        its to feed; kit.changed too (an app WuxianKit refused to open is tried again)"""
         apps = self.apps
-        if isinstance(topic, str) and (topic == "kit.app" or topic.startswith("app.")) and isinstance(data, dict):
+        if isinstance(topic, str) and (topic in ("kit.app", "kit.changed") or topic.startswith("app.")) \
+                and isinstance(data, dict):
             self.later(self.drive.heard, topic, data)
         if topic in ("kit.ready", "kit.changed"):    # the lab's modules may be other ones (daemon/lab.py)
             self.labside.heard(topic)

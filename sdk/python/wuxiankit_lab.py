@@ -52,7 +52,8 @@ carry batch). What is here:
 Time is a Clock (time.monotonic()); every class takes clock=, and FakeClock makes tests exact and fast.
 
 What it asks of the game (the names with PREFIX in front; WuxianKit's Core/State/Out.lua and Machine.lua answer):
-  state.watch {prefixes, seconds, who} -> {seq, epoch}: keeps those prefixes recorded, a lease of this reader's own
+  state.watch {prefixes, seconds, who} -> {seq, epoch, seconds}: keeps those prefixes recorded, a lease of this
+    reader's own (seconds: what the game gave, 43200 at most; an older WuxianKit gives 600 and does not say)
   state.get {prefix} -> {tree, seq}: the branch as nested tables; {path} -> {value, seq}, or {none: true, seq}
   state.changes {since, prefixes, epoch?} -> {seq, epoch, items: [record], lost?, reset?}
   state.wait, sm.list, sm.status, sm.pause, sm.cancel, sm.resume, sm.wait, sm.post (Game: one method each)
@@ -88,6 +89,7 @@ PREFIX = "lab"                           # the capabilities' first part in the p
 STATE_SOURCE = "state"                   # WuxianKit's source of records: the hear entry state:<path prefix>
 STATE_EVENT = "kit.state"                # the bus event of records, for those who read Client.events
 WAITED_EVENT = "kit.state.waited"        # the bus event that ends a wait the game keeps (state.wait, sm.wait)
+READY_EVENT = "kit.ready"                # WuxianKit is up (a login, a UI reload): a Pump hears it too
 REASONS = ("done", "blocked", "lost", "manual", "preempted", "halted", "timeout", "cancelled", "declined", "expired",
            "replaced", "reload", "error")       # why a machine ended: end.reason; its own words go in end.detail
 ACTIVE = ("waiting", "running", "paused")
@@ -97,13 +99,20 @@ MACHINE_CELLS = ("run", "phase", "state", "end", "waiting", "parent", "beat")   
 RING = 1000                              # records a tree keeps (the game's ring)
 BUDGET = 200                             # events a machine handles in one go
 SILENCE = 3.0                            # seconds without a beat after which an executor lets go
-LEASE = 600.0                            # seconds a mirror's watch lasts: WuxianKit's longest (state.watch, Out.MOST)
-RENEW = 0.8                              # ... renewed once this much of it is gone
+LEASE = 43200.0                          # seconds a mirror's watch asks for: WuxianKit's longest (state.watch, 12 h)
+OLD_LEASE = 600.0                        # ... the longest of a WuxianKit whose answer says no seconds (before 12 hours)
+RENEW = 0.8                              # ... renewed once this much of what the game gave is gone
 SYNC_LEASE = 10.0                        # the watch of one read when the mirror keeps no lease
 VERIFY = 2.0                             # seconds between two checks of a gap that may be none
 REREAD = 1.0                             # seconds at least between two reads of one cell whose records came cut
 VERIFY_MAX = 10.0                        # ... at most, while the checks keep finding nothing
 RETRY = (1.0, 2.0, 5.0, 10.0, 30.0, 60.0)       # seconds to wait after the 1st, 2nd, ... failed read in a row
+AWAY_TRIES, AWAY_IDLE = len(RETRY), 900.0   # failed reads in a row (the RETRY steps, some 2 minutes) after which a
+                                         # mirror asks only every AWAY_IDLE s while the link is not known to be online:
+                                         # each ask of a game that stands by opens a session and takes a slot of its
+                                         # mailbox (12-06: one every 60 s for as long as the game was away). A record
+                                         # heard, kit.ready or the link back asks at once (as the workshop's drive)
+LINK_LOOK = 10.0                         # seconds at least between two looks at the link (a Client's) while it waits
 TICK = 0.25                              # seconds between two ticks of follow()'s thread
 ASK_WAIT = 20.0                          # seconds follow() lets one ext.call of the state layer take
 EVENT_BYTES = 6000                       # the most one kit.state event carries; more: {epoch, seq, more: true}
@@ -1047,7 +1056,8 @@ class Game:
         return self._ask("state.changes", since=since, prefixes=list(prefixes) if prefixes else None, epoch=epoch)
 
     def watch(self, prefixes: Iterable[str], seconds: Optional[float] = None, who: Optional[str] = None):
-        """{seq, epoch}: the prefixes stay recorded for seconds (120 when not given, 600 at most, 0: no longer). who:
+        """{seq, epoch, seconds}: the prefixes stay recorded for seconds (120 when not given, 43200 at most, 0: no
+        longer; seconds: what the game gave. An older WuxianKit gives 600 at most and answers no seconds). who:
         this reader's own name (letters, digits, _ . : -, 40 bytes), the same each time: its lease is its own then;
         without one every reader that comes through 无限工坊 shares one lease, and giving it back takes it from all"""
         return self._ask("state.watch", prefixes=list(prefixes), seconds=seconds, who=who)
@@ -1247,9 +1257,13 @@ class Mirror(Store):
     {reason: "reload"} (records with reload: true), then the copy is read anew (records with resync: true for what
     differs; so after any whole read) and on_sync gets {reload: True, ended: [names]}.
 
-    ready: the first read is done; stale: the last read failed (error says why; tick tries again); epoch; seq.
-    lease: seconds each state.watch asks for (renewed at RENEW of it; 0: only around a whole read; WuxianKit keeps
-    600 at most). who: the name its
+    ready: the first read is done; stale: the last read failed (error says why; tick tries again: after 1, 2, 5, 10,
+    30, 60 s, and after AWAY_TRIES in a row only every AWAY_IDLE s while the link is not known to be online, at once
+    when a record comes, a kit.ready, or the link is back); epoch; seq.
+    lease: seconds each state.watch asks for (LEASE, 12 hours; 0: only around a whole read). The game answers what it
+    gives (seconds: WuxianKit's longest, 43200), renewed at RENEW of that; an older WuxianKit says no seconds and
+    gives OLD_LEASE (600) at most: renewed as for that (granted: the seconds of the last watch). link: fn() -> the
+    link's state ("online", "standby", "offline"; None: not known), as follow() gives a Client's. who: the name its
     watch goes by in the game, so that the lease is this mirror's own (letters, digits, _ . : -, at most 40 bytes;
     when not given "mirror.<process id>.<n>", and follow() gives "<extension id>.<n>"): pass one of your own to
     share a lease on purpose, or to keep it over a restart. The lease is not given back when the mirror closes: it
@@ -1260,7 +1274,8 @@ class Mirror(Store):
     def __init__(self, prefixes: Iterable[str], call: Optional[Callable[[str, dict], Any]] = None, *,
                  clock: Optional[Clock] = None, lease: float = LEASE, verify: float = VERIFY,
                  verify_max: float = VERIFY_MAX, keep: int = RING, usable: Optional[Callable[[], bool]] = None,
-                 who: Optional[str] = None, reread: float = REREAD):
+                 who: Optional[str] = None, reread: float = REREAD,
+                 link: Optional[Callable[[], Optional[str]]] = None):
         super().__init__(clock=clock, keep=keep)
         if isinstance(prefixes, str):
             prefixes = [prefixes]
@@ -1276,6 +1291,8 @@ class Mirror(Store):
         self.usable = usable
         self.who = who_name(who) if who is not None else who_name(f"mirror.{os.getpid()}.{next(_MIRRORS)}")
         self.lease = max(0.0, float(lease or 0))
+        self.granted = 0.0                               # the seconds the game gave the last watch (0: none yet)
+        self.link = link
         self.verify, self.verify_max = max(0.0, float(verify)), max(float(verify), float(verify_max))
         self.epoch = None
         self.ready = call is None
@@ -1300,7 +1317,9 @@ class Mirror(Store):
         self._lease_at = 0.0
         self._retry_at = 0.0
         self._retries = 0
-        self._retry_epoch = None                         # the epoch a reload's record cut the wait to retry short for
+        self.idle = False                                # AWAY_TRIES reads failed in a row: asked every AWAY_IDLE s
+        self._link_at = 0.0                              # when the link was looked at last while idle
+        self._retry_epoch = None                        # the epoch a reload's record cut the wait to retry short for
         self.reread = max(0.0, float(reread))
         self._dirty: dict = {}                           # path -> the newest record of it that came cut (to read)
         self._read_at: dict = {}                         # path -> when the game was last asked for that cell
@@ -1325,7 +1344,7 @@ class Mirror(Store):
         """another clock (a test's FakeClock): what was due by the old one is due now"""
         with self._lock:
             self.clock = clock
-            self._verify_at = self._lease_at = self._retry_at = 0.0
+            self._verify_at = self._lease_at = self._retry_at = self._link_at = 0.0
             self._read_at.clear()
 
     # ---- what the feed brings
@@ -1342,9 +1361,11 @@ class Mirror(Store):
             return False
         if not any(under(rec["path"], q) for q in self.prefixes):
             return False
+        if self.idle:                                    # the game writes: it is there again
+            self.wake()
         epoch = e if epoch is None else epoch
         prev = p if prev is None else prev
-        fresh = False                                    # the game was read because of this very record
+        fresh = False                                   # the game was read because of this very record
         if self.game is not None and not self.ready:
             self._maintain()
             if not self.ready:
@@ -1517,8 +1538,10 @@ class Mirror(Store):
             data = event["data"]
         if not isinstance(data, dict):
             return
+        if self.idle:                                    # the game sends: it is there again
+            self.wake()
         epoch = data.get("epoch")
-        if data.get("more"):                             # too much for one event: read it by seq
+        if data.get("more"):                            # too much for one event: read it by seq
             if self.game is not None:
                 self._ask_soon()
                 self._maintain()
@@ -1566,8 +1589,8 @@ class Mirror(Store):
             return False
         if self.error is not None:
             _say(f"mirror of {', '.join(self.prefixes)}: reads the game again")
-        self.error, self.stale, self._retries = None, False, 0
-        if self._alarmed is not None:                    # a read for a gap by prev: did it find what was missing?
+        self.error, self.stale, self._retries, self.idle = None, False, 0, False
+        if self._alarmed is not None:                   # a read for a gap by prev: did it find what was missing?
             self._alarmed = None
             self._alarms = 0 if info["full"] or info.get("found") else self._alarms + 1
         info.pop("found", None)
@@ -1581,11 +1604,44 @@ class Mirror(Store):
         text = f"{type(e).__name__}: {e}"
         if text != self.error:
             _say(f"mirror of {', '.join(self.prefixes)}: the game did not answer ({text}); trying again")
-        reason = getattr(e, "reason", None)
-        wait = 0.0 if reason == "starting" else RETRY[min(self._retries, len(RETRY) - 1)]
         self.error, self.stale = text, True
+        if getattr(e, "reason", None) == "starting":     # (the workshop is not asked yet: no try counts)
+            self._retry_at = self.clock.now()
+            return
+        wait = RETRY[min(self._retries, len(RETRY) - 1)]
         self._retries += 1
+        if self._retries >= AWAY_TRIES and self._link_word() != "online":
+            if not self.idle:
+                _say(f"mirror of {', '.join(self.prefixes)}: {self._retries} reads in a row failed: asked again when "
+                     f"a record comes, after the next login or UI reload, when the link is back, or in "
+                     f"{AWAY_IDLE:g} s")
+            self.idle, wait = True, AWAY_IDLE
         self._retry_at = self.clock.now() + wait
+
+    def _link_word(self) -> Optional[str]:
+        """the link's state as `link` says it; None when there is none or it cannot say"""
+        if self.link is None:
+            return None
+        try:
+            word = self.link()
+        except Exception:
+            return None
+        return word if isinstance(word, str) else None
+
+    def wake(self) -> None:
+        """the game is there again (a record came, a kit.ready, the link is back): a mirror that waits AWAY_IDLE asks
+        at its next tick, and from the first of the RETRY steps after that"""
+        with self._lock:
+            if self.idle:
+                self.idle, self._retries, self._retry_at = False, 0, 0.0
+
+    def heard_ready(self) -> None:
+        """a kit.ready (a login or a UI reload; a Client's Pump hears it): wake(), and a copy that was read is checked
+        at the next tick (another epoch: read anew, its machines end with reload). With a 12-hour watch the renewal
+        would find a reload nothing else tells of only hours later; the session is open anyway after a reload"""
+        self.wake()
+        if self.game is not None and self.ready and not self._closed:
+            self._ask_soon()
 
     def _catch_up(self) -> dict:
         args = {"since": self._sure, "prefixes": self.prefixes}
@@ -1631,9 +1687,10 @@ class Mirror(Store):
     def _read_all(self, lost: bool = False, anew: bool = False) -> dict:
         """a whole read: watch (the seq it starts from), each prefix, then the records since. anew: the caller knows
         the game counts anew (a reload), whether or not the answers name another epoch"""
-        game, c, s0, branches, floors = self.game, None, None, {}, {}
+        game, c, s0, branches, floors, watched = self.game, None, None, {}, {}, None
         for _ in range(READS):
-            s0 = _seq_in(game.watch(self.prefixes, self.lease or SYNC_LEASE, self.who))
+            watched = game.watch(self.prefixes, self.lease or SYNC_LEASE, self.who)
+            s0 = _seq_in(watched)
             if s0 is None:
                 raise ValueError(f"{cap('state.watch')} did not answer the tree's seq")
             branches, floors = {}, {}
@@ -1666,7 +1723,8 @@ class Mirror(Store):
             new, _ = self._items(c)
             self.ready = True
             self.reads += 1
-            self._lease_at = self.clock.now() + self.lease * RENEW
+            if self.lease:
+                self._lease_at = self.clock.now() + self._given(watched) * RENEW
         return {"full": True, "new": new, "lost": lost, "reload": reload, "ended": ended, "epoch": self.epoch,
                 "seq": self.seq}
 
@@ -1754,6 +1812,10 @@ class Mirror(Store):
             return
         try:
             now = self.clock.now()
+            if self.idle and self.link is not None and now >= self._link_at:
+                self._link_at = now + LINK_LOOK          # (a Client's status: not at every tick)
+                if self._link_word() == "online":
+                    self.wake()
             if not self.ready or self.stale:
                 if now >= self._retry_at:
                     self._read(False)
@@ -1774,12 +1836,22 @@ class Mirror(Store):
         except Exception as e:
             self._failed(e)
             return
-        self._lease_at = now + self.lease * RENEW
+        self._lease_at = now + self._given(answer) * RENEW
         seq, epoch = _seq_in(answer), _epoch_in(answer)
         if (epoch is not None and self.epoch is not None and epoch != self.epoch) or \
                 (seq is not None and seq < self._sure):  # another session: the game counts from 1 again
             self._read(True, anew=True)
         # else nothing more is read: a gap shows by the prev of the next record heard (or a jump, fed without prev)
+
+    def _given(self, answer) -> float:
+        """the seconds a watch's answer says the game gave (its seconds: WuxianKit's longest, 43200, at most); an older
+        WuxianKit's answer says none and gave OLD_LEASE at most (renewed as before: every 480 s). Kept as granted"""
+        seconds = answer.get("seconds") if isinstance(answer, dict) else None
+        if _number(seconds) and seconds > 0:
+            self.granted = float(seconds)
+        else:
+            self.granted = min(self.lease, OLD_LEASE)
+        return self.granted
 
     # ---- machines in the copy
 
@@ -2905,7 +2977,8 @@ class Ticker:
 
 class Pump:
     """feeds a mirror from the bus event kit.state, read with Client.events (a long-poll in a thread): for programs
-    that are no local extension. step() is one poll"""
+    that are no local extension. It hears kit.ready as well (a login or a UI reload: Mirror.heard_ready, the copy is
+    checked at once). step() is one poll"""
 
     def __init__(self, client, mirror: Mirror, wait: float = 25.0):
         self.client, self.mirror, self.wait = client, mirror, wait
@@ -2916,9 +2989,12 @@ class Pump:
 
     def step(self) -> int:
         """one poll: the events it fed"""
-        answer = self.client.events(STATE_EVENT, since=self.since, wait=self.wait)
+        answer = self.client.events([STATE_EVENT, READY_EVENT], since=self.since, wait=self.wait)
         events = answer.get("events") or []
         for ev in events:
+            if isinstance(ev, dict) and ev.get("topic") == READY_EVENT:
+                self.mirror.heard_ready()                # a login or a reload: the copy is checked at once
+                continue
             self.mirror.feed_event(ev.get("data") if isinstance(ev, dict) else None)
         self.since = answer.get("next", self.since)
         session, before = answer.get("session"), self.session
@@ -2958,14 +3034,20 @@ def follow(peer, prefixes: Iterable[str], *, ticker: bool = True, tick: float = 
     it before ext.run()), the game is asked with ext.call. peer a Client: the records come from the bus event
     kit.state (a long-poll thread), the game is asked with Client.call. A thread calls mirror.tick() every `tick`
     seconds; ticker=False: nothing runs by itself (tests: call tick(), a Pump's step()). options: Mirror's (clock,
-    lease, verify, verify_max, who: an extension's mirrors are "<its id>.<n>" when none is given).
-    mirror.close() ends the threads.
+    lease, verify, verify_max, who: an extension's mirrors are "<its id>.<n>" when none is given; link: a Client's
+    link_state when none is given). mirror.close() ends the threads.
 
     Hearing the source keeps the branch recorded only while the workshop's app that hears for the extension runs
-    in the game; the mirror's own watch (its lease) covers the moments it does not (the start, the app opened
-    again), so state.changes can always give what was missed. With a WoWBridge that says who listens (0.10.3 on)
-    that lease sends nothing up by itself: kit.state goes out only while someone reads that event"""
+    in the game (no lease needed for it); the mirror's own watch covers the moments it does not (the start, the app
+    opened again). It asks for 12 hours and is renewed by what the game gave (seconds; 600 from a WuxianKit or a
+    WoWBridge that cannot say who listens). Past 600 s from a call WuxianKit records the branch for a long lease only
+    while someone hears kit.state (a Client's Pump does; the workshop's hearing for an extension does not, its app
+    records the branch itself): what it then did not record state.changes answers as lost, and the mirror reads the
+    branch whole (watch, get, changes) when it next asks. With a WoWBridge that says who listens (0.10.3 on) that
+    lease sends nothing up by itself: kit.state goes out only while someone reads that event"""
     if callable(getattr(peer, "events", None)) and callable(getattr(peer, "call", None)):
+        if options.get("link") is None and callable(getattr(peer, "link_state", None)):
+            options["link"] = peer.link_state            # (the daemon's status: whether the link is online)
         mirror = Mirror(prefixes, call=lambda name, args: peer.call(name, args), **options)
         mirror.pump = Pump(peer, mirror)
         if ticker:
@@ -3041,19 +3123,21 @@ class FakeGame:
     it is asked answers {wait, seq} and ends with the bus event kit.state.waited, sent only while someone listens
     (listen(topic); a FakeGame given to Game as its events does) and gone without a word at a reload.
     epochs=False, prevs=False: the items carry no epoch, no prev (a feed that names none: what a Mirror then does).
+    old_watch=True: a WuxianKit before 12-hour watches (state.watch gives 600 s at most and its answer says no seconds).
     answer(cap, value or fn(args)) replaces a capability's answer. events has what the bus event kit.state would
     carry ({epoch, items}; over EVENT_BYTES: {epoch, seq, more: true}), bus every bus event as (topic, data);
     sink(fn) gets each item, event_sink(fn) each kit.state event's data"""
 
     CAPS = ("state.get", "state.changes", "state.watch", "state.wait", "sm.list", "sm.status", "sm.pause",
             "sm.cancel", "sm.resume", "sm.wait", "sm.post")
-    WATCH, WATCH_MOST = 120.0, 600.0                     # a watch's seconds: when not given, at most
+    WATCH, WATCH_MOST = 120.0, 43200.0                   # a watch's seconds: when not given, at most
 
     def __init__(self, test=None, *, clock: Optional[FakeClock] = None, epoch: int = 1, epochs: bool = True,
-                 prevs: bool = True):
+                 prevs: bool = True, old_watch: bool = False):
         self.clock = clock or FakeClock()
         self.tree = Tree(clock=self.clock, epoch=epoch)
         self.epochs, self.prevs = epochs, prevs
+        self.old_watch = old_watch                       # a WuxianKit before 12-hour watches: 600 s, no seconds said
         self.calls: list = []
         self.posts: list = []
         self.events: list = []
@@ -3335,14 +3419,17 @@ class FakeGame:
 
     def _cap_state_watch(self, a: dict):
         seconds = a.get("seconds")
-        seconds = self.WATCH if seconds is None else max(0.0, min(float(seconds), self.WATCH_MOST))
+        most = OLD_LEASE if self.old_watch else self.WATCH_MOST
+        seconds = self.WATCH if seconds is None else max(0.0, min(float(seconds), most))
         mine = self.leases.setdefault(a.get("who") or "", {})
         for prefix in a.get("prefixes") or ():
             if seconds > 0:
                 mine[prefix] = self.clock.now() + seconds
             else:
                 mine.pop(prefix, None)
-        return {"seq": self.seq, "epoch": self.epoch}
+        if self.old_watch:
+            return {"seq": self.seq, "epoch": self.epoch}
+        return {"seq": self.seq, "epoch": self.epoch, "seconds": seconds}
 
     def _seconds(self, a: dict) -> float:
         timeout = a.get("timeout")

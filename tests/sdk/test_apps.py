@@ -68,6 +68,38 @@ class Heartbeat(Base):
         self.assertEqual(self.beats(s, 100), [0, 30, 60, 90])
         self.assertEqual([p for p, *_ in self.fake.requests if p == "/api/status"], [])    # nothing to ask
 
+    def test_a_run_the_game_carries_beats_not_while_standing_by(self):
+        """an app a local program drives, WuxianKit and WoWBridge 0.10.3 on: the game keeps the run alive itself, so
+        while the link stands by no heartbeat goes at all (each would open a session); online it beats as before"""
+        self.fake.link_state, self.fake.driver, self.fake.versions = "standby", "local", ("0.10.3", "0.10.4")
+        s = self.stream()
+        t0 = self.fake.call_times("kit.app.status")[0]
+        s.get(1300)
+        self.assertEqual([round(t - t0) for t in self.fake.call_times("kit.app.status")], [0])
+        self.fake.link_state = "online"
+        s.get(250)
+        self.assertEqual(len(self.fake.calls("kit.app.status")), 2)
+
+    def test_not_carried_beats_as_before(self):
+        for driver, versions in (("local", ("0.10.2", "0.10.4")), ("local", ("0.10.3", "0.10.2")),
+                                 ("local", None), (None, ("0.10.3", "0.10.3"))):
+            with self.subTest(driver=driver, versions=versions):
+                self.setUp()
+                self.fake.link_state, self.fake.driver, self.fake.versions = "standby", driver, versions
+                s = self.stream()
+                self.assertEqual(self.beats(s, 850), [0, 400, 800])
+
+    def test_carried(self):
+        st = {"link": {"state": "standby", "addon_version": "0.10.3"}, "kit": {"version": "0.10.4-dev"}}
+        self.assertTrue(wk.carried(st, {"driver": "local"}))
+        self.assertTrue(wk.carried(st, {"by": "local"}))
+        self.assertFalse(wk.carried(st, {"driver": "agent"}))
+        self.assertFalse(wk.carried({"link": {"addon_version": "0.9.9"}, "kit": {"version": "0.10.4"}},
+                                    {"driver": "local"}))
+        self.assertFalse(wk.carried({"link": {}}, {"driver": "local"}))
+        self.assertEqual(wk.version_of("0.10.12"), (0, 10, 12))
+        self.assertIsNone(wk.version_of("dev"))
+
     def test_a_daemon_without_status_beats_as_before(self):
         self.fake.link_state = None                      # 404
         self.assertIsNone(self.kit.link_state())

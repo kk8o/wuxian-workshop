@@ -91,11 +91,18 @@ class AsTheGameAnswers(unittest.TestCase):
 
     def test_watch(self):
         game = self.game
-        self.assertEqual(game.call("lab.state.watch", {"prefixes": ["sm", "ui"], "who": "me"}), {"seq": 0, "epoch": 1})
-        game.call("lab.state.watch", {"prefixes": ["sm"], "seconds": 9000})
-        self.assertEqual(game.leases, {"me": {"sm": 120.0, "ui": 120.0}, "": {"sm": 600.0}})
+        self.assertEqual(game.call("lab.state.watch", {"prefixes": ["sm", "ui"], "who": "me"}),
+                         {"seq": 0, "epoch": 1, "seconds": 120.0})                  # seconds: what it gave
+        self.assertEqual(game.call("lab.state.watch", {"prefixes": ["sm"], "seconds": 90000})["seconds"], 43200.0)
+        self.assertEqual(game.leases, {"me": {"sm": 120.0, "ui": 120.0}, "": {"sm": 43200.0}})
         game.call("lab.state.watch", {"prefixes": ["sm"], "seconds": 0})            # the shared one given back
         self.assertEqual(game.leases, {"me": {"sm": 120.0, "ui": 120.0}, "": {}})   # mine is still mine
+
+    def test_an_older_wuxiankits_watch(self):
+        """600 s at most, and its answer says no seconds"""
+        game = lab.FakeGame(old_watch=True)
+        self.assertEqual(game.call("lab.state.watch", {"prefixes": ["sm"], "seconds": 43200}), {"seq": 0, "epoch": 1})
+        self.assertEqual(game.leases, {"": {"sm": 600.0}})
 
     def test_an_extensions_entries_count_as_the_game_merges_them(self):
         ext = wk.Extension("mail")
