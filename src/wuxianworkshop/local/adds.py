@@ -114,7 +114,7 @@ def roster(host):
                     item[key] = m[key]
             if m.get("adds"):
                 item["adds"] = sorted(m["adds"])
-            if m.get("lab"):                  # its lab modules: the game's 实验室 page lists it among their users
+            if m.get("lab"):                  # its lab modules: /wk, the page 实验室, lists it among their users
                 item["lab"] = dict(m["lab"])
             options = roster_options(e)
             if options:

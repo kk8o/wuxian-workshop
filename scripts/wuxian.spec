@@ -43,6 +43,8 @@ if sdk.is_file():
 sdk_lab = sdk.with_name("wuxiankit_lab.py")                  # wuxiankit.lab (the state layer's preview): next to it
 if sdk_lab.is_file():
     datas.append((str(sdk_lab), "sdk"))
+else:
+    print(f"WARNING: {sdk_lab} is missing and will not be in the build; `from wuxiankit import lab` cannot work without it")
 
 a = Analysis(
     [str(ROOT / "scripts" / "wuxian_entry.py")],          # imports wuxianworkshop.cli.main (relative imports: not runnable as a script)

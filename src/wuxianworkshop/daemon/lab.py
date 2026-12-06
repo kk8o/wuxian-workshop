@@ -1,6 +1,6 @@
 """The lab of the game's WuxianKit (a preview): its modules, read for the App's 设置 page and for the rows of the local
 extensions that declare one (Service.labside). A lab module (state, sm) is off until the player switches it on in the
-game (/wk, its settings); WuxianKit has no capability that flips a switch, and nothing in this program tries to: the
+game (/wk, the page 实验室); WuxianKit has no capability that flips a switch, and nothing in this program tries to: the
 only thing asked of the game here is its read kit.lab.list, and only where the manifest known lists that capability
 (a WuxianKit without a lab is never asked).
 
