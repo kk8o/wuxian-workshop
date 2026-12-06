@@ -96,13 +96,22 @@ def atomic_write(path, data):
     os.replace(tmp, path)
 
 
+STILL_ACTIVE = 259
+
+
 def process_start(pid):
-    """process creation time as Unix seconds, or None"""
+    """the creation time of a running process as Unix seconds, or None: none with this pid, or one that has exited. A
+    process that has exited can still be opened, and tells its times, while any program holds a handle to it (12-06: the
+    game exited at 23:25, a handle another program kept made it look alive, and the mailbox of the next game process
+    was not emptied: it read the last one's stamp and kept its pool)"""
     k32 = ctypes.windll.kernel32
-    h = k32.OpenProcess(0x1000, False, pid)
+    h = k32.OpenProcess(0x1000, False, pid)            # PROCESS_QUERY_LIMITED_INFORMATION
     if not h:
         return None
     try:
+        code = wt.DWORD()
+        if not k32.GetExitCodeProcess(h, ctypes.byref(code)) or code.value != STILL_ACTIVE:
+            return None
         c, e, kt, ut = wt.FILETIME(), wt.FILETIME(), wt.FILETIME(), wt.FILETIME()
         if not k32.GetProcessTimes(h, ctypes.byref(c), ctypes.byref(e), ctypes.byref(kt), ctypes.byref(ut)):
             return None

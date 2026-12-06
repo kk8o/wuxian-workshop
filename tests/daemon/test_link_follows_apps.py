@@ -387,6 +387,35 @@ class LoopSaysTheGameIsGone(unittest.TestCase):
         finally:
             case.doCleanups()
 
+    def test_a_new_window_whose_last_process_exited_unseen(self):
+        """the window of the next game came in the round after the last one's went (or no round saw none): the last
+        process has exited, so the mailbox is emptied and proc.ttf says "?" before the new one is taken on; its addon,
+        which reads "?", starts at slot 1 with the whole pool"""
+        import time
+        from tests.daemon.test_standby_daemon import Loop
+        from wuxianworkshop.core import mailbox as MB
+        from wuxianworkshop.daemon import companion as C
+        from wuxianworkshop.transport.capture import Window
+        case = Loop("test_the_hello_says_the_place")
+        case.setUp()
+        try:
+            started = {os.getpid(): time.time() - 3600}
+            with mock.patch.object(C, "process_start", lambda pid: started.get(pid)):
+                case.make()
+                case.rounds(3)
+                MB.write_slot(case.addons, 5, 1, 0, [(MB.TEXT, b"for the last process")])
+                del started[os.getpid()]                                      # it exited
+                started[4242] = time.time() - 30                              # the next one, seen 30 s late
+                case.win = Window(hwnd=2, pid=4242, exe="", title="魔兽世界", x=0, y=0, w=case.win.w, h=case.win.h,
+                                  dpi=96, minimized=False)
+                case.rounds(1)
+            self.assertTrue(any(n.startswith("the game has exited") for n in case.notes), case.notes)
+            self.assertEqual(MB.read_proc(case.addons), "?")
+            self.assertIsNone(MB.read_slot(case.addons, 5))
+            self.assertEqual(case.loop.pid[0], 4242)
+        finally:
+            case.doCleanups()
+
 
 if __name__ == "__main__":
     unittest.main()
