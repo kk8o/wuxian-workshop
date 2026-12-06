@@ -69,7 +69,7 @@ hands it the wakes (Extension.app); ext.report(...) tells the game how a piece o
 
 A local extension hears the game while its process runs with @ext.on(entry, ...): an addon's events (bus:<topic>), the
 game's sources (game:combat.start, chat:guild, route:step) and the sources of extensions on this computer come to the
-function as they happen, without polling the game (each call into the game takes one of its 4,096 mailbox slots):
+function as they happen, without polling the game (each call into the game takes one of its mailbox slots: 16,384 a game process, 4,096 with an older WoWBridge):
 
     @ext.on("bus:mail.arrived")
     def arrived(item):                                 # {source, kind, topic?, data, time, ...}
