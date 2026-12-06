@@ -1153,7 +1153,9 @@ const EN = {
   '文件数': 'Files',
   '大小': 'Size',
   '实验室': 'Lab',
-  '预览模块在游戏的 /wk 设置中开关，此处只读': 'Preview modules are switched in the game (/wk, Settings); read-only here',
+  '实验室模块只能在游戏 /wk 的「实验室」页开关，此处只读': 'Lab modules are switched only in the game (/wk, the Lab page); read-only here',
+  '第 {v} 版': 'v{v}',
+  '「{name}」': '{name}',
   '重载后关闭': 'Off after reload',
   '已开启': 'On',
   '未开启': 'Off',
@@ -1170,10 +1172,10 @@ const EN = {
   '毕业': 'Graduated',
   '撤回': 'Withdrawn',
   '实验室模块': 'Lab modules',
-  '预览，在游戏中开启': 'preview, switched on in the game',
-  '需要实验室模块 {names}，请在游戏的 /wk 设置中开启': 'Needs the lab module {names}: switch it on in the game (/wk, Settings)',
-  '需要实验室模块 {name} 以上，当前版本 {has}': 'Needs the lab module {name} or newer; the game has version {has}',
-  '需要实验室模块 {name}，游戏中的扩展框架没有此模块': 'Needs the lab module {name}, which the WuxianKit in the game does not have',
+  '在游戏 /wk 的「实验室」页开启': 'switch it on in the game (/wk, the Lab page)',
+  '需要实验室模块{names}，在游戏 /wk 的「实验室」页开启': 'Needs the lab module {names}: switch it on in the game (/wk, the Lab page)',
+  '需要实验室模块{name}第 {needs} 版（当前第 {has} 版）': 'Needs the lab module {name} v{needs}; the game has v{has}',
+  '需要实验室模块{name}（游戏中的扩展框架没有）': 'Needs the lab module {name}, which the WuxianKit in the game does not have',
 };
 
 /** the language a setting stands for: 'auto' follows the system (the window's language), else zh-CN or en */

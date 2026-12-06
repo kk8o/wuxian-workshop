@@ -115,6 +115,19 @@ def brief_error(message):
     return message if not rest or POSITION.search(first) else first
 
 
+def lab_off(manifest, name):
+    """the lab_off refusal of a tool of a lab module's capability (wk_lab_<module>_..., lab.<module>.*) while the
+    game's WuxianKit has that module switched off (the manifest's lab rows, as kit.lab.list), else None"""
+    for row in (manifest or {}).get("lab") or []:
+        mid = row.get("id") if isinstance(row, dict) else None
+        if isinstance(mid, str) and name.startswith(f"{PREFIX}lab_{mid}_") and not row.get("on"):
+            title = row.get("title") or mid
+            return (f"lab_off: {name} is a capability of the lab module {mid} ({title}), which is off in the game: only "
+                    "the player switches it on (/wk, the page 实验室). Tell them; do not retry until kit.changed says "
+                    "it changed.")
+    return None
+
+
 async def auto_of(backend):
     """whether 无限工坊 allows local extensions by itself, as the daemon's status says the player's setting
     (daemon.extension_approval): True for "auto", False for "ask", None when it cannot be read (callers then treat it
@@ -744,6 +757,9 @@ class KitTools:
             later = newer(self.manifest)
             if not later and name in self.broken:          # declared, and no tool: a name is one row's or nobody's
                 raise ToolError(f"{name} is no tool: {self.broken[name]}. wk_docs lists what is not listed and why.")
+            off = None if later else lab_off(self.manifest, name)
+            if off:
+                raise ToolError(off)
             raise ToolError(update_note(later) if later else
                             f"{name} is not available now: its extension may be off, or the game is away. Call wk_docs "
                             "to see the extensions that are on, and status to check the link.")

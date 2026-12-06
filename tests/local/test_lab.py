@@ -84,7 +84,7 @@ class Rules(unittest.TestCase):
         said = [V.lab_unmet_text(u) for u in V.lab_unmet({"state": 3, "sm": 1, "gone": 1}, GAME)]
         self.assertEqual(said[0], "needs the lab module gone 1, which the game's WuxianKit does not have")
         self.assertEqual(said[1], "needs the lab module sm 1, which is off: only the player switches a lab module on, "
-                                  "in the game (/wk, its settings, 实验室)")
+                                  "in the game (/wk, the page 实验室)")
         self.assertEqual(said[2], "needs the lab module state 3; the game's WuxianKit has version 2 of it")
 
 

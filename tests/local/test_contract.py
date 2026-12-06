@@ -821,7 +821,7 @@ class Lab(Folder):
         found = self.found(m, kit=table, online=True, lab=LAB_GAME)      # known: off, and the declaration says so too
         self.assertEqual([p["where"] for p in found], ["wuxian-extension.json: lab.sm", "main.py:3: lab.sm.list"], found)
         self.assertEqual(found[0]["message"], "mini needs the lab module sm 1, which is off: only the player switches "
-                                              "a lab module on, in the game (/wk, its settings, 实验室) (the game's "
+                                              "a lab module on, in the game (/wk, the page 实验室) (the game's "
                                               "WuxianKit as it was last read)")
         self.assertIn("the lab module sm is off: the call", found[1]["message"])
         on = [dict(LAB_GAME[0]), dict(LAB_GAME[1], on=True)]

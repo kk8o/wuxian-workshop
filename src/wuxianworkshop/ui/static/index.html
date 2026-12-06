@@ -1908,7 +1908,7 @@
           <div class="panel" id="settings-lab">
             <div class="panel-head">实验室<div class="spacer"></div><span class="muted small" x-show="labNote" x-text="labNote"></span>
               <button class="btn tiny" type="button" :disabled="lab.busy" @click="loadLab(true)" x-text="lab.busy ? t('读取中…') : t('刷新')"></button></div>
-            <p class="muted small panel-note">预览模块在游戏的 /wk 设置中开关，此处只读</p>
+            <p class="muted small panel-note">实验室模块只能在游戏 /wk 的「实验室」页开关，此处只读</p>
             <p class="muted small pad" x-show="labEmpty" x-text="labEmpty"></p>
             <div class="lab-list" x-show="labRows.length">
               <template x-for="m in labRows" :key="m.id">

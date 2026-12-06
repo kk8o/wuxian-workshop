@@ -505,7 +505,7 @@ is too old for the floor, shows `blocked` in `versions`, but the workshop still 
 ### `lab` (preview)
 
 WuxianKit's lab (实验室) holds preview modules: interfaces tried out before they become part of WuxianKit proper. A
-module is off until the player switches it on in the game (`/wk`, its settings, 实验室). Nothing else can switch
+module is off until the player switches it on in the game (`/wk`, the page 实验室). Nothing else can switch
 one: not 无限工坊, not an agent, not an extension. The first two are `state` (the state tree) and `sm` (state
 machines; it needs `state`). While a module is a preview its capabilities are `lab.<module>.<name>` (`lab.state.get`,
 `lab.sm.list`), and `state` also brings the hear source `state:<path prefix>`. This is a preview: a module's names

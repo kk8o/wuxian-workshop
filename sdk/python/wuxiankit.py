@@ -1709,7 +1709,7 @@ def lab_unmet_text(u):
         return f"{name}, which the game's WuxianKit does not have"
     if u.get("why") == "old":
         return f"{name}; the game's WuxianKit has version {u.get('has')} of it"
-    return f"{name}, which is off: only the player switches a lab module on, in the game (/wk, its settings, 实验室)"
+    return f"{name}, which is off: only the player switches a lab module on, in the game (/wk, the page 实验室)"
 # ---- shared: end -----------------------------------------------------------------------------------------------------
 
 

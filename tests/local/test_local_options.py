@@ -51,6 +51,13 @@ class LocalOptions(unittest.TestCase):
     def roster(self, eid="fx"):
         return next(item for item in self.host.roster() if item["id"] == eid)
 
+    def test_the_roster_gives_the_lab_modules(self):
+        """its manifest's lab (the game's 实验室 page lists it among a module's users); none: no field"""
+        self.add("labbed", lab={"state": 1, "sm": 1})
+        self.add("bare", described=None)
+        self.assertEqual(self.roster("labbed")["lab"], {"state": 1, "sm": 1})
+        self.assertNotIn("lab", self.roster("bare"))
+
     def test_the_roster_gives_the_options(self):
         self.add()
         self.add("bare", described=None)                         # not described yet: no options

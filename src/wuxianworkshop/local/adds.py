@@ -92,11 +92,12 @@ def declaration(app, eid, title):
 def roster(host):
     """what the game's WuxianKit is told of the extensions added to this computer (kit.local.set; its /wk window lists
     them beside the game's own): [{id, title, version?, author?, notes?, where, on, running, addons, adds?,
-    options?}] of those with a local part (where "local" or "both": one in the game only is the game's own to show),
+    options?, lab?}] of those with a local part (where "local" or "both": one in the game only is the game's own to show),
     in the registry's order. on: enabled and adding what it adds (as enabled_manifests() takes it); running: its
     process runs now (Host.is_running); addons: the folders of the game addons it brings ([]: none), by which
     WuxianKit knows the game extensions that belong to it (those such an addon registers; and the one of its own id);
-    adds: the apps it adds to; options: roster_options(), left out when it has none. One whose manifest
+    adds: the apps it adds to; options: roster_options(), left out when it has none; lab: the manifest's lab modules
+    ({id: lowest version}, left out when none; a WuxianKit before 0.10.4 leaves the field alone). One whose manifest
     does not pass is left out. Read anew each time (an extension that is off counts too, and the table keeps only
     those that are on). At most the rules' local.max, the first ones"""
     out = []
@@ -113,6 +114,8 @@ def roster(host):
                     item[key] = m[key]
             if m.get("adds"):
                 item["adds"] = sorted(m["adds"])
+            if m.get("lab"):                  # its lab modules: the game's 实验室 page lists it among their users
+                item["lab"] = dict(m["lab"])
             options = roster_options(e)
             if options:
                 item["options"] = options

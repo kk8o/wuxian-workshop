@@ -58,7 +58,7 @@ UNKNOWN = object()                 # a value the source does not give as a liter
 OFFLINE = ("the game is not online", "start the game (in the world), then run extension_check again")
 NO_TABLE = ("the game's WuxianKit table is not known yet", "run extension_check again in a minute")
 NOT_DESCRIBED = ("this extension did not describe itself (its start failed)", "fix its start first")
-LAB_SWITCH = "only the player switches a lab module on, in the game (/wk, its settings, 实验室)"
+LAB_SWITCH = "only the player switches a lab module on, in the game (/wk, the page 实验室)"
 
 
 # --- what is known ---------------------------------------------------------------------------------------------------

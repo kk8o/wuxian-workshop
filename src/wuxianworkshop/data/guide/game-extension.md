@@ -103,7 +103,7 @@ the day (`## X-Wuxian-Requires: WuxianKit 0.10.0`): what the extension is made f
 
 Preview: a lab module of WuxianKit the addon uses (`state`, `sm`) goes in the `.toc` too: `## X-Wuxian-Lab: state 1,
 sm 1` (comma separated `<module> <lowest version>`). A lab module is off until the player switches it on in the game
-(`/wk`, its settings, 实验室); nothing else can. WuxianKit loads the addon all the same, and `WuxianKit:Lab("state")`
+(`/wk`, the page 实验室); nothing else can. WuxianKit loads the addon all the same, and `WuxianKit:Lab("state")`
 answers `nil` while the module is off, so the code handles `nil`. `extension_check` warns when the Lua calls
 `WuxianKit:Lab("<module>")` without the line, and when a declared module is off in the game. A program on this
 computer declares the same in its manifest's `lab` (`extension_guide`, the section `lab` (preview)).

@@ -106,13 +106,13 @@ class Panel(unittest.TestCase):
     def test_the_modules_as_listed(self):
         rows = self.out["listed"]["rows"]
         self.assertEqual(rows, [
-            {"id": "state", "title": "状态树", "why": "为什么", "meta": "试验 · 版本 1", "cls": "ok", "text": "已开启"},
-            {"id": "sm", "title": "状态机", "why": "为什么", "meta": "试验 · 版本 1", "cls": "off", "text": "未开启"},
-            {"id": "going", "title": "", "why": "为什么", "meta": "候选 · 版本 3", "cls": "warn", "text": "重载后关闭"}])
+            {"id": "state", "title": "状态树", "why": "为什么", "meta": "试验 · 第 1 版", "cls": "ok", "text": "已开启"},
+            {"id": "sm", "title": "状态机", "why": "为什么", "meta": "试验 · 第 1 版", "cls": "off", "text": "未开启"},
+            {"id": "going", "title": "", "why": "为什么", "meta": "候选 · 第 3 版", "cls": "warn", "text": "重载后关闭"}])
         self.assertEqual((self.out["listed"]["empty"], self.out["listed"]["note"]), ("", ""))
         english = self.out["english"]["rows"]
         self.assertEqual([(m["meta"], m["text"]) for m in english],
-                         [("Trial · version 1", "On"), ("Trial · version 1", "Off"), ("Candidate · version 3", "Off after reload")])
+                         [("Trial · v1", "On"), ("Trial · v1", "Off"), ("Candidate · v3", "Off after reload")])
 
     def test_standing_by_and_refresh(self):
         self.assertEqual(self.out["cached"], {"note": "链路待命，显示上次读取的结果", "calls": [["/api/lab", "GET"]]})
@@ -132,7 +132,7 @@ class Panel(unittest.TestCase):
 
     def test_the_page_has_nothing_that_changes_a_switch(self):
         """the component's lab members are the reader and what it shows; every request of it was a GET of /api/lab"""
-        self.assertEqual(self.out["methods"], ["lab", "labEmpty", "labNote", "labRows", "loadLab", "lxLab"])
+        self.assertEqual(self.out["methods"], ["lab", "labEmpty", "labName", "labNote", "labRows", "loadLab", "lxLab"])
         js = (STATIC_DIR / "app.js").read_text(encoding="utf-8")
         self.assertEqual(js.count("api('/api/lab'"), 1)
         self.assertIn("await this.api('/api/lab' + (refresh ? '?refresh=1' : ''));", js)    # no body: a GET
@@ -140,17 +140,18 @@ class Panel(unittest.TestCase):
     def test_an_extension_says_what_it_lacks(self):
         lx = self.out["lx"]
         self.assertEqual(lx["none"], ["", "", ""])
-        self.assertEqual(lx["off"], "需要实验室模块 sm 1，请在游戏的 /wk 设置中开启")
-        self.assertEqual(lx["two"], "需要实验室模块 sm 1、state 1，请在游戏的 /wk 设置中开启")
-        self.assertEqual(lx["old"], "需要实验室模块 state 2 以上，当前版本 1")
-        self.assertEqual(lx["absent"], "需要实验室模块 plan 1，游戏中的扩展框架没有此模块")
-        self.assertEqual(lx["mixed"], "需要实验室模块 sm 1，请在游戏的 /wk 设置中开启；需要实验室模块 plan 1，游戏中的扩展框架没有此模块")
-        self.assertEqual(self.out["lxEnglish"], "Needs the lab module sm 1: switch it on in the game (/wk, Settings)")
+        # a module by its title as the lab last read it (state: 状态树), else by its id
+        self.assertEqual(lx["off"], "需要实验室模块「sm」，在游戏 /wk 的「实验室」页开启")
+        self.assertEqual(lx["two"], "需要实验室模块「sm」、「状态树」，在游戏 /wk 的「实验室」页开启")
+        self.assertEqual(lx["old"], "需要实验室模块「状态树」第 2 版（当前第 1 版）")
+        self.assertEqual(lx["absent"], "需要实验室模块「plan」（游戏中的扩展框架没有）")
+        self.assertEqual(lx["mixed"], "需要实验室模块「sm」，在游戏 /wk 的「实验室」页开启；需要实验室模块「plan」（游戏中的扩展框架没有）")
+        self.assertEqual(self.out["lxEnglish"], "Needs the lab module sm: switch it on in the game (/wk, the Lab page)")
 
     def test_a_summary_lists_them(self):
         s = self.out["sum"]
         self.assertEqual((s["none"], s["older"]), ([], []))
-        self.assertEqual(s["both"], [{"id": "lab", "k": "实验室模块", "v": "sm 2、state 1、plan 1 · 预览，在游戏中开启"}])
+        self.assertEqual(s["both"], [{"id": "lab", "k": "实验室模块", "v": "「sm」、「状态树」、「plan」 · 在游戏 /wk 的「实验室」页开启"}])
 
 
 class Page(unittest.TestCase):
@@ -162,7 +163,7 @@ class Page(unittest.TestCase):
 
     def test_the_panel(self):
         self.assertIn('<div class="panel-head">实验室<div class="spacer"></div>', self.panel)
-        self.assertIn('<p class="muted small panel-note">预览模块在游戏的 /wk 设置中开关，此处只读</p>', self.panel)
+        self.assertIn('<p class="muted small panel-note">实验室模块只能在游戏 /wk 的「实验室」页开关，此处只读</p>', self.panel)
         self.assertIn('<p class="muted small pad" x-show="labEmpty" x-text="labEmpty"></p>', self.panel)
         self.assertIn('<template x-for="m in labRows" :key="m.id">', self.panel)
         self.assertIn('<span class="pill" :class="m.cls" x-text="m.text"></span>', self.panel)

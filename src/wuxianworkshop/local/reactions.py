@@ -213,7 +213,7 @@ def entry_refused(entry, catalog):
     if source not in catalog:
         if source == V.STATE_SOURCE:
             return (f"{entry}: the game has no source state now: it is the lab module state's (a preview), which "
-                    f"only the player switches on, in the game (/wk, its settings, 实验室)")
+                    f"only the player switches on, in the game (/wk, the page 实验室)")
         return (f"{entry}: no source {source} in the game (WuxianKit has {', '.join(sorted(catalog))}) nor an "
                 f"extension {source} on this computer")
     if source == V.STATE_SOURCE:                 # a path of the state tree: no list of values says which there are

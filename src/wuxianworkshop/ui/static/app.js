@@ -339,7 +339,7 @@ function appState() {
                                                // busy: 'list' (the catalog is read) or the package's id that doing
                                                // (install | remove) is done to
     access: { data: null, busy: false, error: '' },   // 扩展: WuxianKit's extensions and wk_ tools, the agents using them
-    lab: { data: null, busy: false, error: '' },      // 设置 · 实验室 (/api/lab): WuxianKit's lab modules, read only
+    lab: { data: null, busy: false, error: '', asked: false },      // 设置 · 实验室 (/api/lab): WuxianKit's lab modules, read only
     xp: { sel: 'kit', tab: 'info' },          // 扩展: the row the detail shows (see xpSel), and its tab
     showToken: false,
     CALL_FILTERS, BROWSE_TABS,
@@ -1096,7 +1096,7 @@ function appState() {
       const d = this.lab.data;                 // WuxianKit's word (试验 / 候选 / 毕业 / 撤回), translated where EN has it
       return ((d && Array.isArray(d.modules) && d.modules) || []).filter((m) => m && m.id).map((m) => ({
         id: m.id, title: m.title || '', why: m.why || '',
-        meta: [m.status ? t(m.status) : '', m.version ? t('版本 {v}', { v: m.version }) : ''].filter(Boolean).join(' · '),
+        meta: [m.status ? t(m.status) : '', m.version ? t('第 {v} 版', { v: m.version }) : ''].filter(Boolean).join(' · '),
         cls: m.pending_off ? 'warn' : m.on ? 'ok' : 'off',
         text: m.pending_off ? t('重载后关闭') : m.on ? t('已开启') : t('未开启'),
       }));
@@ -2010,9 +2010,9 @@ function appState() {
       const labs = [];                         // the lab modules it uses: the manifest's and each game addon's .toc
       for (const lab of [s.lab].concat(list(s.game).map((g) => g && g.lab))) {
         if (!lab || typeof lab !== 'object') continue;
-        for (const k of Object.keys(lab).sort()) if (!labs.includes(k + ' ' + lab[k])) labs.push(k + ' ' + lab[k]);
+        for (const k of Object.keys(lab).sort()) if (!labs.includes(this.labName(k))) labs.push(this.labName(k));
       }
-      if (labs.length) put('lab', t('实验室模块'), [labs.join(sep), t('预览，在游戏中开启')]);
+      if (labs.length) put('lab', t('实验室模块'), [labs.join(sep), t('在游戏 /wk 的「实验室」页开启')]);
       const swaps = brief ? list(s.replaces).filter((x) => typeof x === 'object' && x.folder) : [];   // what the yes replaces
       if (swaps.length) put('replaces', t('替换游戏插件'), [swaps.map((x) => this.lxThere(x)).join(sep), t('批准后替换，原版本存入历史')]);
       const l = s.local;
@@ -2385,14 +2385,22 @@ function appState() {
           : u.what === 'kit' ? t('需要扩展框架 {v} 以上', { v: u.needs }) : '';
       }).filter(Boolean).join(t('；'));
     },
+    labName(id) {                              // a lab module as the player reads it: its title in 「」 (the game's 实验室 page
+      const d = this.lab.data;                 // says the same), the id while the lab was not read
+      const m = ((d && Array.isArray(d.modules) && d.modules) || []).find((x) => x && x.id === id);
+      if (!d && !this.lab.busy && !this.lab.asked) { this.lab.asked = true; this.loadLab(false); }   // (once: kept, no session)
+      return t('「{name}」', { name: (m && m.title) || id });
+    },
     lxLab(r) {                                 // the lab modules it uses that the game does not give now (lab_unmet), as one
       const un = ((r && r.lab_unmet) || []).filter((u) => u && u.id);   // line ('' when none, or the game's are not known)
-      const name = (u) => u.id + ' ' + u.needs, parts = [];
+      const parts = [];
       const off = un.filter((u) => u.why === 'off');
-      if (off.length) parts.push(t('需要实验室模块 {names}，请在游戏的 /wk 设置中开启', { names: off.map(name).join(t('、')) }));
+      if (off.length) parts.push(t('需要实验室模块{names}，在游戏 /wk 的「实验室」页开启',
+        { names: off.map((u) => this.labName(u.id)).join(t('、')) }));
       for (const u of un) {
-        if (u.why === 'old') parts.push(t('需要实验室模块 {name} 以上，当前版本 {has}', { name: name(u), has: u.has }));
-        else if (u.why === 'absent') parts.push(t('需要实验室模块 {name}，游戏中的扩展框架没有此模块', { name: name(u) }));
+        if (u.why === 'old') parts.push(t('需要实验室模块{name}第 {needs} 版（当前第 {has} 版）',
+          { name: this.labName(u.id), needs: u.needs, has: u.has }));
+        else if (u.why === 'absent') parts.push(t('需要实验室模块{name}（游戏中的扩展框架没有）', { name: this.labName(u.id) }));
       }
       return parts.join(t('；'));
     },
