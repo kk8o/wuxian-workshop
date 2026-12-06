@@ -109,7 +109,7 @@ class Judge(unittest.TestCase):
                  installed="0.2.0", latest="0.2.0", needs={"WuxianKit": "0.7.1"},
                  unmet=[dict(name="WuxianKit", needs="0.7.1", has="0.7.0")], state="blocked", action="update",
                  via="wuxiankit"),
-            dict(id="mcp", kind="agent", title="Agent 连接", state="pending", action="restart_agent")])
+            dict(id="mcp", kind="agent", title="Agent 连接", procs=[], fix="restart", state="pending", action="restart_agent")])
         # every item that is not fine says its own sentence (I-B); next's is the one of its item
         texts = {i["id"]: i["text"] for i in report["items"]}
         self.assertEqual(texts["workshop"], "无限工坊 0.10.1 is available (this is 0.10.0): update 无限工坊")

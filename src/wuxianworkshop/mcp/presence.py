@@ -10,8 +10,13 @@ place (Service.agent_access).
 Presence also keeps what each MCP session registered itself: the ids of the local extensions it made or added
 (new_extension, extension_add). An agent may set the options of those and of no others (server.extension_set). A session
 is the stdio process; over HTTP a handshake-era connection, or on the 2026-07-28 wire (no connection outlives a request)
-the client's name and version: two clients of one name and version share theirs there."""
+the client's name and version: two clients of one name and version share theirs there.
+
+Under a front (mcp/front.py) a stdio session outlives its worker process: carry(path) keeps the session's record and what
+it registered in a file of the front's, which the next worker reads back."""
 import contextvars
+import json
+import os
 import threading
 import time
 import weakref
@@ -52,6 +57,41 @@ class Presence:
         self.own = set()                               # single: what the one session registered
         self.by_connection = weakref.WeakKeyDictionary()                   # HTTP, the handshake era: connection -> set
         self.by_client = {}                            # HTTP, the 2026-07-28 wire: (name, version) -> set, while listed
+        self.carried = None                            # single, under a front: the file the session's state is kept in
+
+    def carry(self, path):
+        """(single) the session's record and what it registered are kept in `path` from now on, and taken over from it:
+        a worker before this one wrote it"""
+        self.carried = path
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            return
+        if not isinstance(data, dict):
+            return
+        with self.lock:
+            self.own.update(e for e in data.get("own") or [] if isinstance(e, str))
+            record = data.get("record")
+            if isinstance(record, dict) and isinstance(record.get("first"), (int, float)):
+                keep = {k: record.get(k) for k in ("client", "first", "calls", "listed", "tools", "revision", "protocol",
+                                                   "last")}
+                keep["calls"] = keep["calls"] if isinstance(keep["calls"], int) else 0
+                self.records["process"] = keep
+
+    def keep(self):
+        """(carry) writes the session's state for the next worker"""
+        if self.carried is None:
+            return
+        with self.lock:
+            data = dict(own=sorted(self.own), record=self.records.get("process"))
+        tmp = f"{self.carried}.tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f)
+            os.replace(tmp, self.carried)
+        except (OSError, TypeError, ValueError):
+            pass
 
     async def __call__(self, ctx, call_next):
         if ctx.request_id is None:                     # a notification: no envelope says who sent it
@@ -88,6 +128,7 @@ class Presence:
         mine = self.mine()
         if mine is not None and isinstance(eid, str):
             mine.add(eid)
+            self.keep()
 
     def removed(self, eid):
         """the local extension `eid` is off the registry: no session's any more (another of that id is not theirs)"""
@@ -95,6 +136,7 @@ class Presence:
             sets = [self.own, *self.by_client.values(), *self.by_connection.values()]
         for mine in sets:
             mine.discard(eid)
+        self.keep()
 
     def registers(self, eid):
         """whether this request's session registered the local extension `eid` itself"""
@@ -124,6 +166,8 @@ class Presence:
             with self.lock:
                 record["tools"] = (record["tools"] or 0) + given if more else given
                 record["revision"], record["listed"] = manifest.get("revision"), time.time()
+        if self.single and ctx.method in ("tools/list", "tools/call", "initialize"):
+            self.keep()
         return result
 
     def counts(self, name):

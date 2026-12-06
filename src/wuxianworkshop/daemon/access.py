@@ -13,6 +13,30 @@ from .. import compat, extensions
 from .api import ApiError
 
 
+NEEDS = ("stale", "failed", "elsewhere")      # the states of a stdio MCP server that the player has to see to
+
+
+def agent_state(record, version):
+    """what a stdio MCP server's report (mcp_report's record) says against this program's version: None (current),
+    renewing (under a front, the source changed: a new worker takes over by itself), failed (that new code does not
+    start), elsewhere (under a front, older code that did not change: the agent's entry starts another copy), stale
+    (no front, or a front too old, with older or changed code: the agent's session has to start it again)"""
+    from ..mcp import front as fronts                 # (the standard library only: no MCP package needed here)
+    order = compat.compare(record.get("version"), version)
+    older = order is not None and order < 0
+    changed = bool(record.get("source_changed"))
+    front = record.get("front") if isinstance(record.get("front"), dict) else None
+    if record.get("version") is None:
+        return "stale"
+    if not (older or changed):
+        return None
+    if front is None or not isinstance(front.get("version"), int) or front["version"] < fronts.FRONT:
+        return "stale"
+    if changed:
+        return "failed" if isinstance(front.get("failed"), dict) else "renewing"
+    return "elsewhere"
+
+
 class AgentAccess:
     MCP_GONE = 75                             # seconds without a report before a stdio server counts as gone (it reports every 20)
 
@@ -58,10 +82,30 @@ class AgentAccess:
                       source_changed=body.get("source_changed") is True,
                       agents=[self.report_agent(a) for a in agents or [] if isinstance(a, dict)][:20],
                       kit=None if kit is None else dict(tools=int(tools or 0), revision=self.word(kit.get("revision"))),
-                      seen=time.time())
+                      worker=self.number(body.get("worker")), where=self.report_where(body.get("where")),
+                      front=self.report_front(body.get("front")), seen=time.time())
+        kept = self.mcp_reports.get(record["pid"])
+        if kept is not None and kept.get("worker") != record["worker"] and (kept.get("started") or 0) > (record["started"] or 0):
+            return dict(ok=True, kit=self.kit_etag())       # a worker its front has replaced, reporting once more
         self.mcp_reports[record["pid"]] = record
         self.forget_silent()
         return dict(ok=True, kit=self.kit_etag())
+
+    def report_where(self, w):
+        """where a stdio MCP server's code comes from: {package, executable, pythonpath}, strings or None"""
+        if not isinstance(w, dict):
+            return None
+        return {k: self.word(w.get(k))[:400] if self.word(w.get(k)) else None for k in ("package", "executable", "pythonpath")}
+
+    def report_front(self, f):
+        """the front a stdio MCP server runs under: {version, started, swaps, failed: {at, error} or None}, or None"""
+        if not isinstance(f, dict) or not isinstance(f.get("version"), int) or isinstance(f.get("version"), bool):
+            return None
+        failed = f.get("failed") if isinstance(f.get("failed"), dict) else None
+        if failed is not None:
+            failed = dict(at=self.number(failed.get("at")), error=(self.word(failed.get("error")) or "")[:1500])
+        return dict(version=f["version"], started=self.number(f.get("started")), swaps=int(self.number(f.get("swaps")) or 0),
+                    failed=failed)
 
     def kit_etag(self):
         """the etag of the daemon's WuxianKit table now (mcp/kit_shared.py), for a stdio server's report: another one
@@ -98,24 +142,31 @@ class AgentAccess:
                 self.mcp_reports.pop(pid, None)
 
     def agents_seen(self):
-        """{seen, stale}: the agents of the MCP servers that serve them now, and how many of the stdio ones run older
-        code than this program (as access_row says stale)"""
+        """{seen, stale, procs}: the agents of the MCP servers that serve them now, how many stdio ones the player has to
+        see to (agent_state: stale, failed, elsewhere; renewing ones take new code by themselves), and those
+        [{pid, state, version, client, package, pythonpath, error}]"""
         stale = seen = 0
+        procs = []
         now = time.time()
         for record in list(self.mcp_reports.values()):
             if now - record.get("seen", now) > self.MCP_GONE:
                 continue
             seen += max(1, len(record.get("agents") or []))
-            older = compat.compare(record.get("version"), self.version)
-            if record.get("version") is None or (older is not None and older < 0) or record.get("source_changed"):
+            state = agent_state(record, self.version)
+            if state in NEEDS:
                 stale += 1
+                agent = next((a for a in record.get("agents") or [] if isinstance(a, dict) and a.get("client")), None)
+                w, f = record.get("where") or {}, record.get("front") or {}
+                procs.append(dict(pid=record.get("pid"), state=state, version=record.get("version"),
+                                  client=(agent or {}).get("client"), package=w.get("package"),
+                                  pythonpath=w.get("pythonpath"), error=(f.get("failed") or {}).get("error")))
         presence = getattr(self.mcp(), "presence", None)
         if presence is not None:
             try:
                 seen += len(presence.view())
             except Exception:
                 pass
-        return dict(seen=seen, stale=stale)
+        return dict(seen=seen, stale=stale, procs=procs[:5])
 
     def kit_views(self):
         """the views of the game's WuxianKit the daemon keeps: its own /mcp's (shared with the 扩展 page)"""
@@ -265,16 +316,16 @@ class AgentAccess:
         return dict(online=live is not None, apps=out)
 
     def access_row(self, kind, record, agent, kit):
-        """one agent of an MCP server (a Presence record; None: a server no agent has talked to yet), and its state: stale
-        (the server runs older code than this program: restart the agent's session), unlisted (it has not asked for the
+        """one agent of an MCP server (a Presence record; None: a server no agent has talked to yet), and its state: stale,
+        failed, elsewhere, renewing (agent_state: older or changed code), unlisted (it has not asked for the
         tools yet), no_kit (the tools it got have no wk_ ones though the game has WuxianKit), behind (they came from
         another manifest, or the game runs no WuxianKit any more: an agent that hears of list changes lists them again on
         its own, others need a restart), current. What it got is its last tool list"""
-        from ..mcp.server import version_key
         agent = agent or {}
         got = dict(tools=agent.get("tools"), revision=agent.get("revision")) if agent.get("listed") else None
-        if version_key(record.get("version")) < version_key(self.version) or record.get("source_changed"):
-            state = "stale"
+        renew = agent_state(record, self.version) if kind == "stdio" else None
+        if renew is not None:
+            state = renew
         elif got is None:
             state = "unlisted"
         elif kit is not None and not kit["newer"] and not got.get("tools"):
@@ -284,7 +335,10 @@ class AgentAccess:
         else:
             state = "current"
         client = agent.get("client") if isinstance(agent.get("client"), dict) else None
+        w, f = record.get("where") or {}, record.get("front") or {}
         return dict(kind=kind, pid=record.get("pid"), version=record.get("version"), started=record.get("started"),
+                    worker=record.get("worker"), package=w.get("package"), pythonpath=w.get("pythonpath"),
+                    front=bool(f), swaps=f.get("swaps") or 0, error=(f.get("failed") or {}).get("error"),
                     client=client, protocol=agent.get("protocol"), first=agent.get("first"), last=agent.get("last"),
                     calls=agent.get("calls") or 0, listed=agent.get("listed"), tools=(got or {}).get("tools"),
                     revision=(got or {}).get("revision"), state=state)

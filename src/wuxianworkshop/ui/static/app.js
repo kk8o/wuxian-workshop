@@ -762,7 +762,11 @@ function appState() {
       const it = n.it;
       if (n.sev === 'blocked') return this.versUnmetLine(it) || this.versOldLine(it) || t('版本不足');
       if (n.sev === 'pending') {
-        if (it.kind === 'agent') return t('运行的是旧版本');
+        if (it.kind === 'agent') {
+          const who = this.agentProc(it);
+          const what = { code: t('新代码无法启动'), config: t('运行的是另一处的旧版本') }[it.fix] || t('运行的是旧版本');
+          return who ? who + ' · ' + what : what;
+        }
         return it.installed && it.running ? t('已安装 {v}，游戏中仍是 {r}', { v: it.installed, r: it.running }) : t('已安装新版本');
       }
       return it.latest ? (it.running || it.installed ? t('可更新到 {v}，当前 {c}', { v: it.latest, c: it.running || it.installed })
@@ -775,7 +779,9 @@ function appState() {
         case 'update_app': return n.it.kind === 'workshop' ? '' : t('请先更新无限工坊');
         case 'update': return n.target && n.target.id !== n.it.id ? t('请先更新{name}', { name: this.versTitle(n.target) }) : '';
         case 'restart_game': return t('完整重启游戏后生效');
-        case 'restart_agent': return t('请在 Agent 中重启会话');
+        case 'restart_agent':
+          return { config: t('请在「接入 Agent」中重新接入，或更新该处代码'), code: t('修复后自动替换，无需重启会话') }[n.it.fix]
+            || t('在 Agent 中重启该会话一次，之后自动更新');
         case 'none': return !this.versUnmetLine(n.it) && this.versOldLine(n.it) ? t('需由扩展作者更新') : t('暂无满足要求的版本');
         default: return '';
       }
@@ -1401,12 +1407,12 @@ function appState() {
       return t('{n} 个会话', { n: list.length }) + (behind ? ' · ' + t('{n} 个工具待刷新', { n: behind }) : '');
     },
     get sessionStale() {
-      return ((this.access.data && this.access.data.servers) || []).filter((x) => x.state === 'stale').length;
+      return ((this.access.data && this.access.data.servers) || []).filter((x) => ['stale', 'failed', 'elsewhere'].includes(x.state)).length;
     },
     get sessionShort() {                       // the list's foot: how many sessions, how many to restart
       const n = ((this.access.data && this.access.data.servers) || []).length;
       if (!n) return '—';
-      return t('{n} 个', { n }) + (this.sessionStale ? ' · ' + t('{n} 个需重启', { n: this.sessionStale }) : '');
+      return t('{n} 个', { n }) + (this.sessionStale ? ' · ' + t('{n} 个需处理', { n: this.sessionStale }) : '');
     },
     kindName(tool) {                           // the tool's kind as the 扩展 page and WuxianKit's window name it
       return { Read: t('读取'), Store: t('存储'), Guide: t('指引'), Send: t('发送'), Change: t('更改'), Proposal: t('提案') }[tool.label]
@@ -1427,15 +1433,24 @@ function appState() {
         ['trae', 'Trae'], ['workbuddy', 'WorkBuddy']].find(([k]) => n.includes(k));
       return (known ? known[1] : c.name) + (c.version ? ' ' + c.version : '');
     },
+    agentProc(it) {                            // the first MCP server process an agent item names: who, pid, version, code
+      const p = it && Array.isArray(it.procs) ? it.procs[0] : null;
+      if (!p) return '';
+      const where = p.pythonpath ? 'PYTHONPATH ' + p.pythonpath : p.package;
+      return [this.agentName(p), t('进程 {pid}', { pid: p.pid }), p.version || '?', where].filter(Boolean).join(' · ');
+    },
     serverWhere(s) {
       return s.kind === 'http' ? t('App 内置（HTTP）') : t('进程 {pid} · {v}', { pid: s.pid, v: s.version || '?' });
     },
     accessState(s) {
       return { current: t('最新'), behind: t('待刷新'), stale: t('需重启'), no_kit: t('无扩展工具'),
-        unlisted: t('未取工具') }[s.state] || s.state;
+        unlisted: t('未取工具'), renewing: t('更新中'), failed: t('新代码出错'), elsewhere: t('旧版代码') }[s.state] || s.state;
     },
     accessTip(s) {
-      if (s.state === 'stale') return t('此 MCP 进程运行的是旧代码。在 Agent 中重启会话后启用新进程；终端版 Claude Code 可用 /mcp 重连。');
+      if (s.state === 'stale') return t('此 MCP 进程由旧版无限工坊启动，不会自动更新。在 Agent 中重启该会话一次，之后代码更新会自动替换。');
+      if (s.state === 'renewing') return t('代码已更新：空闲时自动换成新进程，并通知 Agent 刷新工具。');
+      if (s.state === 'failed') return t('新代码无法启动，仍在使用旧进程：') + (s.error || '');
+      if (s.state === 'elsewhere') return t('此进程运行 {path} 中的旧版代码。请在「接入 Agent」中重新接入，或更新该处代码。', { path: s.pythonpath || s.package || '?' });
       if (s.state === 'behind' && this.access.data && !this.access.data.kit) return t('游戏中已不再运行扩展框架，wk_ 工具已失效。支持列表变化通知的 Agent 会自动刷新，否则请重启会话。');
       if (s.state === 'behind') return t('工具来自另一版扩展清单。支持列表变化通知的 Agent 会自动刷新，否则请重启会话。');
       if (s.state === 'no_kit') return t('游戏中有扩展框架，但此 Agent 的工具中没有 wk_ 工具：等待刷新，或重启会话。');
@@ -1444,7 +1459,8 @@ function appState() {
       return t('工具与游戏中的扩展框架一致。');
     },
     accessPill(s) {
-      return { current: 'ok', behind: 'warn', no_kit: 'warn', stale: 'warn', unlisted: 'off' }[s.state] || '';
+      return { current: 'ok', behind: 'warn', no_kit: 'warn', stale: 'warn', unlisted: 'off', renewing: 'off', failed: 'warn',
+        elsewhere: 'warn' }[s.state] || '';
     },
     loc(o) {                                   // a catalog's {zh, en} text in the language in force
       if (!o) return '';

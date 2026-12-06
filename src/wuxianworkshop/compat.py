@@ -38,7 +38,8 @@ The judge (judge()) is a pure function over a plain snapshot of what the daemon 
      "extensions": ["<Folder>", ...],      # extension addons the game's WuxianKit reports that the catalog does not list
      "local": [{"id", "title", "version", "requires": {workshop?, kit?}, "addons": ["<Folder>", ...],
                 "drives": it drives an app in the game (an apps[].driver "local")}],
-     "agents": {"seen": n, "stale": n} | None}
+     "agents": {"seen": n, "stale": n, "procs": [{pid, state: stale | failed | elsewhere, version, client, package,
+                pythonpath, error}]} | None}
 
 and gives status.versions (I2): {next, items}. Items in this order: workshop, bridge (WoWBridge), kit (WuxianKit),
 addons (the catalog's that are there, then the extension addons WuxianKit reports), local (a local extension, its
@@ -49,8 +50,9 @@ is the catalog's later version of it (update; its own needs first, as an update'
 the floor (its needs.WuxianKit, else LEGACY), else none: its author must update it; text "<title> was made for WuxianKit
 0.5.0; WuxianKit 0.10.0 runs extensions made for 0.6.0 or later: update <title>"), pending (installed differs from
 running: restart_game; WoWBridge: the game runs an older one than the newer of its .toc and this App's version, as the
-App brings its own WoWBridge and puts it in place once the game is closed; an agent's MCP server runs old code:
-restart_agent), update (the catalog / update feed has a later one), ok, ahead (installed later than the catalog's: a
+App brings its own WoWBridge and puts it in place once the game is closed; an agent's MCP server runs old code that
+does not renew itself: restart_agent, the item's `fix` saying how: restart (a process without a front: one new session),
+config (the agent's entry starts an older copy elsewhere), code (the new code does not start), and `procs` which), update (the catalog / update feed has a later one), ok, ahead (installed later than the catalog's: a
 developer's, never prompted), unknown. Its `action` and `via` are the first step that fixes it; `next` is the one thing
 to do first, the most severe item (on a tie the earlier one) followed down its chain: the fix of an unmet {name, needs}
 is update_app for the workshop, restart_game for a folder whose installed version meets it and the running one does
@@ -570,9 +572,11 @@ class _Judge:
         step = None
         if a.get("stale"):
             state = "pending"
+            procs = [dict(p) for p in a.get("procs") or [] if isinstance(p, dict)]
+            first = procs[0] if procs else {}
+            item.update(procs=procs, fix=AGENT_FIX.get(first.get("state"), "restart"))
             step = dict(action="restart_agent", target="mcp", links=[], first=("restart_agent", "mcp"),
-                        note=("an agent's 无限工坊 (wuxian) MCP server runs older code than the App: reconnect it "
-                              "(Claude Code: /mcp, choose wuxian, Reconnect) or start a new session of the agent"))
+                        note=agent_note(first))
         else:
             state = "ok" if a.get("seen") else "unknown"
         return self.finish(item, state, {}, [], step)
@@ -721,6 +725,30 @@ def kit_state(entry, kit):
     """(extensions.state_of) "needs_kit" when the entry needs a newer WuxianKit than `kit` (None: not judged)"""
     want = need_of(needs_of(entry), KIT)
     return "needs_kit" if want and kit is not None and not met(want, kit) else None
+
+
+AGENT_FIX = {"stale": "restart", "elsewhere": "config", "failed": "code"}
+
+
+def agent_note(proc):
+    """the sentence for a stdio MCP server the player has to see to (AgentAccess.agents_seen's procs): which, and how"""
+    c = proc.get("client") if isinstance(proc.get("client"), dict) else {}
+    who = " ".join(x for x in (c.get("name"), c.get("version")) if x) or "an agent"
+    at = f"{who}'s 无限工坊 (wuxian) MCP server (process {proc.get('pid')}, {proc.get('version') or '?'}"
+    at += f", {proc['package']}" if proc.get("package") else ""
+    at += f", PYTHONPATH {proc['pythonpath']}" if proc.get("pythonpath") else ""
+    at += ")"
+    state = proc.get("state")
+    if state == "elsewhere":
+        return f"{at} runs an older copy than the App: connect the agent again from the App (接入 Agent) or update that copy"
+    if state == "failed":
+        lines = [x.strip() for x in str(proc.get("error") or "").splitlines() if x.strip()]
+        return f"{at} keeps its old code: the new code does not start ({(lines or ['?'])[-1][:200]})"
+    if not proc:
+        return ("an agent's 无限工坊 (wuxian) MCP server runs older code than the App: start a new session of the agent "
+                "once (Claude Code: /mcp, choose wuxian, Reconnect)")
+    return (f"{at} runs older code and does not renew itself: start a new session of the agent once (Claude Code: /mcp, "
+            "choose wuxian, Reconnect); after that it takes new code by itself")
 
 
 def agent_stale(versions, note=None):

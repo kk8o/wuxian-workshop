@@ -86,6 +86,14 @@ const out = {};
   out.restart = strip();
   st.status = status({ severity: 'pending', action: 'restart_agent', id: 'mcp' });
   out.agent = strip();
+  const named = (fix, proc) => items().map((i) => (i.id === 'mcp' ? Object.assign({}, i, { fix, procs: [proc] }) : i));
+  st.status = status({ severity: 'pending', action: 'restart_agent', id: 'mcp' }, named('config', { pid: 4321, state: 'elsewhere',
+    version: '0.9.13', client: { name: 'claude-code', version: '2.1.312' }, package: 'C:/wt/r13/src/wuxianworkshop',
+    pythonpath: 'C:/wt/r13/src' }));
+  out.agentElsewhere = strip();
+  st.status = status({ severity: 'pending', action: 'restart_agent', id: 'mcp' }, named('code', { pid: 99, state: 'failed',
+    version: '0.10.4', client: null, package: 'C:/ws/src/wuxianworkshop', pythonpath: null }));
+  out.agentFailed = strip();
   st.status = status({ severity: 'update', action: 'update', id: 'wuxiankit' });
   out.update = strip();
   await st.versAct();
@@ -215,7 +223,15 @@ class Strip(unittest.TestCase):
         self.assertEqual(self.out["restart"], {"cls": "warn", "title": "WoWBridge", "what": "已安装 0.10.1，游戏中仍是 0.10.0",
                                                "step": "完整重启游戏后生效", "btn": None, "more": 5})
         self.assertEqual(self.out["agent"], {"cls": "warn", "title": "Agent 连接", "what": "运行的是旧版本",
-                                             "step": "请在 Agent 中重启会话", "btn": None, "more": 5})
+                                             "step": "在 Agent 中重启该会话一次，之后自动更新", "btn": None, "more": 5})
+
+    def test_the_agent_strip_names_the_process(self):
+        """which MCP server process, and a fix other than a restart where a restart would not help"""
+        self.assertEqual(self.out["agentElsewhere"]["what"], "Claude Code 2.1.312 · 进程 4321 · 0.9.13 · PYTHONPATH "
+                                                             "C:/wt/r13/src · 运行的是另一处的旧版本")
+        self.assertEqual(self.out["agentElsewhere"]["step"], "请在「接入 Agent」中重新接入，或更新该处代码")
+        self.assertEqual(self.out["agentFailed"]["what"], "未知 Agent · 进程 99 · 0.10.4 · C:/ws/src/wuxianworkshop · 新代码无法启动")
+        self.assertEqual(self.out["agentFailed"]["step"], "修复后自动替换，无需重启会话")
 
     def test_an_update_installs_the_catalog_entry(self):
         self.assertEqual(self.out["update"], {"cls": "", "title": "扩展框架", "what": "可更新到 0.7.1，当前 0.7.0", "step": "",

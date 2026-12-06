@@ -73,7 +73,7 @@ from ..local.wakes import AWAY_IDLE, AWAY_TRIES, CATCHUP    # (as the drive wait
 PROGRAMS = {                # sub-command -> (the module whose main() runs it, one line for the help)
     "app": ("wuxianworkshop.ui.shell", "the desktop window with the daemon and the tray icon (--background: hidden)"),
     "serve": ("wuxianworkshop.daemon.server", "run the daemon: the local API on 127.0.0.1, MCP at /mcp"),
-    "mcp": ("wuxianworkshop.mcp.server", "the MCP server on stdio, talking to the daemon"),
+    "mcp": ("wuxianworkshop.mcp.front", "the MCP server on stdio, talking to the daemon; renewed as the code changes"),
     "companion": ("wuxianworkshop.daemon.companion", "run the link alone: read frames off the screen, answer through the mailbox"),
     "monitor": ("wuxianworkshop.agent.monitor", "print every new frame on the game screen"),
 }

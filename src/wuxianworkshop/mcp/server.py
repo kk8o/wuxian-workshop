@@ -10,10 +10,13 @@ catalog's extensions; versions_wait reads status again and again). The API manua
 the Blizzard UI index (ui_search, ui_get) are read in this process (apidocs.py, uidocs.py), with what the game answered
 before (seen.py); api_verify asks the game through the backend and keeps its answers. The daemon mounts it at /mcp
 (Streamable HTTP) over the
-Service itself; `wuxian mcp` (main) serves it on stdio for hosts that start the server themselves, over HttpBackend,
+Service itself; `wuxian mcp --worker` (main) serves it on stdio for hosts that start the server themselves, over HttpBackend,
 which calls the running daemon through cli.client (and starts it when a tool needs it and none runs: an agent that
 only opens its session leaves the App closed). On stdio, stdout carries the
-protocol: logging goes to stderr and, with WUXIAN_LOG (or --log), to that file.
+protocol: logging goes to stderr and, with WUXIAN_LOG (or --log), to that file. The process the host starts is the
+front (mcp/front.py, `wuxian mcp`): it runs this server as its worker and puts a new worker in its place when the code
+changes; a worker says it is ready (front.ready), reports under its front's pid and hands its session's state on
+(Presence.carry). `wuxian mcp --direct` runs this server alone, as before there were fronts.
 """
 import argparse
 import asyncio
@@ -34,7 +37,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp_types import ToolAnnotations
 
 from .. import __version__, apidocs, compat, guide as guides, seen, uidocs
-from . import kit as kit_tools, kit_docs, kit_shared
+from . import front as fronts, kit as kit_tools, kit_docs, kit_shared
 from .changes import ListChanges, advertise
 from .presence import Presence
 from ..daemon.api import ApiError
@@ -375,9 +378,26 @@ def code_stamp():
 
 
 STARTED, LOADED = time.time(), code_stamp()      # when this process started, and the code it runs
-STALE_ACTION = ("This agent's 无限工坊 (wuxian) MCP server runs old code, so some tools are missing or outdated. Claude Code in "
-                "a terminal: type /mcp, choose wuxian, then Reconnect. The Claude desktop app (its MCP list has no "
-                "Reconnect) and other agents: start a new session or restart the agent.")
+STALE_ACTION = ("This agent's 无限工坊 (wuxian) MCP server process was started without a front (by an older 无限工坊, or "
+                "`wuxian mcp --direct`), so it keeps the code it started with. Start a new session of the agent once "
+                "(Claude Code in a terminal: /mcp, choose wuxian, Reconnect); from then on it takes new code by itself.")
+FRONT_ACTION = ("This agent's 无限工坊 (wuxian) MCP server runs under a front process too old for this program. Start a new "
+                "session of the agent once (Claude Code in a terminal: /mcp, choose wuxian, Reconnect).")
+FAILED_ACTION = ("The program's source changed, and the new code does not start (the error is in why): the tools are the "
+                 "old ones until it is fixed. Once it starts, this agent gets the new tools without a restart.")
+RENEW_NOTE = ("the program's source changed: a process with the new code takes over as soon as no call is under way, "
+              "and the tool list is announced again. Nothing to do.")
+
+
+def where():
+    """where this process's code comes from: the package's folder, the Python (or the frozen program) and PYTHONPATH"""
+    return dict(package=str(Path(__file__).resolve().parents[1]), executable=sys.executable,
+                pythonpath=os.environ.get("PYTHONPATH") or None)
+
+
+def elsewhere_action(package):
+    return (f"The agent's MCP entry starts 无限工坊 from {package}, which is older than the App. Connect the agent "
+            "again from the App (接入 Agent), or update that copy: its next code change is taken without a restart.")
 
 
 def version_key(version):
@@ -388,15 +408,36 @@ def freshness(program_version):
     """whether this MCP server process (on stdio it lives as long as the agent's session) still runs the program's
     current code: it is stale when the program it talks to is a newer version, or (a source install) the package's files
     changed after it started. Its tools are then those of its start: some may be missing (WuxianKit's wk_ tools came
-    with 0.9.7) or behave as they did."""
-    why = None
-    if program_version and version_key(program_version) > version_key(__version__):
-        why = f"the program is {program_version}; this MCP server process still runs {__version__}"
-    elif LOADED is not None and code_stamp() != LOADED:
-        why = "the program's source files changed after this MCP server process started"
-    out = dict(version=__version__, pid=os.getpid(), started=round(STARTED), stale=why is not None)
-    if why:
-        out.update(why=why, action=STALE_ACTION)
+    with 0.9.7) or behave as they did.
+    Under a front (mcp/front.py) a source change is no matter: a new worker takes over (renewing). What is left for the
+    user: a front too old for this code, new code that does not start (the front's failed), code older than the
+    program that did not change (the agent's entry starts another copy: elsewhere), and a process without a front."""
+    front = fronts.front_of()
+    older = bool(program_version) and version_key(program_version) > version_key(__version__)
+    changed = LOADED is not None and code_stamp() != LOADED
+    out = dict(version=__version__, pid=os.getpid(), started=round(STARTED), stale=False)
+    why = action = None
+    if front is not None:
+        out["front"] = dict(version=front["version"], pid=front["pid"])
+        failed = fronts.front_state(front).get("failed")
+        if front["version"] < fronts.FRONT and (older or changed):
+            why, action = f"its front process speaks front protocol {front['version']}, this code {fronts.FRONT}", \
+                FRONT_ACTION
+        elif changed and isinstance(failed, dict):
+            why = f"the program's source changed; the new code does not start: {failed.get('error')}"
+            action = FAILED_ACTION
+        elif changed:
+            out.update(renewing=True, why=RENEW_NOTE)
+        elif older:
+            package = where()["package"]
+            why = f"the program is {program_version}; this MCP server runs {__version__} from {package}"
+            action = elsewhere_action(package)
+    elif older:
+        why, action = f"the program is {program_version}; this MCP server process still runs {__version__}", STALE_ACTION
+    elif changed:
+        why, action = "the program's source files changed after this MCP server process started", STALE_ACTION
+    if action:
+        out.update(stale=True, why=why, action=action)
     return out
 
 
@@ -1312,14 +1353,23 @@ def build_server(backend, name="wuxian"):
 
 def report(mcp):
     """what this stdio process is and serves, for the daemon's Agent 接入 (POST /api/mcp/report): its version, start and
-    whether its source changed since (the daemon compares the version with its own), its agent (Presence: a list of at
-    most one), and its WuxianKit tools now: how many and the manifest revision they come from (None before it has looked)"""
+    whether its source changed since (the daemon compares the version with its own), where its code comes from, its
+    agent (Presence: a list of at most one), and its WuxianKit tools now: how many and the manifest revision they come
+    from (None before it has looked). Under a front: pid is the front's, worker this process's, front {version, started,
+    swaps, failed} (failed: the new code did not start)"""
     kit = getattr(mcp, "kit_tools", None)
     manifest = (kit.manifest if kit is not None else None) or {}
-    return dict(pid=os.getpid(), version=__version__, started=round(STARTED),
-                source_changed=LOADED is not None and code_stamp() != LOADED, agents=mcp.presence.view(),
-                kit=None if kit is None or not kit.loaded else dict(tools=len(kit.tools), revision=manifest.get("revision"),
-                                                                     protocol=manifest.get("protocol")))
+    front = fronts.front_of()
+    out = dict(pid=os.getpid(), version=__version__, started=round(STARTED),
+               source_changed=LOADED is not None and code_stamp() != LOADED, agents=mcp.presence.view(), where=where(),
+               kit=None if kit is None or not kit.loaded else dict(tools=len(kit.tools), revision=manifest.get("revision"),
+                                                                    protocol=manifest.get("protocol")))
+    if front is not None:                     # the row is the front's (the process the agent started): one per session
+        state = fronts.front_state(front)
+        out.update(pid=front["pid"], worker=os.getpid(),
+                   front=dict(version=front["version"], started=front["started"], swaps=state.get("swaps") or 0,
+                              failed=state.get("failed") if isinstance(state.get("failed"), dict) else None))
+    return out
 
 
 class Reporter(threading.Thread):
@@ -1360,7 +1410,9 @@ class Reporter(threading.Thread):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(prog="wuxian mcp", description="the MCP server on stdio, talking to the daemon over HTTP")
+    ap = argparse.ArgumentParser(prog="wuxian mcp", description="the MCP server on stdio, talking to the daemon over HTTP. "
+                                 "`wuxian mcp` runs it under a front that starts it again when the code changes; "
+                                 "--direct runs it alone")
     ap.add_argument("--no-start", action="store_true", help="do not start the daemon when it is not running")
     ap.add_argument("--log", default=os.environ.get("WUXIAN_LOG"), help="also log to this file (default: $WUXIAN_LOG)")
     args = ap.parse_args(argv)
@@ -1382,7 +1434,11 @@ def main(argv=None):
         logger.info("serving the tools on stdio; the daemon is not running and starts with the first tool that needs it")
     backend = HttpBackend(client, reconnect=lambda start=True: connect(start=start and not args.no_start, log=logger.info))
     mcp = build_server(backend)
+    front = fronts.front_of()
+    if front is not None and front.get("dir"):        # what the session registered outlives this worker
+        mcp.presence.carry(Path(front["dir"]) / "presence.json")
     Reporter(backend, mcp).start()                    # the App's 扩展 page shows who serves which tools
+    fronts.ready()                                    # (under a front) built: it may replace the worker before
     mcp.run()                                         # stdio
     return 0
 

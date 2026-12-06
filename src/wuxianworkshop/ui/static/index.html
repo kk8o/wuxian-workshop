@@ -1198,7 +1198,7 @@
               <div class="grow"><div class="detail-title">Agent 会话</div><div class="muted small" x-text="sessionLine"></div></div>
             </div>
             <div class="detail-scroll">
-              <p class="xp-warn" x-show="sessionStale" x-text="t('{n} 个会话运行的是旧代码：在 Agent 里重启会话后才能使用新工具。', { n: sessionStale })"></p>
+              <p class="xp-warn" x-show="sessionStale" x-text="t('{n} 个会话未能自动更新，鼠标移到状态上可查看原因。', { n: sessionStale })"></p>
               <table class="table xp-sessions" x-show="access.data && access.data.servers.length">
                 <tr><th>Agent</th><th>状态</th><th>最近活动</th><th>wk_ 工具</th><th>连接</th><th>协议</th></tr>
                 <template x-for="s in (access.data ? access.data.servers : [])" :key="s.kind + ':' + s.pid + ':' + (s.first || 0)">
@@ -1207,7 +1207,7 @@
                     <td><span class="pill" :class="accessPill(s)" :title="accessTip(s)" x-text="accessState(s)"></span></td>
                     <td x-text="s.last ? ago(s.last) : '—'"></td>
                     <td x-text="s.tools == null ? '—' : s.tools"></td>
-                    <td class="mono" x-text="serverWhere(s)"></td>
+                    <td class="mono" :title="s.pythonpath ? 'PYTHONPATH ' + s.pythonpath : (s.package || '')" x-text="serverWhere(s)"></td>
                     <td class="mono" x-text="s.protocol || '—'"></td>
                   </tr>
                 </template>
