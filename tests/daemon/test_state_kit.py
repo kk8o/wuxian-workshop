@@ -258,7 +258,7 @@ class StateLayer(unittest.TestCase):
         self.game.reload()
         self.step(3.5, game=False)
         self.assertEqual(self.took(), [("release", "silent")])            # first the beat that no longer comes
-        self.step(27, game=False)                                         # then, half a lease on, the renewal
+        self.step(477, game=False)                                        # then, 80 % of a lease on, the renewal
         self.assertEqual(self.took(), [("release", "reload")])
         self.assertEqual((self.synced[-1]["reload"], self.synced[-1]["ended"], self.cells()), (True, ["demo.walk"], {}))
 
@@ -334,7 +334,7 @@ class TheGamesWaits(unittest.TestCase):
             got, nxt = game.page(topics, since)
             return {"events": got, "next": nxt, "session": game.comp.current}
         self.client = lab.Game(game.call, events, clock=GameClock(game))
-        self.local = lab.Game(game.call, clock=GameClock(game), sleep=game.run)      # an extension's: no events
+        self.local = lab.Game(game.call, clock=GameClock(game))                      # an extension's: no events
 
     def arrive_in(self, seconds, run=1):
         self.game.lua(f"C_Timer.After({seconds}, function() __walk:Post({run}, 'arrived') end)")
@@ -367,7 +367,9 @@ class TheGamesWaits(unittest.TestCase):
         got = self.client.wait_end("demo.walk", timeout=3)
         self.assertEqual((got["ok"], got["timeout"], got["run"]), (False, True, 2))
         self.arrive_in(2, run=2)
-        got = self.local.wait_end("demo.walk", timeout=30)                # without events: asked again and again
+        with self.assertRaises(RuntimeError):                             # without events: refused, not asked again
+            self.local.wait_end("demo.walk", timeout=30)                  # and again (it would use up the mailbox)
+        got = self.client.wait_end("demo.walk", timeout=30)
         self.assertEqual((got["ok"], got["phase"], got["detail"]), (True, "done", "arrived"))
         with self.assertRaises(ApiError) as cm:
             self.client.wait_end("demo.fly")
@@ -387,8 +389,9 @@ class TheGamesWaits(unittest.TestCase):
         got = self.client.wait({"path": f"{WALK}.phase", "eq": "running"}, 2, fail={"path": f"{WALK}.run", "gt": 1})
         self.assertEqual((got["ok"], got.get("timeout")), (False, True))
         self.game.lua("C_Timer.After(2, function() __walk:Start({ route = 'back' }) end)")
-        got = self.local.wait({"path": f"{WALK}.run", "eq": 2}, 30)       # an extension's: no events to hear
-        self.assertEqual(got["ok"], True)
+        with self.assertRaises(RuntimeError):                             # an extension's: no events to hear
+            self.local.wait({"path": f"{WALK}.run", "eq": 2}, 30)
+        self.assertEqual(self.client.wait({"path": f"{WALK}.run", "eq": 2}, 30)["ok"], True)
         with self.assertRaises(ApiError) as cm:                           # the game's own words for a path it has not
             self.client.wait({"path": f"{WALK}.fase", "eq": "done"})
         self.assertIn("until: sm.demo.walk.fase names no cell or signal", cm.exception.message)

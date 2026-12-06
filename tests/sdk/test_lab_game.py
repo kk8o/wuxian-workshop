@@ -190,7 +190,7 @@ class SeenThrough(unittest.TestCase):
         self.game.begin("act.drive", "walking")
         self.until = {"path": f"{DRIVE}.phase", "eq": "done"}
         self.client = lab.Game(self.game.call, self.game.events_of, clock=self.game.clock)       # as a Client's
-        self.local = lab.Game(self.game.call, clock=self.game.clock, sleep=self.game.advance)    # an extension's
+        self.local = lab.Game(self.game.call, clock=self.game.clock)                             # an extension's
 
     def later(self, seconds, fn):
         """fn() once the game's clock is that many seconds on (what happens in the game while someone waits)"""
@@ -265,17 +265,25 @@ class SeenThrough(unittest.TestCase):
         got = lost.wait(self.until, 10)
         self.assertEqual((got["ok"], self.game.asked("state.wait")[-1]["timeout"]), (True, 0))
 
-    def test_without_events_it_asks_again(self):
-        self.later(2.2, lambda: self.game.finish("act.drive"))
-        got = self.local.wait(self.until, 30)
-        self.assertEqual((got["ok"], got["seq"]), (True, 5))
-        asked = self.game.asked("state.wait")
-        self.assertEqual({a["timeout"] for a in asked}, {0})                        # each ends as it is asked, or not
-        self.assertEqual(len(asked), 6)                                             # every half second
-        self.assertEqual(asked[1]["since"], 3)
-        got = self.local.wait({"path": f"{DRIVE}.phase", "eq": "running"}, 2)
-        self.assertEqual((got["ok"], got["timeout"]), (False, True))
+    def test_without_events_it_refuses(self):
+        """an extension hears no bus event: asking again and again would use up the game's mailbox, so the wait is
+        refused before anything is asked, and the error names the mirror's wait that answers here"""
+        before = len(self.game.calls)
+        with self.assertRaisesRegex(RuntimeError, r"mirror\.wait\(cond\)"):
+            self.local.wait(self.until, 30)
+        with self.assertRaisesRegex(RuntimeError, r"machine\(name\)\.wait_end\(\)"):
+            self.local.wait_end("act.drive", timeout=30)
+        self.assertEqual(len(self.game.calls), before)                             # nothing was asked of the game
+        self.assertEqual(self.local.wait(self.until, block=False), {"wait": 1, "seq": self.game.seq})   # as it came
         self.assertEqual(self.waited_sent(), [])                                    # nobody listened, none was sent
+
+    def test_events_that_cannot_be_read_refuse_too(self):
+        def broken(topics, since, wait):
+            raise ConnectionError("no bus")
+        game = lab.Game(self.game.call, broken, clock=self.game.clock)
+        with self.assertRaisesRegex(RuntimeError, "no bus"):
+            game.wait(self.until, 5)
+        self.assertEqual(self.game.asked("state.wait"), [])
 
     def waited_sent(self):
         return [data for topic, data in self.game.bus if topic == lab.WAITED_EVENT]
@@ -294,7 +302,7 @@ class SeenThrough(unittest.TestCase):
         got = self.client.wait_end("act.drive", 2, timeout=3)
         self.assertEqual((got["ok"], got["timeout"], got["run"], "phase" in got), (False, True, 2, False))
         self.later(1.0, lambda: self.game.finish("act.drive"))
-        self.assertEqual(self.local.wait_end("act.drive", timeout=30)["phase"], "done")     # asked again and again
+        self.assertEqual(self.client.wait_end("act.drive", timeout=30)["phase"], "done")
         with self.assertRaises(lab.GameRefused):
             self.client.wait_end("act.fly")
 
@@ -409,16 +417,41 @@ class TheMirror(unittest.TestCase):
         game.sink(items.append, [DRIVE])
         game.set(f"{DRIVE}.pub.plan", long)                                         # over 1,700 bytes as an item
         self.assertEqual((items[-1]["cut"], "to" in items[-1]), (True, False))      # ... so it came without its value
+        self.assertEqual((m.get(f"{DRIVE}.pub.plan"), game.calls[base:]), (None, []))   # marked, read at the tick
+        m.tick()
         self.assertEqual(m.get(f"{DRIVE}.pub.plan"), long)                          # whole
         self.assertEqual(game.calls[base:], [("lab.state.get", {"path": f"{DRIVE}.pub.plan"})])
         self.assertEqual((seen[-1]["reread"], seen[-1]["seq"], "cut" in seen[-1], m.rereads), (True, game.seq, False, 1))
         game.delete(f"{DRIVE}.pub.plan")
         game.set(f"{DRIVE}.pub.text", "x" * 600)                                    # a text: cut at 500 bytes, "…"
         self.assertEqual((items[-1]["to"], "cut" in items[-1]), ("x" * 500 + "…", False))
+        m.tick()
         self.assertEqual((m.rereads, m.get(f"{DRIVE}.pub.text")), (2, "x" * 600))
         game.set(f"{DRIVE}.pub.text", "short")
         game.note(f"{DRIVE}.pub.text", {"said": "y" * 600})                         # a note is no state: as it came
+        m.tick()
         self.assertEqual((m.rereads, seen[-1]["note"]), (2, {"said": "y" * 500 + "…"}))
+
+    def test_cut_records_of_one_cell_are_read_once_a_second(self):
+        game, m = self.pair()
+        game.begin("act.drive", "walking")
+        base = len(game.calls)
+        for i in range(10):                                                         # ten cut writes in one go
+            game.set(f"{DRIVE}.pub.text", str(i) * 600)
+        m.tick()
+        self.assertEqual((names(game, base), m.get(f"{DRIVE}.pub.text")), (["lab.state.get"], "9" * 600))
+        game.set(f"{DRIVE}.pub.text", "a" * 600)
+        game.advance(0.5)
+        m.tick()                                                                    # read a moment ago: not yet
+        self.assertEqual((names(game, base), m.get(f"{DRIVE}.pub.text")), (["lab.state.get"], "9" * 600))
+        game.advance(0.5)
+        m.tick()
+        self.assertEqual((names(game, base), m.get(f"{DRIVE}.pub.text")), (["lab.state.get"] * 2, "a" * 600))
+        game.set(f"{DRIVE}.pub.text", "b" * 600)
+        game.set(f"{DRIVE}.pub.text", "short")                                      # whole: it takes the mark's place
+        game.advance(5.0)
+        m.tick()
+        self.assertEqual((names(game, base), m.get(f"{DRIVE}.pub.text"), m.rereads), (["lab.state.get"] * 2, "short", 2))
 
     def test_a_cut_record_while_the_game_cannot_be_asked(self):
         game, m = self.pair(lease=0)
@@ -426,11 +459,15 @@ class TheMirror(unittest.TestCase):
         game.answer("state.get", lambda args: 1 / 0)
         with quiet() as err:
             game.set(f"{DRIVE}.pub.text", "x" * 600)
+            m.tick()
         self.assertIn("came cut and could not be read", err.getvalue())
-        self.assertIn(m.get(f"{DRIVE}.pub.text"), (None, "x" * 600))                # (the check that follows read it)
+        self.assertEqual((m.get(f"{DRIVE}.pub.text"), m.stale), (None, True))      # still marked, a retry's wait
         game.answer("state.get", None)
         m.tick()
-        self.assertEqual(m.get(f"{DRIVE}.pub.text"), "x" * 600)                     # state.changes has it whole
+        self.assertIsNone(m.get(f"{DRIVE}.pub.text"))                               # (not yet: 1 s)
+        game.advance(1.0)
+        m.tick()
+        self.assertEqual((m.get(f"{DRIVE}.pub.text"), m.stale), ("x" * 600, False))     # read once it is over
         hand = lab.Mirror([DRIVE])                                                  # fed by hand: nothing to ask
         self.assertFalse(hand.feed({"seq": 1, "path": f"{DRIVE}.pub.plan", "cut": True}))
         self.assertTrue(hand.feed({"seq": 2, "path": f"{DRIVE}.pub.text", "to": "x" * 500 + "…"}))

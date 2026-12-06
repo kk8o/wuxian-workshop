@@ -97,9 +97,11 @@ MACHINE_CELLS = ("run", "phase", "state", "end", "waiting", "parent", "beat")   
 RING = 1000                              # records a tree keeps (the game's ring)
 BUDGET = 200                             # events a machine handles in one go
 SILENCE = 3.0                            # seconds without a beat after which an executor lets go
-LEASE = 60.0                             # seconds a mirror's watch lasts (renewed at half)
+LEASE = 600.0                            # seconds a mirror's watch lasts: WuxianKit's longest (state.watch, Out.MOST)
+RENEW = 0.8                              # ... renewed once this much of it is gone
 SYNC_LEASE = 10.0                        # the watch of one read when the mirror keeps no lease
 VERIFY = 2.0                             # seconds between two checks of a gap that may be none
+REREAD = 1.0                             # seconds at least between two reads of one cell whose records came cut
 VERIFY_MAX = 10.0                        # ... at most, while the checks keep finding nothing
 RETRY = (1.0, 2.0, 5.0, 10.0, 30.0, 60.0)       # seconds to wait after the 1st, 2nd, ... failed read in a row
 TICK = 0.25                              # seconds between two ticks of follow()'s thread
@@ -113,7 +115,6 @@ ITEM_BYTES = 1700                        # the most one item heard is on the wir
 ITEM_DEPTH = 5                           # tables inside one another a heard record's value keeps (deeper ones go)
 CUT_MARK = "…"                           # what the core ends a text with that it cut
 WAIT_DEFAULT, WAIT_MOST = 10.0, 120.0    # seconds the game waits when none are given, and at most
-WAIT_POLL = 0.5                          # seconds between two looks of a wait that cannot hear its end
 WAIT_GRACE = 3.0                         # seconds after a wait's own time that its event may still be on its way
 WAIT_PAGE = 5.0                          # seconds one read of the events waits (a reload shows between two reads)
 
@@ -997,14 +998,15 @@ class Game:
 
     events(topics, since, wait) -> {events, next, session?}: Client.events, the way the bus event kit.state.waited is
     read (Game.of(client) gives it). WuxianKit sends that event only while someone listens for it, so a wait listens
-    first and asks then. Without events (a local extension's process hears no bus event) a wait asks again every
-    WAIT_POLL seconds how things are. clock, sleep: a test's"""
+    first and asks then. Without events (a local extension's process hears no bus event) wait and wait_end refuse
+    (RuntimeError) rather than ask the game again and again: each call uses one of the game's mailbox slots, and they
+    do not come back until it restarts. There a Mirror answers: mirror.wait(cond), mirror.machine(name).wait_end(),
+    on this computer, from the records it hears. clock: a test's"""
 
     def __init__(self, call: Callable[[str, dict], Any], events: Optional[Callable[..., dict]] = None, *,
-                 clock: Optional[Clock] = None, sleep: Optional[Callable[[float], Any]] = None):
+                 clock: Optional[Clock] = None):
         self.call, self.events = call, events
         self.clock = clock or Clock()
-        self._sleep = sleep or time.sleep
 
     @classmethod
     def of(cls, peer, **options) -> "Game":
@@ -1060,7 +1062,8 @@ class Game:
         after it count too. A condition that does not read is the call's error, in the game's words.
         block=False: the capability's answer as it came: the same when it ended as it was asked, else {wait, seq}
         and its end is the bus event kit.state.waited {wait, ok, seq, epoch, ...}, which is sent only while someone
-        listens for it. (A Mirror's wait asks nothing of the game: use it where the cells are followed anyway)"""
+        listens for it. Without events (an extension's Game) block=True is a RuntimeError: a Mirror's wait asks nothing
+        of the game, use it (mirror.wait), or block=False"""
         args = dict(until=Cond.wire(until), since=since, fail=None if fail is None else Cond.wire(fail), who=who)
         if not block:
             return self._ask("state.wait", timeout=timeout, **args)
@@ -1093,9 +1096,11 @@ class Game:
         cancelled, replaced); {ok: False, machine, run, timeout: True} after timeout seconds (10 when not given);
         {ok: False, reload: True} when the game reloaded its UI. A machine that has not run, a run that is over and
         not kept: the call's error. block=False: the capability's answer as it came ({ended: true, ...} at once, else
-        {wait, seq} and the bus event kit.state.waited)"""
+        {wait, seq} and the bus event kit.state.waited). Without events block=True is a RuntimeError: use a Mirror's
+        machine(name).wait_end(), which asks nothing of the game"""
         if not block:
             return self._ask("sm.wait", machine=machine, run=run, timeout=timeout)
+        self._hears("wait_end", "mirror.machine(name).wait_end()")
         if run is None:                                  # (the run it is about is the one of this moment)
             status = self.status(machine)
             run = _whole(status.get("run")) if isinstance(status, dict) else None
@@ -1129,21 +1134,32 @@ class Game:
         except Exception:
             return None
 
+    def _hears(self, what: str, instead: str, cause: Optional[Exception] = None) -> None:
+        """a wait that cannot hear its end is refused: asking again and again would use up the game's mailbox"""
+        if self.events is not None and cause is None:
+            return
+        why = f" ({type(cause).__name__}: {cause})" if cause is not None else " (an extension hears no bus event)"
+        raise RuntimeError(f"Game.{what}: {WAITED_EVENT} cannot be heard here{why}, and asking the game again and "
+                           f"again would use up its mailbox. Follow the cells with a Mirror and use {instead}: it is "
+                           f"answered on this computer; or block=False")
+
     def _through(self, name: str, args: dict, timeout: Optional[float]) -> dict:
+        what, instead = (("wait", "mirror.wait(cond)") if name == "state.wait"
+                         else ("wait_end", "mirror.machine(name).wait_end()"))
+        self._hears(what, instead)
         total = WAIT_DEFAULT if timeout is None else max(0.0, float(timeout))
         deadline = self.clock.now() + total
-        cursor = session = None
-        if self.events is not None:                      # listening comes first: the end is sent to one who listens
-            try:
-                page = self.events(WAITED_EVENT, -1, 0)
-                cursor, session = page.get("next"), page.get("session")
-            except Exception as e:
-                _say(f"{WAITED_EVENT} cannot be heard ({type(e).__name__}: {e}): the wait asks again and again")
+        try:                                             # listening comes first: the end is sent to one who listens
+            page = self.events(WAITED_EVENT, -1, 0)
+            cursor, session = page.get("next"), page.get("session")
+        except Exception as e:
+            self._hears(what, instead, e)
+        if cursor is None:
+            self._hears(what, instead, ValueError(f"{WAITED_EVENT}: the events answered no cursor (next)"))
         since = args.get("since")
         while True:
             left = max(0.0, deadline - self.clock.now())
-            hears = cursor is not None
-            answer = self._ask(name, **dict(args, since=since, timeout=min(left, WAIT_MOST) if hears else 0))
+            answer = self._ask(name, **dict(args, since=since, timeout=min(left, WAIT_MOST)))
             if not self._pending(answer):
                 return self._ended(answer)
             seq = _seq_in(answer)
@@ -1151,9 +1167,6 @@ class Game:
                 since = seq                              # what comes between two asks counts with the next one
             if left <= 0:
                 return {"ok": False, "seq": seq, "timeout": True}
-            if not hears:
-                self._sleep(min(WAIT_POLL, left))
-                continue
             epoch, wait_id = self._epoch_at(seq), _whole(answer.get("wait"))
             end, got = self.clock.now() + min(left, WAIT_MOST) + WAIT_GRACE, None
             while got is None and self.clock.now() < end:
@@ -1221,28 +1234,33 @@ class Mirror(Store):
     this mirror does not copy: such a read finds nothing, and the next ones come no more often than `verify`
     seconds (up to verify_max while they keep finding nothing). A feed that names no prev (the bus event kit.state,
     records fed by hand): a jump may be a gap, checked the same sparing way. more, lost, another epoch: read at
-    once. What nothing follows cannot show as a gap: each renewal of the watch asks once when the tree moved on.
+    once. The renewal of the watch reads nothing more (each call takes one of the game's mailbox slots): what the
+    records' prev cannot show (a last record that nothing followed) waits for the next record of that entry.
 
     A record whose value may not be whole (the core ends an item's long texts with "…", drops its deep tables, and
-    says cut = true of an item it had to make small: may_be_cut) is not taken as it came: the cell is read with
-    state.get, the record carries that value and reread: True. Notes are told as they came.
+    says cut = true of an item it had to make small: may_be_cut) is not taken as it came: its cell is marked, and
+    the next tick reads it with state.get (one read however many such records came; one cell at most every
+    `reread` seconds); then the record is told with that value and reread: True. A whole record of the cell that
+    comes first takes its place. Notes are told as they came.
 
     The game reloaded (epoch changed): every machine in the copy that had not ended ends here, phase failed, end
     {reason: "reload"} (records with reload: true), then the copy is read anew (records with resync: true for what
     differs; so after any whole read) and on_sync gets {reload: True, ended: [names]}.
 
     ready: the first read is done; stale: the last read failed (error says why; tick tries again); epoch; seq.
-    lease: seconds each state.watch asks for (renewed at half; 0: only around a whole read). who: the name its
+    lease: seconds each state.watch asks for (renewed at RENEW of it; 0: only around a whole read; WuxianKit keeps
+    600 at most). who: the name its
     watch goes by in the game, so that the lease is this mirror's own (letters, digits, _ . : -, at most 40 bytes;
     when not given "mirror.<process id>.<n>", and follow() gives "<extension id>.<n>"): pass one of your own to
     share a lease on purpose, or to keep it over a restart. The lease is not given back when the mirror closes: it
     runs out. usable: fn() -> whether the game can be asked at all now (follow(): the extension has answered
-    initialize); while it says no, nothing is asked and nothing counts as failed"""
+    initialize); while it says no, nothing is asked and nothing counts as failed. close(): nothing is fed, read or
+    renewed any more (what follow() hears for it is dropped)"""
 
     def __init__(self, prefixes: Iterable[str], call: Optional[Callable[[str, dict], Any]] = None, *,
                  clock: Optional[Clock] = None, lease: float = LEASE, verify: float = VERIFY,
                  verify_max: float = VERIFY_MAX, keep: int = RING, usable: Optional[Callable[[], bool]] = None,
-                 who: Optional[str] = None):
+                 who: Optional[str] = None, reread: float = REREAD):
         super().__init__(clock=clock, keep=keep)
         if isinstance(prefixes, str):
             prefixes = [prefixes]
@@ -1282,6 +1300,11 @@ class Mirror(Store):
         self._lease_at = 0.0
         self._retry_at = 0.0
         self._retries = 0
+        self._retry_epoch = None                         # the epoch a reload's record cut the wait to retry short for
+        self.reread = max(0.0, float(reread))
+        self._dirty: dict = {}                           # path -> the newest record of it that came cut (to read)
+        self._read_at: dict = {}                         # path -> when the game was last asked for that cell
+        self._closed = False
 
     def _known(self, cond: Cond) -> None:
         for path in cond.paths:
@@ -1303,6 +1326,7 @@ class Mirror(Store):
         with self._lock:
             self.clock = clock
             self._verify_at = self._lease_at = self._retry_at = 0.0
+            self._read_at.clear()
 
     # ---- what the feed brings
 
@@ -1310,6 +1334,8 @@ class Mirror(Store):
         """one record or heard item; True when it changed the copy or was a note (False: not a record, another
         prefix, here already, or older than what is here). An item whose prev shows that records before it are
         missing is taken after they were read from the game (it may come with them: False then, it is here)"""
+        if self._closed:
+            return False
         rec, e, p = record_of(item)
         if rec is None:
             _say(f"Mirror.feed: no record in {item!r:.120}")
@@ -1329,6 +1355,9 @@ class Mirror(Store):
                 self._reloaded_by_hand(epoch)
             else:
                 self._ask_soon()                         # (the read finds the other epoch and reads everything)
+                with self._lock:
+                    if epoch != self._retry_epoch:       # the game is back, reloaded: no waiting out a retry
+                        self._retry_epoch, self._retry_at, self._retries = epoch, 0.0, 0
                 self._maintain()
                 fresh = True
         elif epoch is not None and self.epoch is None and self.game is None:
@@ -1342,12 +1371,13 @@ class Mirror(Store):
         with self._lock:
             old = (self._seen.get(rec["seq"]) == (rec["path"], rec.get("t"))
                    or rec["seq"] <= self._seqs.get(rec["path"], self._floor_at(rec["path"])))
-        if not old and "note" not in rec and may_be_cut(rec):
-            rec = self._reread(rec)                      # (not for one that is here, or older than what is here)
+        cut = not old and "note" not in rec and may_be_cut(rec)  # (not one that is here, or older than what is)
+        if cut and self.game is None:
+            rec, cut = self._reread(rec), False          # (a copy fed by hand takes it as it came)
             if rec is None:
                 return False
         with self._lock:
-            applied = self._take(rec, prev, fresh)
+            applied = self._take(rec, prev, fresh, cut)
         self._tell()
         self._maintain()
         return applied
@@ -1371,7 +1401,7 @@ class Mirror(Store):
     def _reread(self, rec: dict) -> Optional[dict]:
         """a write whose value may not be whole: the record with the cell's value as state.get reads it now (reread:
         True). A copy fed by hand takes it as it came (one that lost its value altogether is left out); None when
-        the game could not be asked: the record is not taken, the next check brings it whole"""
+        the game could not be asked: the cell stays marked, it is read after the retry's wait"""
         if self.game is None:
             return rec if "to" in rec or rec.get("gone") else None
         try:
@@ -1382,8 +1412,8 @@ class Mirror(Store):
                 raise ValueError(f"{cap('state.get')} answered {answer!r:.80}, not {{value, seq}}")
         except Exception as e:
             _say(f"mirror of {', '.join(self.prefixes)}: {rec['path']} came cut and could not be read "
-                 f"({type(e).__name__}: {e}); the next check reads it")
-            self._ask_soon()
+                 f"({type(e).__name__}: {e})")
+            self._failed(e)
             return None
         out = {k: v for k, v in rec.items() if k not in ("to", "gone", "cut")}
         value = value_in(answer, MISSING)
@@ -1414,8 +1444,9 @@ class Mirror(Store):
         while len(self._seen_order) > 2 * RING:
             self._seen.pop(self._seen_order.popleft(), None)
 
-    def _take(self, rec: dict, prev: Optional[int], fresh: bool = False) -> bool:
-        """one record into the copy (under the lock): whether it changed it or was a note"""
+    def _take(self, rec: dict, prev: Optional[int], fresh: bool = False, cut: bool = False) -> bool:
+        """one record into the copy (under the lock): whether it changed it or was a note. cut: its value may not be
+        whole; it is counted as come, and its cell is marked to be read (False: it changed nothing yet)"""
         seq, key = rec["seq"], (rec["path"], rec.get("t"))
         known = self._seen.get(seq)
         if known == key:
@@ -1443,10 +1474,43 @@ class Mirror(Store):
                 self.gaps += 1
             self._doubt = self.game is not None          # a jump: a gap, or records of other prefixes
         self._remember(seq, key)
+        if cut:
+            if seq > self._seqs.get(rec["path"], self._floor_at(rec["path"])):
+                marked = self._dirty.get(rec["path"])
+                if marked is None or seq > marked["seq"]:
+                    self._dirty[rec["path"]] = rec       # (one read for them all: the newest is the one to tell)
+            return False
+        self._unmark(rec)
         return self._apply(rec) or "note" in rec
+
+    def _unmark(self, rec: dict) -> None:
+        """(under the lock) a whole record of a marked cell, as new or newer: no need to read the cell"""
+        marked = self._dirty.get(rec["path"])
+        if marked is not None and "note" not in rec and rec["seq"] >= marked["seq"]:
+            del self._dirty[rec["path"]]
+
+    def _read_marked(self, now: float) -> None:
+        """(under _sync) the cells whose records came cut, each read once (and not again within `reread` seconds)"""
+        with self._lock:
+            due = [rec for path, rec in self._dirty.items()
+                   if path not in self._read_at or now - self._read_at[path] >= self.reread]
+        for rec in due:
+            if self.stale or self._closed:
+                return
+            self._read_at[rec["path"]] = now
+            got = self._reread(rec)
+            if got is None:
+                return
+            with self._lock:
+                if self._dirty.get(rec["path"]) is not rec:
+                    continue                             # a newer record came meanwhile: it is told, or read next
+                del self._dirty[rec["path"]]
+                self._apply(got)
 
     def feed_event(self, event) -> None:
         """the data of one kit.state event (or the event as Client.events gives it)"""
+        if self._closed:
+            return
         data = event
         if isinstance(event, dict) and isinstance(event.get("data"), dict) and "items" not in event \
                 and "more" not in event:
@@ -1487,6 +1551,8 @@ class Mirror(Store):
         False: it did not (error says why, stale is True, tick tries again)"""
         if self.game is None:
             return True
+        if self._closed:
+            return False
         with self._sync:
             ok = self._read(full)
         self._tell()
@@ -1552,6 +1618,7 @@ class Mirror(Store):
             if before is not None and seq < before:
                 found += 1
             self._remember(seq, (rec["path"], rec.get("t")))
+            self._unmark(rec)
             if self._apply(rec) or "note" in rec:
                 new += 1
         seq = _seq_in(c)
@@ -1592,13 +1659,14 @@ class Mirror(Store):
             self._install(branches, s0)
             self._forget()
             self._floors = floors
+            self._dirty = {path: rec for path, rec in self._dirty.items() if rec["seq"] > self._floor_at(path)}
             self.epoch = epoch if epoch is not None else self.epoch
             self._sure = s0
             self.seq = max(self.seq, s0)
             new, _ = self._items(c)
             self.ready = True
             self.reads += 1
-            self._lease_at = self.clock.now() + (self.lease / 2 if self.lease else 0)
+            self._lease_at = self.clock.now() + self.lease * RENEW
         return {"full": True, "new": new, "lost": lost, "reload": reload, "ended": ended, "epoch": self.epoch,
                 "seq": self.seq}
 
@@ -1673,12 +1741,15 @@ class Mirror(Store):
     # ---- time
 
     def tick(self) -> None:
-        self._maintain()
+        if self._closed:
+            return
+        self._maintain(marked=True)
         super().tick()
 
-    def _maintain(self) -> None:
-        """what is due: the first read and its retries, the watch, a check of a gap that may be none"""
-        if self.game is None or (self.usable is not None and not self.usable()) \
+    def _maintain(self, marked: bool = False) -> None:
+        """what is due: the first read and its retries, the watch, a check of a gap that may be none; marked (a
+        tick's): the cells whose records came cut, so that those that came together are read once"""
+        if self.game is None or self._closed or (self.usable is not None and not self.usable()) \
                 or not self._sync.acquire(blocking=False):
             return
         try:
@@ -1691,6 +1762,8 @@ class Mirror(Store):
                     self._renew(now)
                 if self._doubt and not self.stale and now >= self._verify_at:
                     self._read(False)
+            if marked and self._dirty and self.ready and not self.stale:
+                self._read_marked(now)
         finally:
             self._sync.release()
         self._tell()
@@ -1701,13 +1774,12 @@ class Mirror(Store):
         except Exception as e:
             self._failed(e)
             return
-        self._lease_at = now + self.lease / 2
+        self._lease_at = now + self.lease * RENEW
         seq, epoch = _seq_in(answer), _epoch_in(answer)
         if (epoch is not None and self.epoch is not None and epoch != self.epoch) or \
                 (seq is not None and seq < self._sure):  # another session: the game counts from 1 again
             self._read(True, anew=True)
-        elif epoch is None or (seq is not None and seq > self._sure):
-            self._doubt = True     # it named no epoch, or the tree moved on: one check (a record nothing followed)
+        # else nothing more is read: a gap shows by the prev of the next record heard (or a jump, fed without prev)
 
     # ---- machines in the copy
 
@@ -1723,7 +1795,9 @@ class Mirror(Store):
         return MachineView(self, name)
 
     def close(self) -> None:
-        """ends what follow() started for it (its thread, its long-poll)"""
+        """ends what follow() started for it (its thread, its long-poll), and the mirror itself: what is still fed to
+        it (follow()'s ext.on stays with the extension) is dropped, nothing more is read or renewed"""
+        self._closed = True
         for part in (self.ticker, self.pump):
             if part is not None:
                 part.stop()

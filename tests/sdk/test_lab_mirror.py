@@ -387,7 +387,7 @@ class FirstRead(unittest.TestCase):
         m.on_sync(infos.append)
         m.tick()
         self.assertEqual(game.calls, [
-            ("lab.state.watch", {"prefixes": [DRIVE], "seconds": 60.0, "who": m.who}),      # a lease of its own
+            ("lab.state.watch", {"prefixes": [DRIVE], "seconds": 600.0, "who": m.who}),     # a lease of its own
             ("lab.state.get", {"prefix": DRIVE}),
             ("lab.state.changes", {"since": 4, "prefixes": [DRIVE]})])
         self.assertEqual((m.ready, m.stale, m.epoch, m.seq, m.reads), (True, False, 1, 4, 1))
@@ -396,7 +396,7 @@ class FirstRead(unittest.TestCase):
                                   "seq": 4}])
         m.tick()
         self.assertEqual(len(game.calls), 3)                                        # nothing is due
-        self.assertEqual(game.leases, {m.who: {DRIVE: 60.0}})
+        self.assertEqual(game.leases, {m.who: {DRIVE: 600.0}})
 
     def test_what_differs_is_told_as_records(self):
         game, m = pair(["sm.act", "ui"], feed=False)
@@ -648,10 +648,10 @@ class Reloads(unittest.TestCase):
             with self.subTest(epochs=epochs):
                 game, m = self.follow(epochs=epochs)
                 game.reload()
-                game.advance(24.0)
+                game.advance(474.0)
                 m.tick()
                 self.assertEqual(m.epoch, 1)                                        # nothing told it yet
-                game.advance(1.5)                                                   # half the lease
+                game.advance(1.5)                                                   # 80 % of the lease
                 m.tick()
                 self.check(game, m)
                 self.assertEqual(m.snapshot(), {})
@@ -661,7 +661,7 @@ class Reloads(unittest.TestCase):
         game.answer("state.changes", lambda args: {k: v for k, v in game.tree.changes(
             args.get("since") or 0, args.get("prefixes")).items() if k != "epoch"})
         game.reload()
-        game.advance(25.0)
+        game.advance(475.0)
         m.tick()                                                                    # the watch's seq went back
         self.assertEqual([(i["reload"], i["ended"]) for i in self.infos], [(True, ["act.drive"])])
         self.assertEqual(self.records[:2], [(f"{DRIVE}.phase", "failed", None, "reload"),
@@ -732,7 +732,7 @@ class Away(unittest.TestCase):
     def test_a_copy_that_was_read_goes_stale_and_catches_up(self):
         game, m = pair()
         game.set(f"{DRIVE}.run", 1)
-        game.advance(31.0)
+        game.advance(481.0)
         game.down = True
         with quiet():
             m.tick()                                                                # the watch's renewal fails
@@ -744,48 +744,70 @@ class Away(unittest.TestCase):
             m.tick()
         self.assertEqual((m.stale, m.get(f"{DRIVE}.phase"), m.reads), (False, "running", 1))   # no whole read
 
+    def test_a_reload_cuts_the_retrys_wait_short(self):
+        """reads failed one after another (the next try is 30 s away), then the game reloaded: its first record asks
+        at once, so the copy is not of the old session for long; one try for that epoch, not one per record"""
+        game, m = pair(epochs=True)
+        game.machine("act.drive", run=1, phase="running")
+        game.down = True
+        with quiet():
+            for _ in range(5):
+                m.resync()
+            self.assertTrue(m.stale)
+            game.reload()
+            base = len(game.calls)
+            game.set(f"{DRIVE}.run", 1)                                             # the new session's first record
+            self.assertEqual(names(game, base), ["lab.state.changes"])              # tried at once (down still)
+            game.set(f"{DRIVE}.state", "x")
+            game.advance(0.5)
+            m.tick()
+            self.assertEqual(names(game, base), ["lab.state.changes"])              # the retry's wait holds again
+            game.down = None
+            game.advance(1.0)
+            m.tick()
+        self.assertEqual((m.epoch, m.stale, m.get(f"{DRIVE}.state")), (2, False, "x"))
+
 
 class Lease(unittest.TestCase):
-    def test_renewed_at_half(self):
+    def test_renewed_at_four_fifths(self):
+        """600 s (WuxianKit's longest), renewed at 480: one call every 8 minutes"""
         game, m = pair(epochs=True)
         game.set(f"{DRIVE}.run", 1)
         watches = []
-        for _ in range(100):
+        for _ in range(1500):
             game.advance(1.0)
             before = len(game.asked("state.watch"))
             m.tick()
             if len(game.asked("state.watch")) > before:
                 watches.append(game.clock.now())
-        self.assertEqual(watches, [30.0, 60.0, 90.0])
+        self.assertEqual(watches, [480.0, 960.0, 1440.0])
         self.assertEqual(set(names(game, 3)), {"lab.state.watch"})                  # the tree stood still: no more asked
-        self.assertEqual(game.leases[m.who][DRIVE], 150.0)
+        self.assertEqual(game.leases[m.who][DRIVE], 2040.0)
         self.assertEqual({a["who"] for a in game.asked("state.watch")}, {m.who})    # the same name each time
+        self.assertEqual({a["seconds"] for a in game.asked("state.watch")}, {600.0})
 
-    def test_a_watch_that_names_no_epoch_is_followed_by_a_check(self):
+    def test_a_watch_that_names_no_epoch_reads_nothing_more(self):
         game, m = pair()
         game.set(f"{DRIVE}.run", 1)
         game.answer("state.watch", lambda args: {"seq": game.seq})                  # (WuxianKit's names it)
-        game.advance(30.0)
+        game.advance(480.0)
         m.tick()
-        self.assertEqual(names(game, 3), ["lab.state.watch", "lab.state.changes"])
-        self.assertEqual(game.calls[-1][1], {"since": 1, "prefixes": [DRIVE], "epoch": 1})
+        self.assertEqual(names(game, 3), ["lab.state.watch"])
 
-    def test_a_record_nothing_followed_is_found_at_the_renewal(self):
+    def test_the_renewal_reads_nothing_more_the_next_records_prev_finds_the_gap(self):
         game, m = pair(epochs=True, prevs=True)
         game.machine("act.drive", run=1, phase="running", pub={"keys": {"W": True}})
         base = len(game.calls)
         game.lose(1)
         game.set(f"{DRIVE}.pub.keys", {})                                           # lost, and nothing comes after it
-        game.advance(29.0, step=1.0)
-        m.tick()
-        self.assertEqual((len(game.calls), m.get(f"{DRIVE}.pub.keys")), (base, {"W": True}))
-        game.advance(1.0)
-        m.tick()                                                                    # the watch: the tree moved on
+        game.set("ui.hover", 1)                                                     # (the tree moves on elsewhere)
+        game.advance(480.0, step=1.0)
+        m.tick()                                                                    # the watch: nothing more is read
+        self.assertEqual(names(game, base), ["lab.state.watch"])
+        self.assertEqual(m.get(f"{DRIVE}.pub.keys"), {"W": True})
+        game.beat("act.drive")                                                      # its prev was never seen here
         self.assertEqual(names(game, base), ["lab.state.watch", "lab.state.changes"])
         self.assertEqual(m.get(f"{DRIVE}.pub.keys"), [])
-        game.advance(30.0)
-        m.tick()
-        self.assertEqual(names(game, base), ["lab.state.watch", "lab.state.changes", "lab.state.watch"])
 
     def test_who(self):
         game = lab.FakeGame()
@@ -814,7 +836,7 @@ class Lease(unittest.TestCase):
         m.use_clock(clock)
         m.tick()                                                                    # what was due is due now
         self.assertEqual(names(game, 3), ["lab.state.watch"])
-        clock.advance(29.0)
+        clock.advance(479.0)
         m.tick()
         self.assertEqual(len(game.calls), 4)
 
@@ -979,7 +1001,7 @@ class FollowingAnExtension(unittest.TestCase):
         self.assertEqual((self.m.ready, self.m.stale), (True, False))
         self.assertEqual([c["cap"] for c in self.t.calls],
                          ["lab.state.watch", "lab.state.get", "lab.state.get", "lab.state.changes"])
-        self.assertEqual(self.t.calls[0]["args"], {"prefixes": [DRIVE, "ui.window.MailFrame"], "seconds": 60.0,
+        self.assertEqual(self.t.calls[0]["args"], {"prefixes": [DRIVE, "ui.window.MailFrame"], "seconds": 600.0,
                                                    "who": self.m.who})
         self.assertRegex(self.m.who, r"^act\.\d+$")                                # the extension's id and a number
         self.assertEqual(self.m.snapshot(DRIVE), {"run": 1, "phase": "running"})
@@ -1048,10 +1070,13 @@ class FollowingAnExtension(unittest.TestCase):
                          {"machine": "act.drive", "run": 2, "phase": "done", "state": "walking", "reason": "done"})
         self.assertEqual({k: remote.status("act.drive")[k] for k in ("machine", "run", "seq")},
                          {"machine": "act.drive", "run": 2, "seq": 4})
-        self.assertEqual(remote.wait_end("act.drive", run=2), {"ok": True, "machine": "act.drive", "run": 2,
-                                                               "phase": "done", "reason": "done"})
+        asked = len(self.game.calls)
+        with self.assertRaises(RuntimeError):                                       # an extension hears no bus event:
+            remote.wait_end("act.drive", run=2)                                     # a wait it cannot see through is
+        with self.assertRaises(RuntimeError):                                       # refused, nothing asked
+            remote.wait({"path": f"{DRIVE}.phase", "eq": "done"})
+        self.assertEqual(len(self.game.calls), asked)
         self.assertEqual(remote.wait_end("act.drive", run=2, block=False)["ended"], True)   # as it came
-        self.assertEqual(remote.wait({"path": f"{DRIVE}.phase", "eq": "done"}), {"ok": True, "seq": 4})
         self.assertEqual(remote.wait({"path": f"{DRIVE}.phase", "eq": "x"}, block=False), {"wait": 1, "seq": 4})
         self.game.begin("act.drive", "walking")
         self.assertEqual(remote.post("act.drive", 3, "halted", {"why": "link"}), {"run": 3, "phase": "running"})
@@ -1077,26 +1102,45 @@ class FollowingAnExtension(unittest.TestCase):
         module = type(sys)("guide_state_example")
         with mock.patch.dict(sys.modules, {"wuxiankit": wk}):
             exec(compile(code, "local-extension.md", "exec"), module.__dict__)
-        self.addCleanup(module.drive.close)
-        self.assertTrue(module.drive.ticker._thread.is_alive())                     # as it runs for real
+        self.addCleanup(module.mail.close)
+        self.assertTrue(module.mail.ticker._thread.is_alive())                      # as it runs for real
         t = wk.ExtensionTest(module.ext)
         self.addCleanup(t.close)
         game = lab.FakeGame(t)
-        game.take(module.drive)                                                     # the test's: no thread, its clock
-        self.assertIsNone(module.drive.ticker._thread)
-        self.assertIs(module.drive.clock, game.clock)
+        game.take(module.mail)                                                      # the test's: no thread, its clock
+        self.assertIsNone(module.mail.ticker._thread)
+        self.assertIs(module.mail.clock, game.clock)
         self.assertEqual(t.check_description(), [])
-        self.assertEqual(module.ext.describe()["hears"], [{"entry": "state:sm.act_game.drive"}])
-        game.machine("act_game.drive", run=1, phase="running", state="walking", pub={"keys": {"W": True}})
-        self.assertEqual(t.call("where"), {"phase": "running", "state": "walking", "keys": {"W": True}})
-        game.machine("act_game.drive", phase="failed", end={"reason": "blocked", "detail": "a wall"})
-        self.assertEqual(t.call("arrived", {"seconds": 5}), {"ok": True, "run": 1, "phase": "failed",
-                                                             "reason": "blocked", "detail": "a wall"})
-        game.advance(31.0)                                                          # taken: advance ticks it
+        self.assertEqual(module.ext.describe()["hears"], [{"entry": "state:sm.mail_game.collect"}])
+        game.machine("mail_game.collect", run=1, phase="running", state="taking", pub={"want": {"count": 3}})
+        self.assertEqual(t.call("status"), {"phase": "running", "state": "taking", "want": {"count": 3}})
+        game.machine("mail_game.collect", phase="failed", end={"reason": "blocked", "detail": "bags full"})
+        self.assertEqual(t.call("collected", {"seconds": 5}), {"ok": True, "run": 1, "phase": "failed",
+                                                               "reason": "blocked", "detail": "bags full"})
+        game.advance(481.0)                                                         # taken: advance ticks it
         self.assertEqual([c["cap"] for c in t.calls][-1], "lab.state.watch")        # (the watch's renewal)
         for word in ("lab.PREFIX", "lab.sm.Machine", "lab.sm.Executor", "lab.FakeGame", "kit.state", "reload",
                      "lab.Game.of(ext)", "prev", "epoch", "cut: true", "kit.state.waited", "game.begin("):
             self.assertIn(word, text)
+
+    def test_closed_it_hears_reads_and_renews_nothing(self):
+        """follow()'s ext.on stays with the extension: what it still hears after close() is dropped"""
+        self.t.initialize()
+        self.game.machine("act.drive", run=1, phase="running")
+        self.assertTrue(self.m.ready)
+        self.m.close()
+        asked = len(self.t.calls)
+        self.game.lose(1)
+        self.game.set(f"{DRIVE}.phase", "lost")
+        self.game.set(f"{DRIVE}.state", "x" * 600)                                  # a gap, then a cut value
+        self.game.reload()
+        self.game.set(f"{DRIVE}.run", 2)                                            # another epoch
+        self.t.settle()
+        for _ in range(4):
+            self.clock.advance(300.0)                                               # renewals were due
+            self.m.tick()
+        self.assertFalse(self.m.resync(full=True))
+        self.assertEqual((len(self.t.calls), self.m.snapshot(DRIVE)), (asked, {"run": 1, "phase": "running"}))
 
     def test_with_its_ticker_and_the_real_clock(self):
         ext = wk.Extension("live", folder=self.ext.folder)
