@@ -91,7 +91,7 @@ const out = {};
     version: '0.9.13', client: { name: 'claude-code', version: '2.1.312' }, package: 'C:/wt/r13/src/wuxianworkshop',
     pythonpath: 'C:/wt/r13/src' }));
   out.agentElsewhere = strip();
-  st.status = status({ severity: 'pending', action: 'restart_agent', id: 'mcp' }, named('code', { pid: 99, state: 'failed',
+  st.status = status({ severity: 'pending', action: 'restart_agent', id: 'mcp' }, named('code', { pid: 99, state: 'code_error',
     version: '0.10.4', client: null, package: 'C:/ws/src/wuxianworkshop', pythonpath: null }));
   out.agentFailed = strip();
   st.status = status({ severity: 'update', action: 'update', id: 'wuxiankit' });

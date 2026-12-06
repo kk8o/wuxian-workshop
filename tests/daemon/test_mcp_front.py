@@ -397,7 +397,7 @@ class Daemon(unittest.TestCase):
     def test_agent_state(self):
         self.assertIsNone(agent_state(self.rec(), self.V))
         self.assertEqual(agent_state(self.rec(changed=True), self.V), "renewing")
-        self.assertEqual(agent_state(self.rec(changed=True, failed=dict(error="x")), self.V), "failed")
+        self.assertEqual(agent_state(self.rec(changed=True, failed=dict(error="x")), self.V), "code_error")
         self.assertEqual(agent_state(self.rec(version="0.9.13"), self.V), "elsewhere")
         self.assertEqual(agent_state(self.rec(front=None, changed=True), self.V), "stale")
         self.assertEqual(agent_state(self.rec(front=None, version="0.9.13"), self.V), "stale")

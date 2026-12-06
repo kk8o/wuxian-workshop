@@ -1407,7 +1407,7 @@ function appState() {
       return t('{n} 个会话', { n: list.length }) + (behind ? ' · ' + t('{n} 个工具待刷新', { n: behind }) : '');
     },
     get sessionStale() {
-      return ((this.access.data && this.access.data.servers) || []).filter((x) => ['stale', 'failed', 'elsewhere'].includes(x.state)).length;
+      return ((this.access.data && this.access.data.servers) || []).filter((x) => ['stale', 'code_error', 'elsewhere'].includes(x.state)).length;
     },
     get sessionShort() {                       // the list's foot: how many sessions, how many to restart
       const n = ((this.access.data && this.access.data.servers) || []).length;
@@ -1444,12 +1444,12 @@ function appState() {
     },
     accessState(s) {
       return { current: t('最新'), behind: t('待刷新'), stale: t('需重启'), no_kit: t('无扩展工具'),
-        unlisted: t('未取工具'), renewing: t('更新中'), failed: t('新代码出错'), elsewhere: t('旧版代码') }[s.state] || s.state;
+        unlisted: t('未取工具'), renewing: t('更新中'), code_error: t('新代码出错'), elsewhere: t('旧版代码') }[s.state] || s.state;
     },
     accessTip(s) {
       if (s.state === 'stale') return t('此 MCP 进程由旧版无限工坊启动，不会自动更新。在 Agent 中重启该会话一次，之后代码更新会自动替换。');
       if (s.state === 'renewing') return t('代码已更新：空闲时自动换成新进程，并通知 Agent 刷新工具。');
-      if (s.state === 'failed') return t('新代码无法启动，仍在使用旧进程：') + (s.error || '');
+      if (s.state === 'code_error') return t('新代码无法启动，仍在使用旧进程：') + (s.error || '');
       if (s.state === 'elsewhere') return t('此进程运行 {path} 中的旧版代码。请在「接入 Agent」中重新接入，或更新该处代码。', { path: s.pythonpath || s.package || '?' });
       if (s.state === 'behind' && this.access.data && !this.access.data.kit) return t('游戏中已不再运行扩展框架，wk_ 工具已失效。支持列表变化通知的 Agent 会自动刷新，否则请重启会话。');
       if (s.state === 'behind') return t('工具来自另一版扩展清单。支持列表变化通知的 Agent 会自动刷新，否则请重启会话。');
@@ -1459,7 +1459,7 @@ function appState() {
       return t('工具与游戏中的扩展框架一致。');
     },
     accessPill(s) {
-      return { current: 'ok', behind: 'warn', no_kit: 'warn', stale: 'warn', unlisted: 'off', renewing: 'off', failed: 'warn',
+      return { current: 'ok', behind: 'warn', no_kit: 'warn', stale: 'warn', unlisted: 'off', renewing: 'off', code_error: 'warn',
         elsewhere: 'warn' }[s.state] || '';
     },
     loc(o) {                                   // a catalog's {zh, en} text in the language in force

@@ -13,13 +13,13 @@ from .. import compat, extensions
 from .api import ApiError
 
 
-NEEDS = ("stale", "failed", "elsewhere")      # the states of a stdio MCP server that the player has to see to
+NEEDS = ("stale", "code_error", "elsewhere")      # the states of a stdio MCP server that the player has to see to
 
 
 def agent_state(record, version):
     """what a stdio MCP server's report (mcp_report's record) says against this program's version: None (current),
-    renewing (under a front, the source changed: a new worker takes over by itself), failed (that new code does not
-    start), elsewhere (under a front, older code that did not change: the agent's entry starts another copy), stale
+    renewing (under a front, the source changed: a new worker takes over by itself), code_error (that new code does
+    not start), elsewhere (under a front, older code that did not change: the agent's entry starts another copy), stale
     (no front, or a front too old, with older or changed code: the agent's session has to start it again)"""
     from ..mcp import front as fronts                 # (the standard library only: no MCP package needed here)
     order = compat.compare(record.get("version"), version)
@@ -33,7 +33,7 @@ def agent_state(record, version):
     if front is None or not isinstance(front.get("version"), int) or front["version"] < fronts.FRONT:
         return "stale"
     if changed:
-        return "failed" if isinstance(front.get("failed"), dict) else "renewing"
+        return "code_error" if isinstance(front.get("failed"), dict) else "renewing"
     return "elsewhere"
 
 
@@ -143,7 +143,7 @@ class AgentAccess:
 
     def agents_seen(self):
         """{seen, stale, procs}: the agents of the MCP servers that serve them now, how many stdio ones the player has to
-        see to (agent_state: stale, failed, elsewhere; renewing ones take new code by themselves), and those
+        see to (agent_state: stale, code_error, elsewhere; renewing ones take new code by themselves), and those
         [{pid, state, version, client, package, pythonpath, error}]"""
         stale = seen = 0
         procs = []
@@ -317,7 +317,7 @@ class AgentAccess:
 
     def access_row(self, kind, record, agent, kit):
         """one agent of an MCP server (a Presence record; None: a server no agent has talked to yet), and its state: stale,
-        failed, elsewhere, renewing (agent_state: older or changed code), unlisted (it has not asked for the
+        code_error, elsewhere, renewing (agent_state: older or changed code), unlisted (it has not asked for the
         tools yet), no_kit (the tools it got have no wk_ ones though the game has WuxianKit), behind (they came from
         another manifest, or the game runs no WuxianKit any more: an agent that hears of list changes lists them again on
         its own, others need a restart), current. What it got is its last tool list"""

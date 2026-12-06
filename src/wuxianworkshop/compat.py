@@ -38,7 +38,7 @@ The judge (judge()) is a pure function over a plain snapshot of what the daemon 
      "extensions": ["<Folder>", ...],      # extension addons the game's WuxianKit reports that the catalog does not list
      "local": [{"id", "title", "version", "requires": {workshop?, kit?}, "addons": ["<Folder>", ...],
                 "drives": it drives an app in the game (an apps[].driver "local")}],
-     "agents": {"seen": n, "stale": n, "procs": [{pid, state: stale | failed | elsewhere, version, client, package,
+     "agents": {"seen": n, "stale": n, "procs": [{pid, state: stale | code_error | elsewhere, version, client, package,
                 pythonpath, error}]} | None}
 
 and gives status.versions (I2): {next, items}. Items in this order: workshop, bridge (WoWBridge), kit (WuxianKit),
@@ -727,7 +727,7 @@ def kit_state(entry, kit):
     return "needs_kit" if want and kit is not None and not met(want, kit) else None
 
 
-AGENT_FIX = {"stale": "restart", "elsewhere": "config", "failed": "code"}
+AGENT_FIX = {"stale": "restart", "elsewhere": "config", "code_error": "code"}
 
 
 def agent_note(proc):
@@ -741,7 +741,7 @@ def agent_note(proc):
     state = proc.get("state")
     if state == "elsewhere":
         return f"{at} runs an older copy than the App: connect the agent again from the App (接入 Agent) or update that copy"
-    if state == "failed":
+    if state == "code_error":
         lines = [x.strip() for x in str(proc.get("error") or "").splitlines() if x.strip()]
         return f"{at} keeps its old code: the new code does not start ({(lines or ['?'])[-1][:200]})"
     if not proc:

@@ -87,13 +87,13 @@ Agent 按会话启动 `wuxian mcp`（stdio）。这个进程只跑启动时的�
 | 判定 | 条件 | App 的说法 |
 |---|---|---|
 | `renewing` 待替换 | 有监工，源码变了 | 不提示（几秒内自动换） |
-| `failed` 新代码无法启动 | 有监工，源码变了，监工记了失败 | 修好代码后自动替换 |
+| `code_error` 新代码无法启动 | 有监工，源码变了，监工记了失败 | 修好代码后自动替换 |
 | `elsewhere` 代码来自别处 | 有监工，源码没变，版本却低于 App | 检查 Agent 的 MCP 配置：它启动的是 `where.package` |
 | `stale` 需重启 | 没有监工（旧版启动的进程）或监工协议过旧，且版本低于 App 或源码变了 | 在 Agent 中重启该会话一次，之后自动更新 |
 
 横幅只为后三种出现，并说出进程：客户端、pid、版本、代码位置（包路径；有 PYTHONPATH 时一并写出）。旧版进程不报 `where`，只有客户端、pid、版本。
 
-`status.mcp`（Agent 自己看到的）：`renewing` 时 `stale: false`、带 `renewing: true`；`failed` / `elsewhere` / `stale` 各自的 `why` 与 `action`。
+`status.mcp`（Agent 自己看到的）：`renewing` 时 `stale: false`、带 `renewing: true`；`code_error` / `elsewhere` / `stale` 各自的 `why` 与 `action`。
 
 ### 监工自己的过期
 
