@@ -287,7 +287,7 @@ WHEN_MOST = 8                          # conditions of one when
 WHEN_VALUES = 16                       # values of one condition's list
 HEARS_MOST = 16                        # the hears of one extension's description
 HEAR_HINT = ("one entry <source>:<what>: game:combat (a topic), game:combat.start (a kind), game:* (all), route:step, "
-             "chat:guild, bus:path.arrived, bus:path.* (a prefix) or a source of an extension on this computer such as "
+             "chat:guild, bus:mail.arrived, bus:mail.* (a prefix) or a source of an extension on this computer such as "
              "voice:said (what: lowercase letters, digits, _ and dots, or *); the state tree by a path, "
              "state:ui.window.MailFrame (its segments as the tree writes them, capitals too)")
 # the state tree's source (the lab module state's, a preview): heard by a path prefix, state:ui.window.MailFrame: that
@@ -358,7 +358,7 @@ def hear_problem(entry):
         return f"{entry!r} is no hear entry"
     source, what = parts
     if source == "bus" and (what == "*" or not re.match(r"[a-z]", what)):
-        return f"{entry}: the bus is heard by a topic such as path.arrived or a prefix such as path.* (not *)"
+        return f"{entry}: the bus is heard by a topic such as mail.arrived or a prefix such as mail.* (not *)"
     if source == "bus" and what.split(".", 1)[0] in BUS_OWN:
         return f"{entry}: an app cannot hear the bus's kit.* or app.* topics (WuxianKit's own and the apps' wakes)"
     return None
@@ -465,14 +465,14 @@ def check_hears(raw, out, where="initialize: hears"):
         return None
     if not isinstance(raw, list):
         out.append(problem("error", where, "hears is a list of what the extension hears while it runs",
-                           '[{"entry": "bus:path.arrived"}, {"entry": "game:combat.start", "when": {...}}] (the '
+                           '[{"entry": "bus:mail.arrived"}, {"entry": "game:combat.start", "when": {...}}] (the '
                            "SDK's @ext.on writes it)"))
         return None
     hears, seen = [], set()
     for i, h in enumerate(raw):
         at = f"{where}[{i}]"
         if not isinstance(h, dict):
-            out.append(problem("error", at, "a hear is a JSON object {entry, when?}", '{"entry": "bus:path.arrived"}'))
+            out.append(problem("error", at, "a hear is a JSON object {entry, when?}", '{"entry": "bus:mail.arrived"}'))
             continue
         extra = sorted(str(k) for k in h if k not in ("entry", "when"))
         if extra:
@@ -495,7 +495,7 @@ def check_hears(raw, out, where="initialize: hears"):
         hears.append(dict(entry=entry, **({"when": when} if when else {})))
     if len(hears) > HEARS_MOST:
         out.append(problem("error", where, f"at most {HEARS_MOST} hears (it gave {len(hears)})",
-                           "hear a wider entry (bus:path.* rather than each topic) and tell them apart in the "
+                           "hear a wider entry (bus:mail.* rather than each topic) and tell them apart in the "
                            "function"))
         return None
     return hears or None

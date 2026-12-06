@@ -11,7 +11,7 @@ from tests.daemon.test_local_api import SOURCES_MANIFEST, LocalDaemon, kit_refus
 from tests.local.util import until
 from wuxianworkshop.local.manifest import use_kit
 
-HEARS = [{"entry": "bus:path.arrived"}, {"entry": "hx:said", "when": {"data.text": "hi"}}]
+HEARS = [{"entry": "bus:mail.arrived"}, {"entry": "hx:said", "when": {"data.text": "hi"}}]
 
 
 class Hears(LocalDaemon, unittest.TestCase):
@@ -33,11 +33,11 @@ class Hears(LocalDaemon, unittest.TestCase):
     def test_heard_while_it_runs(self):
         self.add("hx", hears=HEARS)
         self.ok("POST", "/api/local/call", {"cap": "hx.echo", "args": {"text": ""}})     # it starts
-        self.assertTrue(until(lambda: self.hearing() == ["bus:path.arrived"]), self.kit.calls)  # hx:said is local
-        arrived = {"id": 7, "source": "bus", "topic": "path.arrived", "data": {"node": 3}, "time": 1}
-        self.items({"id": 6, "source": "bus", "topic": "path.stuck", "data": {}, "time": 1}, arrived)
+        self.assertTrue(until(lambda: self.hearing() == ["bus:mail.arrived"]), self.kit.calls)  # hx:said is local
+        arrived = {"id": 7, "source": "bus", "topic": "mail.arrived", "data": {"node": 3}, "time": 1}
+        self.items({"id": 6, "source": "bus", "topic": "mail.full", "data": {}, "time": 1}, arrived)
         self.assertTrue(until(lambda: len(self.heard()) == 1))
-        self.assertEqual(self.heard(), [{"entry": "bus:path.arrived", "item": arrived}])
+        self.assertEqual(self.heard(), [{"entry": "bus:mail.arrived", "item": arrived}])
         self.ok("POST", "/api/local/call", {"cap": "hx.emit", "args": {"text": "no"}})  # its when does not hold
         self.ok("POST", "/api/local/call", {"cap": "hx.emit", "args": {"text": "hi"}})
         self.assertTrue(until(lambda: len(self.heard()) == 2))
@@ -59,10 +59,10 @@ class Hears(LocalDaemon, unittest.TestCase):
         self.ok("POST", "/api/reactions/set", {"hear": "game:quest", "call": "sense.bags"})
         self.add("hx", hears=HEARS)
         self.ok("POST", "/api/local/call", {"cap": "hx.echo", "args": {"text": ""}})
-        self.assertTrue(until(lambda: self.hearing() == ["bus:path.arrived", "game:quest"]), self.kit.calls)
+        self.assertTrue(until(lambda: self.hearing() == ["bus:mail.arrived", "game:quest"]), self.kit.calls)
         self.kit.calls.clear()
         self.kit.emit("kit.app", {"app": "reactions", "on": False, "why": "expired"})
-        self.assertTrue(until(lambda: self.hearing() == ["bus:path.arrived", "game:quest"]), self.kit.calls)
+        self.assertTrue(until(lambda: self.hearing() == ["bus:mail.arrived", "game:quest"]), self.kit.calls)
         self.kit.calls.clear()
         self.kit.emit("kit.app", {"app": "reactions", "on": False, "why": "stopped"})   # (not opened again for that)
         self.ok("GET", "/api/local")
@@ -76,23 +76,23 @@ class Hears(LocalDaemon, unittest.TestCase):
         return [r.get("error") for r in self.ok("GET", "/api/reactions")["reactions"]]
 
     def test_over_one_apps_limit_merged(self):
-        hears = [{"entry": f"bus:path.{w}"} for w in ("arrived", "manual", "stuck")] + \
+        hears = [{"entry": f"bus:mail.{w}"} for w in ("arrived", "opened", "full")] + \
                 [{"entry": "game:kill"}, {"entry": "game:danger"}] + \
                 [{"entry": f"bus:t{n}"} for n in range(1, 12)]                            # 16, with a reaction 17
         self.ok("POST", "/api/reactions/set", {"hear": "game:quest", "call": "sense.bags"})
         self.add("hx", hears=hears)
         self.ok("POST", "/api/local/call", {"cap": "hx.echo", "args": {"text": ""}})
-        merged = sorted(["bus:path.*", "game:combat", "game:quest"] + [f"bus:t{n}" for n in range(1, 12)])
+        merged = sorted(["bus:mail.*", "game:combat", "game:quest"] + [f"bus:t{n}" for n in range(1, 12)])
         self.assertTrue(until(lambda: self.opened().get("reactions") == merged), self.kit.calls)
         self.assertEqual(list(self.opened()), ["reactions"])
         self.assertEqual(self.reaction_errors(), [None])                                  # nothing refused
         self.assertNotIn("hears_refused", self.row())
-        manual = {"id": 3, "source": "bus", "topic": "path.manual", "data": {}, "time": 1}
+        manual = {"id": 3, "source": "bus", "topic": "mail.opened", "data": {}, "time": 1}
         kill = {"id": 4, "source": "game", "topic": "combat", "kind": "kill", "data": {}, "time": 1}
-        self.items({"id": 2, "source": "bus", "topic": "path.other", "data": {}, "time": 1}, manual,
+        self.items({"id": 2, "source": "bus", "topic": "mail.other", "data": {}, "time": 1}, manual,
                    {"id": 5, "source": "game", "topic": "combat", "kind": "death", "data": {}, "time": 1}, kill)
         self.assertTrue(until(lambda: len(self.heard()) == 2))
-        self.assertEqual([h["entry"] for h in self.heard()], ["bus:path.manual", "game:kill"])   # not the others
+        self.assertEqual([h["entry"] for h in self.heard()], ["bus:mail.opened", "game:kill"])   # not the others
 
     def test_over_one_apps_limit_shared_out(self):
         hears = [{"entry": f"bus:z{n}"} for n in range(1, 17)]                           # 16, with two reactions 18
@@ -129,10 +129,10 @@ class Hears(LocalDaemon, unittest.TestCase):
     def test_what_the_catalog_says_the_game_refuses_stays_out(self):
         self.svc.kitside.kit_manifest_known = lambda: SOURCES_MANIFEST
         self.ok("POST", "/api/reactions/set", {"hear": "game:quest", "call": "sense.bags"})
-        self.add("hx", hears=[{"entry": "bus:path.arrived"}, {"entry": "game:combat.begin"},
+        self.add("hx", hears=[{"entry": "bus:mail.arrived"}, {"entry": "game:combat.begin"},
                               {"entry": "voice:said"}])                               # a typo; no extension voice
         self.ok("POST", "/api/local/call", {"cap": "hx.echo", "args": {"text": ""}})
-        self.assertTrue(until(lambda: self.hearing() == ["bus:path.arrived", "game:quest"]), self.kit.calls)
+        self.assertTrue(until(lambda: self.hearing() == ["bus:mail.arrived", "game:quest"]), self.kit.calls)
         self.assertTrue(until(lambda: "hears_refused" in self.row()))
         refused = self.row()["hears_refused"]
         self.assertEqual([r["entry"] for r in refused], ["game:combat.begin", "voice:said"])
@@ -154,9 +154,9 @@ class Hears(LocalDaemon, unittest.TestCase):
         self.addCleanup(use_kit, None)                                    # (the rules it takes with the manifest)
         self.addCleanup(setattr, self.svc, "kit_sources", None)
         self.svc.kit_manifest_used(SOURCES_MANIFEST)
-        self.add("hx", hears=[{"entry": "bus:path.arrived"}, {"entry": "state:sm.act.drive"}])
+        self.add("hx", hears=[{"entry": "bus:mail.arrived"}, {"entry": "state:sm.act.collect"}])
         self.ok("POST", "/api/local/call", {"cap": "hx.echo", "args": {"text": ""}})
-        self.assertTrue(until(lambda: self.hearing() == ["bus:path.arrived"]), self.kit.calls)
+        self.assertTrue(until(lambda: self.hearing() == ["bus:mail.arrived"]), self.kit.calls)
         self.assertTrue(until(lambda: "hears_refused" in self.row()))
         self.assertIn("lab module state", self.row()["hears_refused"][0]["why"])
         on = dict(SOURCES_MANIFEST, revision="r5", extensions=[
@@ -166,14 +166,14 @@ class Hears(LocalDaemon, unittest.TestCase):
         takes = lambda entry: None if entry.startswith("state:") else kit_refuses(entry)     # the game has it now
         with mock.patch("tests.daemon.test_local_api.kit_refuses", takes):
             self.svc.kit_manifest_used(on)                                # as a view of WuxianKit takes it
-            self.assertTrue(until(lambda: self.hearing() == ["bus:path.arrived", "state:sm.act.drive"]), self.kit.calls)
+            self.assertTrue(until(lambda: self.hearing() == ["bus:mail.arrived", "state:sm.act.collect"]), self.kit.calls)
             self.assertTrue(until(lambda: "hears_refused" not in self.row()))
             beat = {"id": 3, "source": "state", "time": 1, "seq": 9, "t": 12.5, "by": "beat", "epoch": 1000,
-                    "prev": 8, "path": "sm.act.drive.beat", "to": 4}       # the item as WuxianKit sends it: flat
-            self.items({"id": 2, "source": "state", "time": 1, "seq": 8, "path": "sm.act.turn.beat", "to": 1,
+                    "prev": 8, "path": "sm.act.collect.beat", "to": 4}       # the item as WuxianKit sends it: flat
+            self.items({"id": 2, "source": "state", "time": 1, "seq": 8, "path": "sm.act.take.beat", "to": 1,
                         "epoch": 1000, "prev": 0}, beat)
             self.assertTrue(until(lambda: len(self.heard()) == 1))
-            self.assertEqual(self.heard(), [{"entry": "state:sm.act.drive", "item": beat}])
+            self.assertEqual(self.heard(), [{"entry": "state:sm.act.collect", "item": beat}])
             opened = len(self.kit.asked("kit.app.open"))
             self.svc.kit_manifest_used(dict(on, revision="r6"))           # another revision, the same sources:
             self.ok("GET", "/api/local")                                  # nothing is asked again
@@ -181,22 +181,22 @@ class Hears(LocalDaemon, unittest.TestCase):
 
     def test_a_refusal_without_a_catalog_leaves_out_that_extension(self):
         self.ok("POST", "/api/reactions/set", {"hear": "game:quest", "call": "sense.bags"})
-        self.add("hx", hears=[{"entry": "bus:path.arrived"}])
+        self.add("hx", hears=[{"entry": "bus:mail.arrived"}])
         self.add("hy", hears=[{"entry": "game:combat.begin"}, {"entry": "bus:demo.ping"}])
         self.ok("POST", "/api/local/call", {"cap": "hx.echo", "args": {"text": ""}})
         self.ok("POST", "/api/local/call", {"cap": "hy.echo", "args": {"text": ""}})
         self.assertTrue(until(lambda: "hears_refused" in self.row("hy")), self.kit.calls)
-        self.assertTrue(until(lambda: self.kit.temps.get("reactions") == ["bus:path.arrived", "game:quest"]))
+        self.assertTrue(until(lambda: self.kit.temps.get("reactions") == ["bus:mail.arrived", "game:quest"]))
         self.assertEqual([r["entry"] for r in self.row("hy")["hears_refused"]], ["bus:demo.ping", "game:combat.begin"])
         self.assertIn("game:combat.begin", self.row("hy")["hears_refused"][0]["why"])
         self.assertNotIn("hears_refused", self.row("hx"))
         self.assertEqual(self.reaction_errors(), [None])
-        arrived = {"id": 7, "source": "bus", "topic": "path.arrived", "data": {}, "time": 1}
+        arrived = {"id": 7, "source": "bus", "topic": "mail.arrived", "data": {}, "time": 1}
         self.items(arrived)
         self.assertTrue(until(lambda: len(self.heard()) == 1))
         self.kit.calls.clear()                   # a change elsewhere: hy is not tried again (no slot for it)
         self.ok("POST", "/api/reactions/set", {"hear": "game:zone", "call": "sense.bags"})
-        self.assertTrue(until(lambda: self.kit.temps.get("reactions") == ["bus:path.arrived", "game:quest",
+        self.assertTrue(until(lambda: self.kit.temps.get("reactions") == ["bus:mail.arrived", "game:quest",
                                                                            "game:zone"]), self.kit.calls)
         self.assertEqual(len(self.kit.asked("kit.app.open")), 1)
 

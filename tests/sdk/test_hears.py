@@ -39,28 +39,28 @@ class Base(unittest.TestCase):
 
 class Declaring(Base):
     def test_entries_and_when_checked(self):
-        for bad in ("bus", "bus:", "Bus:x", "bus:Path.x", "bus:a b", ":x", "bus:path.*.x", 3, None,
+        for bad in ("bus", "bus:", "Bus:x", "bus:Mail.x", "bus:a b", ":x", "bus:mail.*.x", 3, None,
                     "bus:kit.app", "bus:app.x", "bus:kit", "bus:*", "bus:1x"):           # the bus's own rules
             with self.assertRaises(ValueError, msg=repr(bad)):
                 self.ext.on(bad)
         with self.assertRaises(ValueError) as cm:
             self.ext.on()
-        self.assertIn("bus:path.arrived", str(cm.exception))
+        self.assertIn("bus:mail.arrived", str(cm.exception))
         for when in ("x", {"a b": 1}, {"data.x": {"y": 1}}, {"data.x": []}, {f"k{i}": 1 for i in range(9)}):
             with self.assertRaises(ValueError, msg=repr(when)):
-                self.ext.on("bus:path.arrived", when=when)
+                self.ext.on("bus:mail.arrived", when=when)
         with self.assertRaises(TypeError):
-            self.ext.on("bus:path.arrived")(None)
+            self.ext.on("bus:mail.arrived")(None)
         self.assertEqual(self.ext._ons, [])                       # nothing refused was kept
 
     def test_the_description(self):
         self.assertNotIn("hears", self.ext.describe())            # none: no field (an older workshop sees nothing new)
-        self.ext.on("bus:path.arrived", "bus:path.*")(lambda item: None)
-        self.ext.on("bus:path.arrived")(lambda item: None)       # the same entry again: once
+        self.ext.on("bus:mail.arrived", "bus:mail.*")(lambda item: None)
+        self.ext.on("bus:mail.arrived")(lambda item: None)       # the same entry again: once
         self.ext.on("game:combat.start", when={"data.unit.classification": ["elite", "rareelite"]})(lambda i: None)
         self.ext.on("game:combat.start")(lambda item: None)       # another when: another hear
         self.assertEqual(self.ext.describe()["hears"], [
-            {"entry": "bus:path.arrived"}, {"entry": "bus:path.*"},
+            {"entry": "bus:mail.arrived"}, {"entry": "bus:mail.*"},
             {"entry": "game:combat.start", "when": {"data.unit.classification": ["elite", "rareelite"]}},
             {"entry": "game:combat.start"}])
         desc, problems = wk.check_description("pd", self.ext.describe())
@@ -81,7 +81,7 @@ class OlderWorkshop(Base):
 
     def said(self, workshop, hears=True):
         if hears:
-            self.ext.on("bus:path.arrived")(lambda item: None)
+            self.ext.on("bus:mail.arrived")(lambda item: None)
         t = wk.ExtensionTest(self.ext)
         self.addCleanup(t.close)
         err = io.StringIO()
@@ -123,18 +123,18 @@ class Hearing(Base):
                 self.got.append((name, item["topic"], item["data"].get("n")))
         return fn
 
-    def heard(self, item, entry="bus:path.arrived"):
+    def heard(self, item, entry="bus:mail.arrived"):
         self.t.notify("heard", {"entry": entry, "item": item})
 
     def test_each_function_that_hears_it(self):
-        self.ext.on("bus:path.arrived")(self.keep("arrived"))
-        self.ext.on("bus:path.*")(self.keep("any"))
-        self.ext.on("bus:path.arrived", when={"data.n": [2, 3]})(self.keep("late"))
+        self.ext.on("bus:mail.arrived")(self.keep("arrived"))
+        self.ext.on("bus:mail.*")(self.keep("any"))
+        self.ext.on("bus:mail.arrived", when={"data.n": [2, 3]})(self.keep("late"))
         self.ext.on("game:combat")(self.keep("combat"))
         self.t.initialize()
         for n in range(1, 4):
-            self.heard(bus("path.arrived", n=n))
-        self.heard(bus("path.stuck", n=9), "bus:path.*")
+            self.heard(bus("mail.arrived", n=n))
+        self.heard(bus("mail.full", n=9), "bus:mail.*")
         self.heard(bus("other", n=0))                             # none hears it
         self.t.settle()
         by = {name: [n for who, _, n in self.got if who == name] for name in ("arrived", "any", "late", "combat")}
@@ -160,17 +160,17 @@ class Hearing(Base):
             if item["data"]["n"] == 1:
                 raise RuntimeError("bad item")
             self.got.append(item["data"]["n"])
-        self.ext.on("bus:path.arrived")(fn)
+        self.ext.on("bus:mail.arrived")(fn)
         self.t.initialize()
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
             for n in range(3):
-                self.heard(bus("path.arrived", n=n))
+                self.heard(bus("mail.arrived", n=n))
             self.heard("junk")
             self.t.settle()
         self.assertEqual(self.got, [0, 2])
         self.assertIn("RuntimeError: bad item", err.getvalue())
-        self.assertIn("'path.arrived' failed", err.getvalue())
+        self.assertIn("'mail.arrived' failed", err.getvalue())
         self.assertIn("without an item: dropped", err.getvalue())
         self.assertEqual(self.t.ping(), {})                       # a notification is never answered
 
@@ -198,18 +198,18 @@ class TestHear(Base):
 
     def test_the_items_it_makes(self):
         got = []
-        for entry in ("game:combat.start", "game:combat", "bus:path.arrived", "chat:guild", "route:step",
+        for entry in ("game:combat.start", "game:combat", "bus:mail.arrived", "chat:guild", "route:step",
                       "voice:said"):
             self.ext.on(entry)(lambda item, entry=entry: got.append((entry, item)) or entry)
         self.assertEqual(self.t.hear("game:combat.start", {"unit": "x"}), ["game:combat.start", "game:combat"])
-        self.assertEqual(self.t.hear("bus:path.arrived"), ["bus:path.arrived"])
+        self.assertEqual(self.t.hear("bus:mail.arrived"), ["bus:mail.arrived"])
         self.assertEqual(self.t.hear("chat:guild", {"text": "hi"}), ["chat:guild"])
         self.assertEqual(self.t.hear("route:step"), ["route:step"])
         self.assertEqual(self.t.hear("voice:said"), ["voice:said"])
         items = {e: dict(i, time=0) for e, i in got}
         self.assertEqual(items["game:combat.start"], {"source": "game", "topic": "combat", "kind": "combat.start",
                                                       "data": {"unit": "x"}, "time": 0})
-        self.assertEqual(items["bus:path.arrived"], {"source": "bus", "topic": "path.arrived", "data": {}, "time": 0})
+        self.assertEqual(items["bus:mail.arrived"], {"source": "bus", "topic": "mail.arrived", "data": {}, "time": 0})
         self.assertEqual(items["chat:guild"], {"source": "chat", "channel": "guild", "data": {"text": "hi"}, "time": 0})
         self.assertEqual(items["route:step"], {"source": "route", "kind": "route.step", "data": {}, "time": 0})
         self.assertEqual(items["voice:said"], {"source": "voice", "kind": "voice.said", "data": {}, "time": 0})
@@ -249,31 +249,31 @@ class TestHear(Base):
                          (("state", "ui.window.MailFrame"), r"^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+){0,7}\Z"))
 
     def test_item_given_when_and_errors(self):
-        self.ext.on("bus:path.*", when={"data.ok": True})(lambda item: item["topic"])
-        self.assertEqual(self.t.hear("bus:path.*", item=bus("path.stuck", ok=True)), ["path.stuck"])
-        self.assertEqual(self.t.hear("bus:path.arrived", {"ok": False}), [])       # its when does not hold
-        self.assertEqual(self.t.hear("bus:path.arrived", {"ok": 1}), [])           # 1 is no true
+        self.ext.on("bus:mail.*", when={"data.ok": True})(lambda item: item["topic"])
+        self.assertEqual(self.t.hear("bus:mail.*", item=bus("mail.full", ok=True)), ["mail.full"])
+        self.assertEqual(self.t.hear("bus:mail.arrived", {"ok": False}), [])       # its when does not hold
+        self.assertEqual(self.t.hear("bus:mail.arrived", {"ok": 1}), [])           # 1 is no true
         with self.assertRaises(ValueError):
-            self.t.hear("bus:path.*")                             # a pattern: the item is needed
+            self.t.hear("bus:mail.*")                             # a pattern: the item is needed
         with self.assertRaises(ValueError):
             self.t.hear("nonsense")
         with self.assertRaises(AssertionError):
-            self.t.hear("bus:path.*", item=bus("other"))          # the entry does not hear the item given
+            self.t.hear("bus:mail.*", item=bus("other"))          # the entry does not hear the item given
         with self.assertRaises(AssertionError) as cm:
             self.t.hear("bus:else")                               # no function hears it at all
-        self.assertIn("bus:path.*", str(cm.exception))
+        self.assertIn("bus:mail.*", str(cm.exception))
 
     def test_what_it_raises_comes_out(self):
         def fn(item):
             raise KeyError("zone")
-        self.ext.on("bus:path.arrived")(fn)
+        self.ext.on("bus:mail.arrived")(fn)
         with self.assertRaises(KeyError):
-            self.t.hear("bus:path.arrived")
+            self.t.hear("bus:mail.arrived")
 
     def test_what_it_emits_is_there(self):
         said = self.ext.source("said", title="说")
-        self.ext.on("bus:path.arrived")(lambda item: said.emit({"n": item["data"]["n"]}))
-        self.t.hear("bus:path.arrived", {"n": 4})
+        self.ext.on("bus:mail.arrived")(lambda item: said.emit({"n": item["data"]["n"]}))
+        self.t.hear("bus:mail.arrived", {"n": 4})
         self.assertEqual(self.t.events, [{"source": "said", "data": {"n": 4}}])
 
 

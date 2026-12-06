@@ -13,15 +13,15 @@ from wuxianworkshop.local import manifest as M
 
 from .util import HostCase
 
-# A small pathdrive: its game half declares cmd as an enumeration, the program sends a word it lacks and polls the
-# state every 0.3 s while driving.
-PATH_LUA = '''local Kit = WuxianKit
-local ext = Kit:Extension("pmini_game", { title = "mini", version = "0.1.0" })
+# A small mail collector: its game half declares cmd as an enumeration, the program sends a word it lacks and polls
+# the state every 0.3 s while collecting.
+MINI_LUA = '''local Kit = WuxianKit
+local ext = Kit:Extension("mini_game", { title = "mini", version = "0.1.0" })
 
 -- the state in one call
 ext:See("state", {
 \ttitle = "state",
-\tdoc = "Returns {x, y, phase}.",
+\tdoc = "Returns {box, count, phase}.",
 \trun = function(self) return { phase = "idle" } end,
 })
 
@@ -31,15 +31,15 @@ ext:Keep("cmd", {
 \trun = function(self, args) self.db.cmd = args.cmd end,
 })
 
-ext:Keep("goto", {
-\targs = { x = "number", y = "number", ["face"] = "number?" },
+ext:Keep("take", {
+\targs = { box = "number", slot = "number", ["count"] = "number?" },
 \trun = function(self, args) end,
 })
 
-ext:Event("arrived", { doc = "the route ended", data = { x = "number" } })
+ext:Event("emptied", { doc = "the mailbox is empty", data = { count = "number" } })
 '''
 
-PATH_MAIN = '''import threading
+MINI_MAIN = '''import threading
 import time
 
 from wuxiankit import Extension
@@ -50,26 +50,26 @@ POLL = 1.5
 
 def _loop():
     while True:
-        st = ext.call("pmini_game.state", timeout=4) or {}
-        time.sleep(0.3 if st.get("phase") == "driving" else POLL)
+        st = ext.call("mini_game.state", timeout=4) or {}
+        time.sleep(0.3 if st.get("phase") == "collecting" else POLL)
 
 
 @ext.keep("resume")
 def resume():
-    ext.call("pmini_game.cmd", {"cmd": "resume"}, timeout=3)
+    ext.call("mini_game.cmd", {"cmd": "resume"}, timeout=3)
     return {"ok": True}
 
 
-@ext.keep("go")
-def go(x, y):
-    return ext.call("pmini_game.goto", {"x": x, "y": y})
+@ext.keep("take")
+def take(box, slot):
+    return ext.call("mini_game.take", {"box": box, "slot": slot})
 
 
 if __name__ == "__main__":
     ext.run(lambda: threading.Thread(target=_loop, daemon=True).start())
 '''
 
-TOC = "## Interface: 120001\n## Title: {name}\n## X-WuxianKit-Extension: {eid}\nPath.lua\n"
+TOC = "## Interface: 120001\n## Title: {name}\n## X-WuxianKit-Extension: {eid}\nMini.lua\n"
 
 
 def kit(*exts, **more):
@@ -90,7 +90,7 @@ class Folder(unittest.TestCase):
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
-        self.folder = Path(self.tmp.name) / "pmini"
+        self.folder = Path(self.tmp.name) / "mini"
         self.folder.mkdir()
         self.addCleanup(self.tmp.cleanup)
 
@@ -101,20 +101,20 @@ class Folder(unittest.TestCase):
         return path
 
     def manifest(self, addons=None, **fields):
-        d = dict(id="pmini", title="mini", version="0.1.0", run=["python", "main.py"], **fields)
+        d = dict(id="mini", title="mini", version="0.1.0", run=["python", "main.py"], **fields)
         if addons:
             d["addons"] = addons
         self.write(M.MANIFEST, json.dumps(d))
-        self.write("AGENT.md", "# pmini\n")
+        self.write("AGENT.md", "# mini\n")
         m, problems = M.check_manifest(self.folder)
         self.assertIsNotNone(m, problems)
         return m
 
-    def pathdrive(self, lua=PATH_LUA):
-        self.write("main.py", PATH_MAIN)
-        self.write("addons/WuxianPmini/Path.lua", lua)
-        self.write("addons/WuxianPmini/WuxianPmini.toc", TOC.format(name="WuxianPmini", eid="pmini_game"))
-        return self.manifest(addons=["WuxianPmini"])
+    def sample(self, lua=MINI_LUA):
+        self.write("main.py", MINI_MAIN)
+        self.write("addons/WuxianMini/Mini.lua", lua)
+        self.write("addons/WuxianMini/WuxianMini.toc", TOC.format(name="WuxianMini", eid="mini_game"))
+        return self.manifest(addons=["WuxianMini"])
 
     def found(self, m, described=None, **kw):
         return CT.problems(m, described, **kw)
@@ -123,61 +123,61 @@ class Folder(unittest.TestCase):
         return [p for p in problems if word in p["where"]]
 
 
-class PathdriveSample(Folder):
+class MiniSample(Folder):
     def test_resume_and_the_poll_are_caught(self):
-        found = self.found(self.pathdrive())
+        found = self.found(self.sample())
         self.assertTrue(all(p["level"] == "warning" for p in found), found)
-        resume = self.at(found, "main.py:18: pmini_game.cmd")
+        resume = self.at(found, "main.py:18: mini_game.cmd")
         self.assertEqual(len(resume), 1, found)
         self.assertIn('cmd is one of go|pause|stop, not "resume"', resume[0]["message"])
-        self.assertIn("addons/WuxianPmini/Path.lua:11", resume[0]["message"])
+        self.assertIn("addons/WuxianMini/Mini.lua:11", resume[0]["message"])
         self.assertIn("bad_args", resume[0]["message"])
         poll = self.at(found, ": poll")
         self.assertEqual(len(poll), 1, found)
         self.assertEqual(poll[0]["where"], "main.py:11: poll")
-        self.assertIn("pmini_game.state", poll[0]["message"])
+        self.assertIn("mini_game.state", poll[0]["message"])
         self.assertIn("waits 0.3 s a round (line 13)", poll[0]["message"])
         self.assertIn("4096", poll[0]["message"])
         self.assertIn("about 20 minutes", poll[0]["message"])
-        self.assertIn('@ext.on("bus:pmini_game.<topic>")', poll[0]["hint"])
+        self.assertIn('@ext.on("bus:mini_game.<topic>")', poll[0]["hint"])
         self.assertIn("self:Emit", poll[0]["hint"])
-        self.assertEqual(len(found), 2, found)            # goto and state are called right: nothing of them
+        self.assertEqual(len(found), 2, found)            # take and state are called right: nothing of them
 
     def test_against_the_game_table_when_the_game_half_is_another_addon(self):
-        self.write("main.py", PATH_MAIN)
+        self.write("main.py", MINI_MAIN)
         m = self.manifest()
-        table = kit(("pmini_game", {"state": ("see", []), "cmd": {"cmd": "go|pause|stop"},
-                                    "goto": {"x": "number", "y": "number"}}))
+        table = kit(("mini_game", {"state": ("see", []), "cmd": {"cmd": "go|pause|stop"},
+                                    "take": {"box": "number", "slot": "number"}}))
         found = self.found(m, kit=table, online=True)
-        self.assertEqual([p["where"] for p in found], ["main.py:18: pmini_game.cmd", "main.py:11: poll"], found)
-        self.assertNotIn("Path.lua", found[0]["message"])
+        self.assertEqual([p["where"] for p in found], ["main.py:18: mini_game.cmd", "main.py:11: poll"], found)
+        self.assertNotIn("Mini.lua", found[0]["message"])
 
     def test_offline_says_what_was_not_checked(self):
-        self.write("main.py", PATH_MAIN)
+        self.write("main.py", MINI_MAIN)
         m = self.manifest()
         found = self.found(m, kit=None, online=False)
         calls = self.at(found, "calls")
         self.assertEqual(len(calls), 1, found)
         self.assertEqual(calls[0]["message"],
-                         "not checked: the game is not online, so pmini_game.cmd, pmini_game.goto, pmini_game.state "
+                         "not checked: the game is not online, so mini_game.cmd, mini_game.state, mini_game.take "
                          "were compared with no table at all; whether they exist and take these arguments is not known")
         self.assertIn("start the game", calls[0]["hint"])
         self.assertFalse([p for p in found if "no capability" in p["message"]], found)
         self.assertEqual(len(self.at(found, ": poll")), 1)   # a poll is one with or without the table
 
     def test_offline_with_the_saved_table_still_checks_what_it_has(self):
-        self.write("main.py", PATH_MAIN)
+        self.write("main.py", MINI_MAIN)
         m = self.manifest()
-        table = kit(("pmini_game", {"cmd": {"cmd": "go|pause|stop"}}))
+        table = kit(("mini_game", {"cmd": {"cmd": "go|pause|stop"}}))
         found = self.found(m, kit=table, online=False)
-        self.assertEqual(len(self.at(found, "pmini_game.cmd")), 1, found)          # resume, from the saved table
+        self.assertEqual(len(self.at(found, "mini_game.cmd")), 1, found)          # resume, from the saved table
         calls = self.at(found, "calls")
         self.assertEqual(len(calls), 1, found)
-        self.assertIn("pmini_game.goto, pmini_game.state were compared only with the WuxianKit table saved when "
+        self.assertIn("mini_game.state, mini_game.take were compared only with the WuxianKit table saved when "
                       "the game was last online", calls[0]["message"])
 
     def test_no_table_while_online(self):
-        self.write("main.py", PATH_MAIN)
+        self.write("main.py", MINI_MAIN)
         found = self.found(self.manifest(), kit=None, online=True)
         self.assertIn("not checked: the game's WuxianKit table is not known yet", self.at(found, "calls")[0]["message"])
 
@@ -232,14 +232,14 @@ class Calls(Folder):
         entries = [dict(id="voice", described=dict(capabilities=[dict(id="voice.say", kind="point",
                                                                          args={"text": "string"})])),
                    dict(id="later", described=None)]
-        own = dict(capabilities=[dict(id="pmini.echo", kind="see", args={"text": "string"})])
+        own = dict(capabilities=[dict(id="mini.echo", kind="see", args={"text": "string"})])
         self.write("main.py", "from wuxiankit import Extension\n\next = Extension()\n\n\ndef f(v):\n"
                               '    ext.call("voice.say", {"text": 1})\n'
                               '    ext.call("later.x", {})\n'
-                              '    ext.call("pmini.echo", {"text": "a", "more": 1})\n')
+                              '    ext.call("mini.echo", {"text": "a", "more": 1})\n')
         found = CT.problems(self.manifest(), own, kit=self.TABLE, online=True, entries=entries)
         self.assertIn("voice.say: text is a string, not a number", found[0]["message"])
-        self.assertIn("pmini.echo takes no argument more", found[1]["message"])
+        self.assertIn("mini.echo takes no argument more", found[1]["message"])
         self.assertEqual(found[2]["where"], "calls")
         self.assertIn("not checked: the local extension later has not run yet", found[2]["message"])
         self.assertEqual(found[2]["hint"], "extension_load later once, then check this one again")
@@ -269,18 +269,18 @@ class Polls(Folder):
         for wait in ("time.sleep(0.3)", "sleep(QUICK)", "stop.wait(1)", "stop.wait(timeout=QUICK * 2 - 0.1)",
                      "ext.sleep(0.2)"):
             with self.subTest(wait=wait):
-                found = self.polls(f"def run():\n    for i in range(1000):\n        ext.call('path.state')\n"
+                found = self.polls(f"def run():\n    for i in range(1000):\n        ext.call('mail.state')\n"
                                    f"        {wait}\n")
                 self.assertEqual(len(found), 1, found)
                 self.assertEqual(found[0]["where"], "main.py:12: poll")
 
     def test_not_polls(self):
         cases = {
-            "slow": "def run():\n    while True:\n        ext.call('path.state')\n        time.sleep(2)\n",
-            "unknown": "def run(t):\n    while True:\n        ext.call('path.state')\n        time.sleep(t)\n",
+            "slow": "def run():\n    while True:\n        ext.call('mail.state')\n        time.sleep(2)\n",
+            "unknown": "def run(t):\n    while True:\n        ext.call('mail.state')\n        time.sleep(t)\n",
             "a function only defined there": "def run():\n    while True:\n        def tick():\n"
-                                              "            ext.call('path.state')\n        time.sleep(0.1)\n",
-            "itself": "def run():\n    while True:\n        ext.call('pmini.state')\n        time.sleep(0.1)\n",
+                                              "            ext.call('mail.state')\n        time.sleep(0.1)\n",
+            "itself": "def run():\n    while True:\n        ext.call('mini.state')\n        time.sleep(0.1)\n",
             "a local extension": "def run():\n    while True:\n        ext.call('voice.say')\n"
                                  "        time.sleep(0.1)\n",
             "no call": "def run():\n    while True:\n        time.sleep(0.1)\n",
@@ -291,43 +291,43 @@ class Polls(Folder):
                 self.assertEqual(self.polls(body, entries), [])
 
     def test_through_a_function_it_calls(self):
-        # pathdrive's way: the call is in a helper, the loop calls the helper and sleeps
-        found = self.polls("def _state():\n    try:\n        return ext.call('path.state', timeout=4) or {}\n"
+        # a common way: the call is in a helper, the loop calls the helper and sleeps
+        found = self.polls("def _state():\n    try:\n        return ext.call('mail.state', timeout=4) or {}\n"
                            "    except Exception:\n        return None\n\n\n"
                            "def _loop():\n    while True:\n        st = _state()\n        if st is None:\n"
                            "            time.sleep(1.0)\n            continue\n"
-                           "        time.sleep(0.3 if st.get('phase') == 'driving' else 1.5)\n")
+                           "        time.sleep(0.3 if st.get('phase') == 'collecting' else 1.5)\n")
         self.assertEqual(len(found), 1, found)
         self.assertEqual(found[0]["where"], "main.py:19: poll")
-        self.assertIn("this loop calls _state() (line 20), which calls path.state in the game, and waits 0.3 s a "
+        self.assertIn("this loop calls _state() (line 20), which calls mail.state in the game, and waits 0.3 s a "
                       "round (line 24)", found[0]["message"])
-        self.assertIn('@ext.on("bus:path.<topic>")', found[0]["hint"])
+        self.assertIn('@ext.on("bus:mail.<topic>")', found[0]["hint"])
 
     def test_through_a_method_and_directly(self):
-        found = self.polls("class Driver:\n    def read(self):\n        return ext.call('path.state')\n\n"
+        found = self.polls("class Reader:\n    def read(self):\n        return ext.call('mail.state')\n\n"
                            "    def run(self):\n        while True:\n            self.read()\n"
-                           "            ext.call('path.delta')\n            stop.wait(0.5)\n")
+                           "            ext.call('mail.count')\n            stop.wait(0.5)\n")
         self.assertEqual(len(found), 1, found)
-        self.assertIn("this loop calls path.delta in the game; and read() (line 17), which calls path.state in the "
+        self.assertIn("this loop calls mail.count in the game; and read() (line 17), which calls mail.state in the "
                       "game, and waits 0.5 s", found[0]["message"])
         self.assertIn("about 17 minutes", found[0]["message"])           # two calls a round
 
-    def test_a_calibration_is_no_poll(self):
-        # pathdrive's calibration: six steps, each a mark, a key, 2.2 s, a delta
-        head = ("CAL_PLAN = [('turn_left', 300), ('turn_left', 600), ('turn_left', 900),\n"
-                "            ('turn_right', 600), ('move', 1000), ('move', 2000)]\n\n\n"
-                "def _cal_state(busy, step=0):\n    ext.call('path.calstate', {'busy': busy, 'step': step})\n\n\n"
-                "def _measure(kind, hold):\n    ext.call('path.mark')\n    time.sleep(WAIT)\n"
-                "    return ext.call('path.delta')\n\n\n")
-        loop = ("def _run():\n    for i, (kind, hold) in enumerate(CAL_PLAN, 1):\n        _cal_state(True, i)\n"
-                "        _measure(kind, hold)\n        time.sleep(0.3)\n")
+    def test_a_fixed_plan_is_no_poll(self):
+        # a fixed plan: six steps, each a mark, a take, 2.2 s, a count
+        head = ("TAKE_PLAN = [('letter', 300), ('letter', 600), ('letter', 900),\n"
+                "            ('parcel', 600), ('money', 1000), ('money', 2000)]\n\n\n"
+                "def _progress(busy, step=0):\n    ext.call('mail.progress', {'busy': busy, 'step': step})\n\n\n"
+                "def _take(kind, hold):\n    ext.call('mail.mark')\n    time.sleep(WAIT)\n"
+                "    return ext.call('mail.count')\n\n\n")
+        loop = ("def _run():\n    for i, (kind, hold) in enumerate(TAKE_PLAN, 1):\n        _progress(True, i)\n"
+                "        _take(kind, hold)\n        time.sleep(0.3)\n")
         self.assertEqual(self.polls("WAIT = 2.2\n" + head + loop), [])           # 2.5 s a round
         self.assertEqual(self.polls("WAIT = 0.1\n" + head + loop), [])           # 0.4 s, but 18 calls in all
-        self.assertEqual(len(self.polls("WAIT = 0.1\n" + head + loop.replace("enumerate(CAL_PLAN, 1)", "plan"))),
+        self.assertEqual(len(self.polls("WAIT = 0.1\n" + head + loop.replace("enumerate(TAKE_PLAN, 1)", "plan"))),
                          1)                                                        # rounds not known: a poll
 
     def test_known_rounds_count_the_calls_in_all(self):
-        body = ("def run():\n    for i in range({n}):\n        ext.call('path.state')\n        ext.call('path.delta')\n"
+        body = ("def run():\n    for i in range({n}):\n        ext.call('mail.state')\n        ext.call('mail.count')\n"
                 "        time.sleep(0.1)\n")
         self.assertEqual(self.polls(body.format(n=100)), [])                     # 200 calls
         found = self.polls(body.format(n=150))
@@ -340,27 +340,27 @@ class Polls(Folder):
 
     def test_the_sleeps_of_a_function_it_calls_count(self):
         body = ("def read():\n    if stop.is_set():\n        time.sleep(5)\n    time.sleep({s})\n"
-                "    return ext.call('path.state')\n\n\n"
+                "    return ext.call('mail.state')\n\n\n"
                 "def run():\n    while True:\n        read()\n        time.sleep(0.5)\n")
         found = self.polls(body.format(s=1.0))
         self.assertEqual(len(found), 1, found)
-        self.assertIn("which calls path.state in the game, and waits 1.5 s a round (lines 14, 21)",
+        self.assertIn("which calls mail.state in the game, and waits 1.5 s a round (lines 14, 21)",
                       found[0]["message"])
         self.assertEqual(self.polls(body.format(s=1.5)), [])                     # 2 s a round
 
     def test_one_level_only(self):
         cases = {
-            "two levels": "def a():\n    return ext.call('path.state')\n\n\ndef b():\n    return a()\n\n\n"
+            "two levels": "def a():\n    return ext.call('mail.state')\n\n\ndef b():\n    return a()\n\n\n"
                           "def run():\n    while True:\n        b()\n        time.sleep(0.1)\n",
-            "the function it is in": "def run():\n    ext.call('path.state')\n    while True:\n        run()\n"
+            "the function it is in": "def run():\n    ext.call('mail.state')\n    while True:\n        run()\n"
                                      "        time.sleep(0.1)\n",
             "a local extension's": "def say():\n    ext.call('voice.say')\n\n\ndef run():\n    while True:\n"
                                    "        say()\n        time.sleep(0.1)\n",
-            "a method of another class": "class A:\n    def read(self):\n        return ext.call('path.state')\n\n\n"
+            "a method of another class": "class A:\n    def read(self):\n        return ext.call('mail.state')\n\n\n"
                                          "class B:\n    def read(self):\n        return 1\n\n"
                                          "    def run(self):\n        while True:\n            self.read()\n"
                                          "            time.sleep(0.1)\n",
-            "slow": "def read():\n    return ext.call('path.state')\n\n\ndef run():\n    while True:\n"
+            "slow": "def read():\n    return ext.call('mail.state')\n\n\ndef run():\n    while True:\n"
                     "        read()\n        time.sleep(5)\n",
         }
         for name, body in cases.items():
@@ -369,30 +369,30 @@ class Polls(Folder):
 
     def test_a_nested_loop_says_it_once(self):
         found = self.polls("def run():\n    while True:\n        for i in range(3):\n"
-                           "            ext.call('path.state')\n            ext.call('path.delta')\n"
+                           "            ext.call('mail.state')\n            ext.call('mail.count')\n"
                            "            time.sleep(0.25)\n")
         self.assertEqual(len(found), 1, found)
         self.assertEqual(found[0]["where"], "main.py:12: poll")
-        self.assertIn("path.delta, path.state", found[0]["message"])
+        self.assertIn("mail.count, mail.state", found[0]["message"])
         self.assertIn("about 9 minutes", found[0]["message"])    # two calls a round of 0.25 s
 
 
 class Hears(Folder):
     def hears(self, described=None, source="", **kw):
         self.write("main.py", "from wuxiankit import Extension\next = Extension()\n" + source)
-        return [p for p in CT.problems(self.pathdrive_lua(), described, **kw) if "bus:" in p["where"]]
+        return [p for p in CT.problems(self.sample_lua(), described, **kw) if "bus:" in p["where"]]
 
-    def pathdrive_lua(self):
-        self.write("addons/WuxianPmini/Path.lua", PATH_LUA)
-        self.write("addons/WuxianPmini/WuxianPmini.toc", TOC.format(name="WuxianPmini", eid="pmini_game"))
-        return self.manifest(addons=["WuxianPmini"])
+    def sample_lua(self):
+        self.write("addons/WuxianMini/Mini.lua", MINI_LUA)
+        self.write("addons/WuxianMini/WuxianMini.toc", TOC.format(name="WuxianMini", eid="mini_game"))
+        return self.manifest(addons=["WuxianMini"])
 
     def test_a_misspelt_topic(self):
-        found = self.hears(dict(capabilities=[], hears=[dict(entry="bus:pmini_game.arived"),
-                                                         dict(entry="bus:pmini_game.arrived", when="x")]))
+        found = self.hears(dict(capabilities=[], hears=[dict(entry="bus:mini_game.emptid"),
+                                                         dict(entry="bus:mini_game.emptied", when="x")]))
         self.assertEqual(len(found), 1, found)
-        self.assertEqual(found[0]["where"], "initialize: hears: bus:pmini_game.arived")
-        self.assertIn("pmini_game declares no event pmini_game.arived (its addons/ Lua; it has: pmini_game.arrived)",
+        self.assertEqual(found[0]["where"], "initialize: hears: bus:mini_game.emptid")
+        self.assertIn("mini_game declares no event mini_game.emptid (its addons/ Lua; it has: mini_game.emptied)",
                       found[0]["message"])
 
     def test_from_the_source_and_the_game(self):
@@ -408,49 +408,49 @@ class Hears(Folder):
         self.assertEqual(self.hears(None), [])
 
     def test_an_emit_counts_as_a_topic(self):
-        m = self.pathdrive_lua()
-        lua = PATH_LUA + '\next:On("PLAYER_STARTED_MOVING", function(self) self:Emit("moved", {}) end)\n'
-        self.write("addons/WuxianPmini/Path.lua", lua)
+        m = self.sample_lua()
+        lua = MINI_LUA + '\next:On("MAIL_INBOX_UPDATE", function(self) self:Emit("updated", {}) end)\n'
+        self.write("addons/WuxianMini/Mini.lua", lua)
         found = [p for p in CT.problems(m,
-                                        dict(capabilities=[], hears=[dict(entry="bus:pmini_game.moved")]))
+                                        dict(capabilities=[], hears=[dict(entry="bus:mini_game.updated")]))
                  if "bus:" in p["where"]]
         self.assertEqual(found, [])
 
 
 class EnumWarning(Folder):
     def test_a_bare_string_command(self):
-        lua = PATH_LUA.replace('args = { cmd = "go|pause|stop" }', 'args = { cmd = "string", name = "string", '
-                                                                     'move_mode = "string?" }')
+        lua = MINI_LUA.replace('args = { cmd = "go|pause|stop" }', 'args = { cmd = "string", name = "string", '
+                                                                     'take_mode = "string?" }')
         self.write("main.py", "print(1)\n")
-        self.write("addons/WuxianPmini/Path.lua", lua)
-        self.write("addons/WuxianPmini/WuxianPmini.toc", TOC.format(name="WuxianPmini", eid="pmini_game"))
-        found = CT.problems(self.manifest(addons=["WuxianPmini"]))
-        self.assertEqual([p["where"] for p in found], ["addons/WuxianPmini/Path.lua:11: pmini_game.cmd args.cmd",
-                                                       "addons/WuxianPmini/Path.lua:11: pmini_game.cmd args.move_mode"])
+        self.write("addons/WuxianMini/Mini.lua", lua)
+        self.write("addons/WuxianMini/WuxianMini.toc", TOC.format(name="WuxianMini", eid="mini_game"))
+        found = CT.problems(self.manifest(addons=["WuxianMini"]))
+        self.assertEqual([p["where"] for p in found], ["addons/WuxianMini/Mini.lua:11: mini_game.cmd args.cmd",
+                                                       "addons/WuxianMini/Mini.lua:11: mini_game.cmd args.take_mode"])
         self.assertIn('write the words it takes as an enumeration (cmd = "go|pause|stop")', found[0]["hint"])
-        self.assertIn('(move_mode = "go|pause|stop?")', found[1]["hint"])
+        self.assertIn('(take_mode = "go|pause|stop?")', found[1]["hint"])
 
     def test_the_games_table_at_the_call(self):
         self.write("main.py", 'from wuxiankit import Extension\next = Extension()\n'
-                              'ext.call("path.cmd", {"cmd": "resume"})\n'
-                              'ext.call("path.cmd", {"cmd": "pause"})\n'
-                              'ext.call("path.mode", {"mode": "x"})\n'
-                              'ext.call("path.load", {"name": "x"})\n'
-                              'ext.call("path.pick", {"op": "a"})\n')
-        table = kit(("path", {"cmd": {"cmd": "string"}, "mode": {"mode": "string?"}, "load": {"name": "string"},
+                              'ext.call("mail.cmd", {"cmd": "resume"})\n'
+                              'ext.call("mail.cmd", {"cmd": "pause"})\n'
+                              'ext.call("mail.mode", {"mode": "x"})\n'
+                              'ext.call("mail.load", {"name": "x"})\n'
+                              'ext.call("mail.pick", {"op": "a"})\n')
+        table = kit(("mail", {"cmd": {"cmd": "string"}, "mode": {"mode": "string?"}, "load": {"name": "string"},
                               "pick": {"op": "a|b"}}))
         rows = table["extensions"][0]["capabilities"]
-        rows[0]["doc"] = "Sends a control command to the in-game driver: {cmd: stop|pause|resume}. At once."
-        rows[1]["doc"] = "Sets how it moves: walk|run."
+        rows[0]["doc"] = "Sends a control command to the in-game collector: {cmd: stop|pause|resume}. At once."
+        rows[1]["doc"] = "Sets how it takes: one|all."
         found = CT.problems(self.manifest(), kit=table, online=True)
         self.assertEqual([p["where"] for p in found],
-                         ["main.py:3: path.cmd args.cmd", "main.py:5: path.mode args.mode"])
-        self.assertEqual(found[0]["message"], 'path.cmd: cmd is a bare "string" in the game\'s table: it takes any '
+                         ["main.py:3: mail.cmd args.cmd", "main.py:5: mail.mode args.mode"])
+        self.assertEqual(found[0]["message"], 'mail.cmd: cmd is a bare "string" in the game\'s table: it takes any '
                                               'word, and a word the code does not handle silently does nothing (its '
                                               'doc names stop, pause, resume)')
         self.assertIn('its author should declare cmd as an enumeration ("stop|pause|resume")', found[0]["hint"])
-        self.assertIn("(its doc names walk, run)", found[1]["message"])
-        self.assertIn('("walk|run?")', found[1]["hint"])
+        self.assertIn("(its doc names one, all)", found[1]["message"])
+        self.assertIn('("one|all?")', found[1]["hint"])
         rows[0]["doc"] = "Sends a command."
         found = CT.problems(self.manifest(), kit=table, online=True)
         self.assertTrue(found[0]["message"].endswith("silently does nothing"), found[0])
@@ -492,12 +492,12 @@ class Changed(Folder):
         self.m = self.manifest()
 
     def caps(self, **docs):
-        return {f"pmini.{n}": dict(kind="see", doc=d, args={}) for n, d in docs.items()}
+        return {f"mini.{n}": dict(kind="see", doc=d, args={}) for n, d in docs.items()}
 
     def test_first_none_then_what_changed(self):
-        self.assertIsNone(CT.changed(self.root, "pmini", self.folder, self.m, self.caps(a="A", b="B")))
-        self.assertTrue((self.root / "extensions" / "pmini" / CT.SNAPSHOT).is_file())
-        same = CT.changed(self.root, "pmini", self.folder, self.m, self.caps(a="A", b="B"))
+        self.assertIsNone(CT.changed(self.root, "mini", self.folder, self.m, self.caps(a="A", b="B")))
+        self.assertTrue((self.root / "extensions" / "mini" / CT.SNAPSHOT).is_file())
+        same = CT.changed(self.root, "mini", self.folder, self.m, self.caps(a="A", b="B"))
         self.assertEqual(same["files"], dict(added=[], removed=[], modified=[]))
         self.assertEqual(same["capabilities"], dict(added=[], removed=[], changed=[]))
         self.assertNotIn("counts", same)
@@ -506,38 +506,38 @@ class Changed(Folder):
         (self.folder / "data" / "a.txt").unlink()
         self.write("__pycache__/y.pyc", "y")                     # left out as a package leaves it out
         caps = self.caps(a="A again", c="C")
-        caps["pmini.a"]["args"] = {"n": "number"}
-        out = CT.changed(self.root, "pmini", self.folder, self.m, caps)
+        caps["mini.a"]["args"] = {"n": "number"}
+        out = CT.changed(self.root, "mini", self.folder, self.m, caps)
         self.assertEqual(out["files"], dict(added=["new.py"], removed=["data/a.txt"], modified=["main.py"]))
-        self.assertEqual(out["capabilities"], dict(added=["pmini.c"], removed=["pmini.b"],
-                                                   changed=[dict(id="pmini.a", what=["doc", "args"])]))
+        self.assertEqual(out["capabilities"], dict(added=["mini.c"], removed=["mini.b"],
+                                                   changed=[dict(id="mini.a", what=["doc", "args"])]))
         self.assertRegex(out["since"], r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$")
 
     def test_a_file_touched_but_the_same_is_not_modified(self):
-        CT.changed(self.root, "pmini", self.folder, self.m, None)
+        CT.changed(self.root, "mini", self.folder, self.m, None)
         path = self.folder / "main.py"
         os.utime(path, (time.time() + 100, time.time() + 100))
-        out = CT.changed(self.root, "pmini", self.folder, self.m, None)
+        out = CT.changed(self.root, "mini", self.folder, self.m, None)
         self.assertEqual(out["files"]["modified"], [])
         self.assertIsNone(out["capabilities"])               # none known either time
 
     def test_registered_then_loaded(self):
-        CT.changed(self.root, "pmini", self.folder, self.m, self.caps(old="O"))   # (another one of the id, before)
-        CT.remember(self.root, "pmini", self.folder, self.m, added=True)         # (added: no description yet)
-        self.assertIsNone(CT.read_snapshot(self.root, "pmini")["capabilities"])
-        out = CT.changed(self.root, "pmini", self.folder, self.m, self.caps(a="A"))
+        CT.changed(self.root, "mini", self.folder, self.m, self.caps(old="O"))   # (another one of the id, before)
+        CT.remember(self.root, "mini", self.folder, self.m, added=True)         # (added: no description yet)
+        self.assertIsNone(CT.read_snapshot(self.root, "mini")["capabilities"])
+        out = CT.changed(self.root, "mini", self.folder, self.m, self.caps(a="A"))
         self.assertIsNone(out["capabilities"])                        # nothing to compare with
-        out = CT.changed(self.root, "pmini", self.folder, self.m, self.caps(a="A"), before_caps=None)
+        out = CT.changed(self.root, "mini", self.folder, self.m, self.caps(a="A"), before_caps=None)
         self.assertEqual(out["capabilities"]["added"], [])            # the last load's are kept
-        CT.remember(self.root, "pmini", self.folder, self.m)
-        out = CT.changed(self.root, "pmini", self.folder, self.m, None, before_caps=self.caps(z="Z"))
+        CT.remember(self.root, "mini", self.folder, self.m)
+        out = CT.changed(self.root, "mini", self.folder, self.m, None, before_caps=self.caps(z="Z"))
         self.assertIsNone(out["capabilities"])                        # the start failed: not known now
 
     def test_many_are_cut_and_counted(self):
-        CT.changed(self.root, "pmini", self.folder, self.m, self.caps())
+        CT.changed(self.root, "mini", self.folder, self.m, self.caps())
         for i in range(25):
             self.write(f"many/f{i:02}.txt", str(i))
-        out = CT.changed(self.root, "pmini", self.folder, self.m, self.caps(**{f"c{i:02}": "" for i in range(22)}))
+        out = CT.changed(self.root, "mini", self.folder, self.m, self.caps(**{f"c{i:02}": "" for i in range(22)}))
         self.assertEqual(len(out["files"]["added"]), CT.LIST_MOST)
         self.assertEqual(out["files"]["added"][0], "many/f00.txt")
         self.assertEqual(out["counts"], {"files.added": 25, "capabilities.added": 22})
@@ -551,12 +551,12 @@ class OnTheHost(HostCase):
     def test_check_and_load(self):
         row, folder = self.add()
         (folder / "poller.py").write_text("import time\nfrom wuxiankit import Extension\next = Extension()\n\n\n"
-                                          "def loop():\n    while True:\n        ext.call('path.state')\n"
+                                          "def loop():\n    while True:\n        ext.call('mail.state')\n"
                                           "        time.sleep(0.3)\n", encoding="utf-8")
         found = self.host.check("fx")["problems"]
         self.assertEqual([p["where"] for p in found if p["where"] in ("calls", "poller.py:7: poll")],
                          ["calls", "poller.py:7: poll"], found)
-        self.assertIn("not checked: the game is not online, so path.state", self.at(found, "calls"))
+        self.assertIn("not checked: the game is not online, so mail.state", self.at(found, "calls"))
         first = self.host.load_("fx")
         self.assertEqual(first["changed"]["files"], dict(added=["poller.py"], removed=[], modified=[]))   # since added
         self.assertIsNone(first["changed"]["capabilities"])
@@ -569,13 +569,13 @@ class OnTheHost(HostCase):
         self.assertNotIn("poller.py:7: poll", [p["where"] for p in again["check"]["problems"]])
 
     def test_the_table_the_host_is_given(self):
-        self.host.kit_manifest = lambda: kit(("path", {"state": ("see", {"n": "number"})}))
+        self.host.kit_manifest = lambda: kit(("mail", {"state": ("see", {"n": "number"})}))
         self.host.game_side = lambda: dict(online=True, extensions={})
         row, folder = self.add()
         (folder / "caller.py").write_text("from wuxiankit import Extension\next = Extension()\n"
-                                          "ext.call('path.state', {})\n", encoding="utf-8")
+                                          "ext.call('mail.state', {})\n", encoding="utf-8")
         found = self.host.check("fx")["problems"]
-        self.assertIn("path.state: n is missing (number): the call is refused (bad_args)",
+        self.assertIn("mail.state: n is missing (number): the call is refused (bad_args)",
                       [p["message"] for p in found])
 
     def test_removed_and_added_again_is_compared_with_itself(self):
@@ -607,13 +607,13 @@ class Robust(Folder):
         terms = " + ".join(["1"] * 3000)
         self.write("main.py", "import time\nfrom wuxiankit import Extension\next = Extension()\n\n\n"
                               f"def big():\n    return {terms}\n\n\n"
-                              "def run():\n    while True:\n        ext.call('path.state')\n"
+                              "def run():\n    while True:\n        ext.call('mail.state')\n"
                               f"        time.sleep({terms} * 0)\n"
                               "        time.sleep(0.2)\n\n\n"
-                              "def bounded():\n    for i in range(1e400):\n        ext.call('path.a')\n"
+                              "def bounded():\n    for i in range(1e400):\n        ext.call('mail.a')\n"
                               "        time.sleep(0.1)\n"
-                              "    for i in range(10 ** 400):\n        ext.call('path.b')\n        time.sleep(0.1)\n"
-                              f"    for i in range({10 ** 400}):\n        ext.call('path.c')\n"
+                              "    for i in range(10 ** 400):\n        ext.call('mail.b')\n        time.sleep(0.1)\n"
+                              f"    for i in range({10 ** 400}):\n        ext.call('mail.c')\n"
                               "        time.sleep(0.1)\n")
         found = CT.problems(self.manifest())
         polls = [p["where"] for p in found if p["where"].endswith(": poll")]
@@ -623,7 +623,7 @@ class Robust(Folder):
 
     def test_one_file_that_fails_leaves_the_others(self):
         body = ("import time\nfrom wuxiankit import Extension\next = Extension()\n\n\n"
-                "def run():\n    while True:\n        ext.call('path.state')\n        time.sleep(0.2)\n")
+                "def run():\n    while True:\n        ext.call('mail.state')\n        time.sleep(0.2)\n")
         self.write("a.py", body)
         self.write("b.py", body)
         real = CT.poll_problems
@@ -654,10 +654,10 @@ class Robust(Folder):
         self.assertIn(("name", "x", 4), toks)                # an unclosed --[[ is a comment to the end of its line
 
     def test_a_check_that_takes_too_long_stops_and_says_so(self):
-        self.write("main.py", PATH_MAIN)
-        self.write("addons/WuxianPmini/Path.lua", PATH_LUA)
-        self.write("addons/WuxianPmini/WuxianPmini.toc", TOC.format(name="WuxianPmini", eid="pmini_game"))
-        m = self.manifest(addons=["WuxianPmini"])
+        self.write("main.py", MINI_MAIN)
+        self.write("addons/WuxianMini/Mini.lua", MINI_LUA)
+        self.write("addons/WuxianMini/WuxianMini.toc", TOC.format(name="WuxianMini", eid="mini_game"))
+        m = self.manifest(addons=["WuxianMini"])
         found = CT.problems(m, seconds=1e-9)
         self.assertEqual(found[-1]["where"], "calls")
         self.assertTrue(found[-1]["message"].startswith("not finished: the checks of the calls took more than 1e-09 "
@@ -669,44 +669,44 @@ class GameAndLua(Folder):
     """the game's table and the extension's own Lua together: the game's while it is online, and one never says a
     capability is not there when its Lua declares names that are not written out"""
 
-    LUA = ('local ext = WuxianKit:Extension("pmini_game", {})\n'
+    LUA = ('local ext = WuxianKit:Extension("mini_game", {})\n'
            'ext:Keep("local_only", { args = { n = "string" } })\n'
            'ext:Keep("both", { args = { n = "string" } })\n')
 
     def setUp(self):
         super().setUp()
-        self.write("addons/WuxianPmini/WuxianPmini.toc", TOC.format(name="WuxianPmini", eid="pmini_game"))
+        self.write("addons/WuxianMini/WuxianMini.toc", TOC.format(name="WuxianMini", eid="mini_game"))
 
     def found(self, lua, calls, **kw):
-        self.write("addons/WuxianPmini/Path.lua", lua)
+        self.write("addons/WuxianMini/Mini.lua", lua)
         self.write("main.py", "from wuxiankit import Extension\next = Extension()\n" + calls)
-        return CT.problems(self.manifest(addons=["WuxianPmini"]), **kw)
+        return CT.problems(self.manifest(addons=["WuxianMini"]), **kw)
 
     def test_both_tables(self):
-        table = kit(("pmini_game", {"game_only": {}, "both": {"n": "number"}}))
-        calls = ('ext.call("pmini_game.game_only")\next.call("pmini_game.local_only", {"n": "a"})\n'
-                 'ext.call("pmini_game.both", {"n": "a"})\next.call("pmini_game.none")\n')
+        table = kit(("mini_game", {"game_only": {}, "both": {"n": "number"}}))
+        calls = ('ext.call("mini_game.game_only")\next.call("mini_game.local_only", {"n": "a"})\n'
+                 'ext.call("mini_game.both", {"n": "a"})\next.call("mini_game.none")\n')
         online = self.found(self.LUA, calls, kit=table, online=True)
         self.assertEqual(len(online), 2, online)
-        self.assertTrue(online[0]["message"].startswith("pmini_game.both: n is a number, not a string: "), online)
-        self.assertIn("pmini_game has no capability none (the game's WuxianKit (online now); it has: both, "
+        self.assertTrue(online[0]["message"].startswith("mini_game.both: n is a number, not a string: "), online)
+        self.assertIn("mini_game has no capability none (the game's WuxianKit (online now); it has: both, "
                       "game_only, local_only)", online[1]["message"])
         offline = self.found(self.LUA, calls, kit=table, online=False)
         self.assertEqual(len(offline), 1, offline)          # the Lua is the newer: n a string, as it is passed
-        self.assertIn("pmini_game has no capability none (this extension's addons/ Lua", offline[0]["message"])
+        self.assertIn("mini_game has no capability none (this extension's addons/ Lua", offline[0]["message"])
 
     def test_names_not_written_out(self):
         lua = self.LUA + 'for _, name in ipairs({ "a", "b" }) do\n  ext:See(name, {})\nend\nlocal T = "t"\n' \
                          'ext:Event(T, {})\n'
-        found = self.found(lua, 'ext.call("pmini_game.a")\next.call("pmini_game.both", {"n": 1})\n'
-                                '@ext.on("bus:pmini_game.t")\ndef heard(item):\n    pass\n')
-        self.assertEqual([p["message"] for p in found], ["pmini_game.both: n is a string, not a number (addons/"
-                                                         "WuxianPmini/Path.lua:3): the call is refused (bad_args)"])
-        found = self.found(self.LUA, 'ext.call("pmini_game.a")\n@ext.on("bus:pmini_game.t")\ndef heard(item):\n'
+        found = self.found(lua, 'ext.call("mini_game.a")\next.call("mini_game.both", {"n": 1})\n'
+                                '@ext.on("bus:mini_game.t")\ndef heard(item):\n    pass\n')
+        self.assertEqual([p["message"] for p in found], ["mini_game.both: n is a string, not a number (addons/"
+                                                         "WuxianMini/Mini.lua:3): the call is refused (bad_args)"])
+        found = self.found(self.LUA, 'ext.call("mini_game.a")\n@ext.on("bus:mini_game.t")\ndef heard(item):\n'
                                      '    pass\n')
         self.assertEqual(len(found), 2, found)              # all written out: both said
-        known, _ = CT.lua_known(self.folder, ["WuxianPmini"])
-        self.assertFalse(known["pmini_game"].dynamic)
+        known, _ = CT.lua_known(self.folder, ["WuxianMini"])
+        self.assertFalse(known["mini_game"].dynamic)
 
 
 LAB_GAME = [dict(id="state", version=1, on=True, pending_off=False), dict(id="sm", version=1, on=False, pending_off=False)]
@@ -777,7 +777,7 @@ class Lab(Folder):
 
     def test_a_hear_of_the_manifests_apps(self):
         apps = [{"app": "watch", "title": "观察", "prompt": "watch", "hear": ["game:combat", "state:ui.auction"],
-                 "reactions": [{"hear": "state:machine.fish", "call": "pmini.go"}]}]
+                 "reactions": [{"hear": "state:machine.fish", "call": "mini.go"}]}]
         self.write("main.py", "from wuxiankit import Extension\next = Extension()\n")
         found = self.found(self.manifest(apps=apps))
         self.assertEqual([p["where"] for p in found], ["wuxian-extension.json: apps[0].hear: state:ui.auction"], found)
@@ -820,7 +820,7 @@ class Lab(Folder):
         self.assertIn("only the player switches a lab module on", found[0]["hint"])
         found = self.found(m, kit=table, online=True, lab=LAB_GAME)      # known: off, and the declaration says so too
         self.assertEqual([p["where"] for p in found], ["wuxian-extension.json: lab.sm", "main.py:3: lab.sm.list"], found)
-        self.assertEqual(found[0]["message"], "pmini needs the lab module sm 1, which is off: only the player switches "
+        self.assertEqual(found[0]["message"], "mini needs the lab module sm 1, which is off: only the player switches "
                                               "a lab module on, in the game (/wk, its settings, 实验室) (the game's "
                                               "WuxianKit as it was last read)")
         self.assertIn("the lab module sm is off: the call", found[1]["message"])
@@ -839,64 +839,64 @@ class Lab(Folder):
         self.write("main.py", "from wuxiankit import Extension\next = Extension()\n")
         found = self.found(self.manifest(lab={"state": 2, "sm": 1}), lab=[dict(LAB_GAME[0]), dict(LAB_GAME[1], on=True)])
         self.assertEqual([(p["where"], p["message"]) for p in found],
-                         [("wuxian-extension.json: lab.state", "pmini needs the lab module state 2; the game's "
+                         [("wuxian-extension.json: lab.state", "mini needs the lab module state 2; the game's "
                                                                "WuxianKit has version 1 of it (the game's WuxianKit as "
                                                                "it was last read)")])
         self.assertEqual(self.found(self.manifest(lab={"state": 2, "sm": 1}), lab=None), [])
 
-    def addon(self, lua, toc="", name="WuxianPmini"):
+    def addon(self, lua, toc="", name="WuxianMini"):
         self.write(f"addons/{name}/Core.lua", lua)
-        self.write(f"addons/{name}/{name}.toc", LAB_TOC.format(name=name, eid="pmini_game", more=toc))
+        self.write(f"addons/{name}/{name}.toc", LAB_TOC.format(name=name, eid="mini_game", more=toc))
 
     def test_the_addons_lua_against_its_toc(self):
-        lua = ('local Kit = WuxianKit\nlocal ext = Kit:Extension("pmini_game", {})\n'
+        lua = ('local Kit = WuxianKit\nlocal ext = Kit:Extension("mini_game", {})\n'
                '-- WuxianKit:Lab("plan") in a comment is no call\n'
                'local S = WuxianKit:Lab("state")\nlocal again = Kit:Lab("state")\n'
                'local SM = ns.Kit:Lab( "sm" )\nlocal other = Kit:Lab(name)\nif not S then return end\n')
         self.addon(lua)
         self.write("main.py", "from wuxiankit import Extension\next = Extension()\n")
-        found = self.found(self.manifest(addons=["WuxianPmini"]))
-        self.assertEqual([p["where"] for p in found], ['addons/WuxianPmini/Core.lua:4: Lab("state")',
-                                                       'addons/WuxianPmini/Core.lua:6: Lab("sm")'], found)
-        self.assertEqual(found[0]["message"], "WuxianPmini uses the lab module state (a preview), which its .toc does "
+        found = self.found(self.manifest(addons=["WuxianMini"]))
+        self.assertEqual([p["where"] for p in found], ['addons/WuxianMini/Core.lua:4: Lab("state")',
+                                                       'addons/WuxianMini/Core.lua:6: Lab("sm")'], found)
+        self.assertEqual(found[0]["message"], "WuxianMini uses the lab module state (a preview), which its .toc does "
                                               "not declare")
-        self.assertIn("write ## X-Wuxian-Lab: state 1 in WuxianPmini's .toc", found[0]["hint"])
+        self.assertIn("write ## X-Wuxian-Lab: state 1 in WuxianMini's .toc", found[0]["hint"])
         self.assertIn("WuxianKit:Lab answers nil", found[0]["hint"])
         self.addon(lua, "## X-Wuxian-Lab: state 1\n")
-        found = self.found(self.manifest(addons=["WuxianPmini"]))
-        self.assertEqual([p["where"] for p in found], ['addons/WuxianPmini/Core.lua:6: Lab("sm")'], found)
+        found = self.found(self.manifest(addons=["WuxianMini"]))
+        self.assertEqual([p["where"] for p in found], ['addons/WuxianMini/Core.lua:6: Lab("sm")'], found)
         self.assertIn("which its .toc does not declare (it declares state 1)", found[0]["message"])
         self.assertIn("write ## X-Wuxian-Lab: state 1, sm 1 in", found[0]["hint"])
         self.addon(lua, "## X-Wuxian-Lab: sm 1, state 1\n")
-        self.assertEqual(self.found(self.manifest(addons=["WuxianPmini"])), [])
-        self.assertEqual(self.found(self.manifest(addons=["WuxianPmini"], lab={"state": 1})), [])
+        self.assertEqual(self.found(self.manifest(addons=["WuxianMini"])), [])
+        self.assertEqual(self.found(self.manifest(addons=["WuxianMini"], lab={"state": 1})), [])
 
     def test_the_manifest_does_not_stand_in_for_the_toc(self):
         """WuxianKit reads the addon's .toc: the manifest's lab is the program's"""
         self.addon('local S = WuxianKit:Lab("state")\n')
         self.write("main.py", "from wuxiankit import Extension\next = Extension()\n")
-        found = self.found(self.manifest(addons=["WuxianPmini"], lab={"state": 1}))
-        self.assertEqual([p["where"] for p in found], ['addons/WuxianPmini/Core.lua:1: Lab("state")'], found)
+        found = self.found(self.manifest(addons=["WuxianMini"], lab={"state": 1}))
+        self.assertEqual([p["where"] for p in found], ['addons/WuxianMini/Core.lua:1: Lab("state")'], found)
 
     def test_one_in_the_game_only(self):
-        self.addon('local ext = WuxianKit:Extension("pmini", {})\nlocal S = WuxianKit:Lab("state")\n'
+        self.addon('local ext = WuxianKit:Extension("mini", {})\nlocal S = WuxianKit:Lab("state")\n'
                    'local M = WuxianKit:Lab("sm")\n', "## X-Wuxian-Lab: sm 1\n")
-        self.write(M.MANIFEST, json.dumps(dict(id="pmini", title="mini", addons=["WuxianPmini"])))
-        self.write("addons/WuxianPmini/AGENT.md", "# pmini\n")
-        self.write("addons/WuxianPmini/WuxianPmini.toc", LAB_TOC.format(name="WuxianPmini", eid="pmini",
+        self.write(M.MANIFEST, json.dumps(dict(id="mini", title="mini", addons=["WuxianMini"])))
+        self.write("addons/WuxianMini/AGENT.md", "# mini\n")
+        self.write("addons/WuxianMini/WuxianMini.toc", LAB_TOC.format(name="WuxianMini", eid="mini",
                                                                        more="## X-Wuxian-Lab: sm 1\n"))
         m, problems = M.check_manifest(self.folder)
         self.assertEqual((m["where"], problems), ("game", []))
         found = CT.problems(m, lab=LAB_GAME)
-        self.assertEqual([p["where"] for p in found], ['addons/WuxianPmini/Core.lua:2: Lab("state")',
-                                                       "addons/WuxianPmini: X-Wuxian-Lab sm"], found)
-        self.assertIn("pmini needs the lab module sm 1, which is off", found[1]["message"])
+        self.assertEqual([p["where"] for p in found], ['addons/WuxianMini/Core.lua:2: Lab("state")',
+                                                       "addons/WuxianMini: X-Wuxian-Lab sm"], found)
+        self.assertIn("mini needs the lab module sm 1, which is off", found[1]["message"])
         self.assertEqual(len(CT.problems(m)), 1)                          # the game's modules not known: only the Lua
 
     def test_it_still_stops_in_time(self):
         self.addon("\n".join(f'local m{i} = WuxianKit:Lab("m{i}")' for i in range(20000)) + "\n")
         self.write("main.py", self.MAIN)
-        m = self.manifest(addons=["WuxianPmini"])
+        m = self.manifest(addons=["WuxianMini"])
         found = CT.problems(m, seconds=1e-9, lab=LAB_GAME)
         self.assertEqual(found[-1]["where"], "calls")
         self.assertTrue(found[-1]["message"].startswith("not finished: the checks of the calls took more than"), found)

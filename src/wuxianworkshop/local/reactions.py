@@ -240,8 +240,8 @@ def entry_refused(entry, catalog):
 
 def _packs(union, most, kinds):
     """the union in packs that one share keeps together, each at most most: bus entries by their first segment, those
-    of a segment merged into <segment>.* when more than one is under it (bus:path.arrived and bus:path.manual:
-    bus:path.*; the topic itself stays: path.* does not hear it); a source's kinds (kinds: kinds_of, game's at least)
+    of a segment merged into <segment>.* when more than one is under it (bus:mail.arrived and bus:mail.opened:
+    bus:mail.*; the topic itself stays: mail.* does not hear it); a source's kinds (kinds: kinds_of, game's at least)
     into their topic when that topic or another of its kinds is there, the others as they are; a source other than
     bus whole (an item two apps heard would come twice; one over most is <source>:*). What <source>:* hears already
     goes. The state tree's paths by their first segment as bus's (_state_packs): by whole segments, their case kept,

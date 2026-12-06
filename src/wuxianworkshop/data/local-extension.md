@@ -234,7 +234,7 @@ state = {}                                              # the game half's state,
 lock = threading.Lock()
 
 
-@ext.on("bus:path_game.state")                          # the game half emits path_game.state when it changes
+@ext.on("bus:mail_game.state")                          # the game half emits mail_game.state when it changes
 def changed(item):
     with lock:
         state.update(item["data"])                      # only the fields that changed
@@ -242,7 +242,7 @@ def changed(item):
 
 def first_read():                                       # once, when the process starts
     try:
-        now = ext.call("path_game.state")
+        now = ext.call("mail_game.state")
     except ExtensionError as e:
         print("no state yet:", e.reason)                # down: the game is not running; the events fill it in
         return
@@ -731,16 +731,16 @@ import main
 from wuxiankit import ExtensionError, ExtensionTest
 
 
-class Route(unittest.TestCase):
+class Collector(unittest.TestCase):
     def setUp(self):
         self.t = ExtensionTest(main.ext, setup=main.setup, answers={
-            "path_game.state": {"phase": "idle", "idx": 0},                 # what ext.call gets from the game
-            "path_game.cmd": lambda args: {"ok": True, "cmd": args["cmd"]}})
+            "mail_game.state": {"phase": "idle", "idx": 0},                 # what ext.call gets from the game
+            "mail_game.cmd": lambda args: {"ok": True, "cmd": args["cmd"]}})
         self.addCleanup(self.t.close)
 
     def test_it_follows_the_game(self):
-        self.t.hear("bus:path_game.state", {"phase": "driving", "idx": 3})  # as the game half emits it
-        self.assertEqual(self.t.call("status")["phase"], "driving")
+        self.t.hear("bus:mail_game.state", {"phase": "collecting", "idx": 3})  # as the game half emits it
+        self.assertEqual(self.t.call("status")["phase"], "collecting")
 
     def test_a_command_it_does_not_know(self):
         with self.assertRaises(ExtensionError) as cm:

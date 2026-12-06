@@ -71,7 +71,7 @@ A local extension hears the game while its process runs with @ext.on(entry, ...)
 game's sources (game:combat.start, chat:guild, route:step) and the sources of extensions on this computer come to the
 function as they happen, without polling the game (each call into the game takes one of its 4,096 mailbox slots):
 
-    @ext.on("bus:path.arrived")
+    @ext.on("bus:mail.arrived")
     def arrived(item):                                 # {source, kind, topic?, data, time, ...}
         ...
 
@@ -1025,7 +1025,7 @@ WHEN_MOST = 8                          # conditions of one when
 WHEN_VALUES = 16                       # values of one condition's list
 HEARS_MOST = 16                        # the hears of one extension's description
 HEAR_HINT = ("one entry <source>:<what>: game:combat (a topic), game:combat.start (a kind), game:* (all), route:step, "
-             "chat:guild, bus:path.arrived, bus:path.* (a prefix) or a source of an extension on this computer such as "
+             "chat:guild, bus:mail.arrived, bus:mail.* (a prefix) or a source of an extension on this computer such as "
              "voice:said (what: lowercase letters, digits, _ and dots, or *); the state tree by a path, "
              "state:ui.window.MailFrame (its segments as the tree writes them, capitals too)")
 # the state tree's source (the lab module state's, a preview): heard by a path prefix, state:ui.window.MailFrame: that
@@ -1096,7 +1096,7 @@ def hear_problem(entry):
         return f"{entry!r} is no hear entry"
     source, what = parts
     if source == "bus" and (what == "*" or not re.match(r"[a-z]", what)):
-        return f"{entry}: the bus is heard by a topic such as path.arrived or a prefix such as path.* (not *)"
+        return f"{entry}: the bus is heard by a topic such as mail.arrived or a prefix such as mail.* (not *)"
     if source == "bus" and what.split(".", 1)[0] in BUS_OWN:
         return f"{entry}: an app cannot hear the bus's kit.* or app.* topics (WuxianKit's own and the apps' wakes)"
     return None
@@ -1203,14 +1203,14 @@ def check_hears(raw, out, where="initialize: hears"):
         return None
     if not isinstance(raw, list):
         out.append(problem("error", where, "hears is a list of what the extension hears while it runs",
-                           '[{"entry": "bus:path.arrived"}, {"entry": "game:combat.start", "when": {...}}] (the '
+                           '[{"entry": "bus:mail.arrived"}, {"entry": "game:combat.start", "when": {...}}] (the '
                            "SDK's @ext.on writes it)"))
         return None
     hears, seen = [], set()
     for i, h in enumerate(raw):
         at = f"{where}[{i}]"
         if not isinstance(h, dict):
-            out.append(problem("error", at, "a hear is a JSON object {entry, when?}", '{"entry": "bus:path.arrived"}'))
+            out.append(problem("error", at, "a hear is a JSON object {entry, when?}", '{"entry": "bus:mail.arrived"}'))
             continue
         extra = sorted(str(k) for k in h if k not in ("entry", "when"))
         if extra:
@@ -1233,7 +1233,7 @@ def check_hears(raw, out, where="initialize: hears"):
         hears.append(dict(entry=entry, **({"when": when} if when else {})))
     if len(hears) > HEARS_MOST:
         out.append(problem("error", where, f"at most {HEARS_MOST} hears (it gave {len(hears)})",
-                           "hear a wider entry (bus:path.* rather than each topic) and tell them apart in the "
+                           "hear a wider entry (bus:mail.* rather than each topic) and tell them apart in the "
                            "function"))
         return None
     return hears or None
@@ -2046,12 +2046,12 @@ class Extension:
     def on(self, *entries: str,
            when: Optional[dict] = None) -> Callable[[Callable[[dict], Any]], Callable[[dict], Any]]:
         """the decorated fn(item) hears what the entries hear while this extension runs: no reaction to set, nothing
-        to poll. An entry is written as a reaction's hear: "bus:path.arrived" (an event of an addon in the game),
-        "bus:path.*" (a prefix), "game:combat.start" (a kind), "game:combat" (a topic), "chat:guild", "route:step", or
+        to poll. An entry is written as a reaction's hear: "bus:mail.arrived" (an event of an addon in the game),
+        "bus:mail.*" (a prefix), "game:combat.start" (a kind), "game:combat" (a topic), "chat:guild", "route:step", or
         "<a local extension's id>:<source>" (its items); when: conditions on the item, as a reaction's when
         ({"data.unit.classification": ["elite", "rareelite"]}).
 
-            @ext.on("bus:path.arrived", "bus:path.stuck")
+            @ext.on("bus:mail.arrived", "bus:mail.full")
             def arrived(item):  # {source, kind, topic?, data, time, ...}, as a reaction gets it
                 ...
 
@@ -2074,14 +2074,14 @@ class Extension:
             parts = hear_split(entry)
             parsed.append((f"{parts[0]}:{parts[1]}", parts[0], parts[1]))
         if not parsed:
-            raise ValueError(f"on: name what it hears, such as ext.on(\"bus:path.arrived\"): {HEAR_HINT}")
+            raise ValueError(f"on: name what it hears, such as ext.on(\"bus:mail.arrived\"): {HEAR_HINT}")
         clean, why = when_problem(when)
         if why:
             raise ValueError(f"on: {why}")
         had = {json.dumps([h["entry"], h.get("when")], sort_keys=True) for h in self._hear_list()}
         if len(had | {json.dumps([e, clean], sort_keys=True) for e, _, _ in parsed}) > HEARS_MOST:
             raise ValueError(f"on: at most {HEARS_MOST} different hears (entry and when) in one extension: hear a "
-                             f"wider entry (bus:path.*) and tell the items apart in the function")
+                             f"wider entry (bus:mail.*) and tell the items apart in the function")
 
         def deco(fn: Callable[[dict], Any]) -> Callable[[dict], Any]:
             if not callable(fn):
@@ -2691,7 +2691,7 @@ class ExtensionTest:
         rid = t.start("long")                          # a call that goes on: t.cancel(rid), then t.result(rid)
         t.check_description()                          # the problems the workshop would find in its description
         t.wake("cocreate", items=[{"id": 7, "source": "cocreate", "kind": "snapshot"}])   # to its @ext.app function
-        t.hear("bus:path.arrived", {"node": 3})        # an item to its @ext.on functions: what they returned
+        t.hear("bus:mail.arrived", {"node": 3})        # an item to its @ext.on functions: what they returned
         t.reports                                      # [{app, key, state, ...}] it told with ext.report, in order
         t.close()                                      # or: with ExtensionTest(...) as t:
 

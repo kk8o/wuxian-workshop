@@ -28,17 +28,17 @@ class Checked(unittest.TestCase):
             self.assertNotIn("hears", desc)
 
     def test_kept_each_once(self):
-        desc, problems = described([{"entry": "bus:path.arrived"}, {"entry": "bus:path.*", "when": {}},
+        desc, problems = described([{"entry": "bus:mail.arrived"}, {"entry": "bus:mail.*", "when": {}},
                                     {"entry": "game:combat.start", "when": {"data.unit.classification": ["elite"]}},
-                                    {"entry": "bus:path.arrived"}, {"entry": "voice:said"}])
+                                    {"entry": "bus:mail.arrived"}, {"entry": "voice:said"}])
         self.assertEqual(problems, [])
-        self.assertEqual(desc["hears"], [{"entry": "bus:path.arrived"}, {"entry": "bus:path.*"},
+        self.assertEqual(desc["hears"], [{"entry": "bus:mail.arrived"}, {"entry": "bus:mail.*"},
                                          {"entry": "game:combat.start",
                                           "when": {"data.unit.classification": ["elite"]}},
                                          {"entry": "voice:said"}])
 
     def test_wrong_ones_are_errors_with_a_hint(self):
-        for hears, words in (("bus:path.arrived", "hears is a list"), ([3], "JSON object"),
+        for hears, words in (("bus:mail.arrived", "hears is a list"), ([3], "JSON object"),
                              ([{"entry": "bus:x", "call": "a.b"}], "no call"),
                              ([{"entry": "bus"}], "no hear entry"), ([{"entry": "Bus:x"}], "no hear entry"),
                              ([{"when": {}}], "no hear entry"),
@@ -55,12 +55,12 @@ class Checked(unittest.TestCase):
             self.assertIn(words, p["message"])
             self.assertTrue(p["hint"], p)
         _, problems = described([{"entry": "bus:"}])
-        self.assertIn("bus:path.arrived", problems[0]["hint"])     # how an entry is written
+        self.assertIn("bus:mail.arrived", problems[0]["hint"])     # how an entry is written
 
     def test_the_rules_of_a_reaction(self):
         """an entry and a when the description takes are those a reaction takes, with the same words"""
-        for entry in ("game:combat", "game:combat.start", "game:*", "bus:path.*", "voice:said", "chat:guild",
-                      "bus:", "x", "Game:combat", "bus:a.*.b", "a" * 25 + ":x", "bus:Path"):
+        for entry in ("game:combat", "game:combat.start", "game:*", "bus:mail.*", "voice:said", "chat:guild",
+                      "bus:", "x", "Game:combat", "bus:a.*.b", "a" * 25 + ":x", "bus:Mail"):
             took = described([{"entry": entry}])[0] is not None
             self.assertEqual(took, R.split(entry) is not None, entry)
         for when in (None, {}, {"data.x": 1}, {"data.x": [1, "a", None, True]}, "x", {"a b": 1}, {"x": []},
@@ -81,14 +81,14 @@ class StartedToHear(unittest.TestCase):
     """manifest.hears_problems: a program that hears, started only by the first call, is warned of"""
 
     def test_start_use_is_warned_of(self):
-        hears = {"hears": [{"entry": "bus:path.arrived"}, {"entry": "game:combat"}]}
+        hears = {"hears": [{"entry": "bus:mail.arrived"}, {"entry": "game:combat"}]}
         problems = M.hears_problems({"id": "pd", "run": ["python", "main.py"], "start": "use"}, hears)
         self.assertEqual([(p["level"], p["where"]) for p in problems], [("warning", f"{M.MANIFEST}: start")])
-        self.assertIn("bus:path.arrived, game:combat", problems[0]["message"])
+        self.assertIn("bus:mail.arrived, game:combat", problems[0]["message"])
         self.assertIn('"start": "workshop"', problems[0]["hint"])
 
     def test_nothing_else_is(self):
-        hears = {"hears": [{"entry": "bus:path.arrived"}]}
+        hears = {"hears": [{"entry": "bus:mail.arrived"}]}
         for m, described in (({"id": "pd", "run": ["python"], "start": "workshop"}, hears),
                              ({"id": "pd", "run": ["python"], "start": "use"}, {"capabilities": []}),
                              ({"id": "pd", "run": ["python"], "start": "use"}, None),
@@ -102,15 +102,15 @@ class Planned(unittest.TestCase):
 
     def test_within_the_limit_as_it_is(self):
         self.assertEqual(R.plan_hears([]), [])
-        self.assertEqual(R.plan_hears(["game:quest", "bus:path.arrived", "game:quest", "nonsense"]),
-                         [["bus:path.arrived", "game:quest"]])
-        self.assertEqual(R.plan_hears([f"bus:path.n{i}" for i in range(16)]), [sorted(f"bus:path.n{i}"
+        self.assertEqual(R.plan_hears(["game:quest", "bus:mail.arrived", "game:quest", "nonsense"]),
+                         [["bus:mail.arrived", "game:quest"]])
+        self.assertEqual(R.plan_hears([f"bus:mail.n{i}" for i in range(16)]), [sorted(f"bus:mail.n{i}"
                                                                                      for i in range(16))])
         kinds = ["game:kill", "game:danger", "game:combat.start"]      # within: not merged at all
         self.assertEqual(R.plan_hears(kinds), [sorted(kinds)])
 
     def test_merged_bus_by_prefix_game_kinds_into_their_topic(self):
-        union = ["bus:path.arrived", "bus:path.manual", "bus:path", "bus:route.step",
+        union = ["bus:mail.arrived", "bus:mail.opened", "bus:mail", "bus:route.step",
                  "game:kill", "game:danger", "game:target", "game:spell.big",      # combat's kinds: game:combat
                  "game:spell.new", "game:xp",                                    # growth's, not spell.* nor combat
                  "game:quest", "game:quest.turnin",                              # the topic covers its kind
@@ -118,7 +118,7 @@ class Planned(unittest.TestCase):
                  "chat:guild", "chat:*", "ui:hover"]
         shares = R.plan_hears(union, most=8)
         self.assertEqual(sorted(e for s in shares for e in s),
-                         sorted(["bus:path", "bus:path.*", "bus:route.step", "chat:*", "game:aura.gift", "game:combat",
+                         sorted(["bus:mail", "bus:mail.*", "bus:route.step", "chat:*", "game:aura.gift", "game:combat",
                                  "game:growth", "game:quest", "ui:hover"]))
         game = {"game:aura.gift", "game:combat", "game:growth", "game:quest"}
         self.assertTrue(any(game <= set(s) for s in shares))
@@ -135,13 +135,13 @@ class Planned(unittest.TestCase):
 
     def test_shared_out_a_source_in_one_share(self):
         union = [f"bus:t{n:02}" for n in range(20)] + ["game:quest", "game:kill", "game:zone", "chat:guild",
-                                                       "chat:party", "bus:path.a", "bus:path.b", "bus:path"]
+                                                       "chat:party", "bus:mail.a", "bus:mail.b", "bus:mail"]
         shares = R.plan_hears(union)
         self.assertEqual(sorted(len(s) for s in shares), [11, 16])
         self.assertEqual(sorted(e for s in shares for e in s), sorted(union[:20] + union[20:25] +
-                                                                      ["bus:path", "bus:path.*"]))
+                                                                      ["bus:mail", "bus:mail.*"]))
         for whole in ({"game:quest", "game:kill", "game:zone"}, {"chat:guild", "chat:party"},
-                      {"bus:path", "bus:path.*"}):
+                      {"bus:mail", "bus:mail.*"}):
             self.assertEqual(sum(1 for s in shares if whole & set(s)), 1, whole)
             self.assertTrue(any(whole <= set(s) for s in shares), whole)
 
@@ -227,7 +227,7 @@ class Refused(unittest.TestCase):
 
     def test_taken(self):
         for entry in ("game:combat", "game:kill", "game:spell.new", "game:*", "chat:guild", "chat:*", "route:*",
-                      "route:step", "bus:path.arrived", "bus:path.*", "vx:anything"):
+                      "route:step", "bus:mail.arrived", "bus:mail.*", "vx:anything"):
             self.assertIsNone(R.entry_refused(entry, CATALOG), entry)
 
     def test_no_catalog_only_the_bus_rules(self):
@@ -236,7 +236,7 @@ class Refused(unittest.TestCase):
         self.assertIn("kit.*", R.entry_refused("bus:kit.app", None))
 
     def test_the_description_and_a_reaction_refuse_the_bus_own(self):
-        desc, problems = described([{"entry": "bus:kit.app"}, {"entry": "bus:path.arrived"}])
+        desc, problems = described([{"entry": "bus:kit.app"}, {"entry": "bus:mail.arrived"}])
         self.assertEqual([(p["level"], p["where"]) for p in problems], [("error", "initialize: hears[0]")])
         self.assertIn("kit.*", problems[0]["message"])
         engine = R.Reactions(lambda *a: None, lambda e: None, lambda cap: "keep")
@@ -273,13 +273,13 @@ def item(source, **fields):
 
 class Listeners(unittest.IsolatedAsyncioTestCase):
     async def test_their_game_entries_are_heard(self):
-        f = Fake({"hx": [{"entry": "bus:path.arrived"}, {"entry": "voice:said"}, {"entry": "game:combat"}]})
+        f = Fake({"hx": [{"entry": "bus:mail.arrived"}, {"entry": "voice:said"}, {"entry": "game:combat"}]})
         await f.r.refresh()
-        self.assertEqual(f.hears, [["bus:path.arrived", "game:combat"]])     # voice is on this computer
+        self.assertEqual(f.hears, [["bus:mail.arrived", "game:combat"]])     # voice is on this computer
         await f.r.set({"hear": "game:combat", "call": "voice.play"})        # a reaction's: one union
         await f.r.set({"hear": "game:quest", "call": "voice.play"})
-        self.assertEqual(f.hears[-1], ["bus:path.arrived", "game:combat", "game:quest"])
-        self.assertEqual(f.r.listening(), {"hx": ["bus:path.arrived", "voice:said", "game:combat"]})
+        self.assertEqual(f.hears[-1], ["bus:mail.arrived", "game:combat", "game:quest"])
+        self.assertEqual(f.r.listening(), {"hx": ["bus:mail.arrived", "voice:said", "game:combat"]})
         f.listening = {}                                                     # its process stopped
         await f.r.refresh()
         self.assertEqual(f.hears[-1], ["game:combat", "game:quest"])
@@ -287,19 +287,19 @@ class Listeners(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(f.hears[-1], [])
 
     async def test_each_item_once_per_extension(self):
-        f = Fake({"hx": [{"entry": "bus:path.*"}, {"entry": "bus:path.arrived"}],
-                  "pd": [{"entry": "bus:path.arrived", "when": {"data.n": 2}}, {"entry": "voice:said"}],
+        f = Fake({"hx": [{"entry": "bus:mail.*"}, {"entry": "bus:mail.arrived"}],
+                  "pd": [{"entry": "bus:mail.arrived", "when": {"data.n": 2}}, {"entry": "voice:said"}],
                   "bad": [{"entry": "nonsense"}, {"x": 1}]})
         await f.r.refresh()
-        self.assertEqual(f.r.listening(), {"hx": ["bus:path.*", "bus:path.arrived"],
-                                           "pd": ["bus:path.arrived", "voice:said"]})    # what does not read: none
+        self.assertEqual(f.r.listening(), {"hx": ["bus:mail.*", "bus:mail.arrived"],
+                                           "pd": ["bus:mail.arrived", "voice:said"]})    # what does not read: none
         for n in (1, 2):
-            await f.r.item(item("bus", topic="path.arrived", data={"n": n}))
+            await f.r.item(item("bus", topic="mail.arrived", data={"n": n}))
         await f.r.item(item("voice", kind="voice.said"))
         await f.r.item(item("bus", topic="other"))
         await f.r.item("junk")
         self.assertEqual([(eid, entry, it["data"].get("n")) for eid, entry, it in f.heard],
-                         [("hx", "bus:path.*", 1), ("hx", "bus:path.*", 2), ("pd", "bus:path.arrived", 2),
+                         [("hx", "bus:mail.*", 1), ("hx", "bus:mail.*", 2), ("pd", "bus:mail.arrived", 2),
                           ("pd", "voice:said", None)])
         f.heard[0][2]["data"]["n"] = 99                                      # each its own copy
         self.assertEqual(f.heard[1][2]["data"]["n"], 2)
@@ -328,18 +328,18 @@ class Listeners(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any("hx" in n and "its pipe is gone" in n for n in f.notes), f.notes)
 
     async def test_a_union_the_game_refuses_is_told(self):
-        f = Fake({"hx": [{"entry": "bus:path.arrived"}], "pd": [{"entry": "voice:said"}]})
-        f.refuse = "no source bus:path"
+        f = Fake({"hx": [{"entry": "bus:mail.arrived"}], "pd": [{"entry": "voice:said"}]})
+        f.refuse = "no source bus:mail"
         await f.r.refresh()
-        self.assertEqual(f.told, [("hx", "the game does not hear bus:path.arrived (the game refused hx's hears: no "
-                                         "source bus:path)")])
-        self.assertEqual(f.r.refused(), {"hx": [{"entry": "bus:path.arrived",
-                                                 "why": "the game refused hx's hears: no source bus:path"}]})
+        self.assertEqual(f.told, [("hx", "the game does not hear bus:mail.arrived (the game refused hx's hears: no "
+                                         "source bus:mail)")])
+        self.assertEqual(f.r.refused(), {"hx": [{"entry": "bus:mail.arrived",
+                                                 "why": "the game refused hx's hears: no source bus:mail"}]})
         f.refuse = None
         await f.r.refresh()                                                  # as it was: not asked again
         self.assertEqual(f.hears, [])
         await f.r.hear_again()                                               # a reload: asked again, heard now
-        self.assertEqual(f.hears, [["bus:path.arrived"]])
+        self.assertEqual(f.hears, [["bus:mail.arrived"]])
         self.assertEqual(f.r.refused(), {})
 
     async def test_hear_again_waits_for_a_change_in_flight(self):
@@ -366,14 +366,14 @@ class Listeners(unittest.IsolatedAsyncioTestCase):
     async def test_the_catalog_leaves_out_and_tells(self):
         refused, told, hears = {}, [], []
         catalog = R.catalog_of(MANIFEST_KINDS)
-        listening = {"pd": [{"entry": "game:combat.begin"}, {"entry": "bus:path.arrived"}],
+        listening = {"pd": [{"entry": "game:combat.begin"}, {"entry": "bus:mail.arrived"}],
                      "ok": [{"entry": "game:kill"}]}
         r = R.Reactions(lambda *a: None, hears.append, {"a.b": "keep"}.get, listeners=lambda: listening,
                         catalog=lambda: catalog, refused=lambda eid, lost: refused.__setitem__(eid, lost),
                         tell=lambda eid, text: told.append((eid, text)))
         row = await r.set({"hear": "game:combat.begin", "call": "a.b"})
         self.assertIn("not heard: game:combat.begin", row["error"])
-        self.assertEqual(hears[-1], ["bus:path.arrived", "game:kill"])
+        self.assertEqual(hears[-1], ["bus:mail.arrived", "game:kill"])
         self.assertEqual(list(refused), ["pd"])
         self.assertEqual([x["entry"] for x in refused["pd"]], ["game:combat.begin"])
         self.assertEqual([eid for eid, _ in told], ["pd"])
@@ -391,25 +391,25 @@ class Listeners(unittest.IsolatedAsyncioTestCase):
 
 
 class HostHearing(HostCase):
-    HEARS = [{"entry": "bus:path.arrived"}, {"entry": "fx:said", "when": {"data.text": "hi"}}]
+    HEARS = [{"entry": "bus:mail.arrived"}, {"entry": "fx:said", "when": {"data.text": "hi"}}]
 
     def test_only_while_it_runs(self):
         row, _ = self.add(hears=self.HEARS)
         self.assertNotIn("hears", row)                            # not described yet
         self.assertEqual(self.host.hearing(), {})
-        self.assertFalse(self.host.heard("fx", "bus:path.arrived", {"source": "bus"}))
+        self.assertFalse(self.host.heard("fx", "bus:mail.arrived", {"source": "bus"}))
         self.host.call_sync("fx.echo", {"text": ""})              # it starts
         self.assertEqual(self.host.hearing(), {"fx": self.HEARS})
         row = self.host.get("fx")
         self.assertEqual((row["hears"], row["heard"]), (self.HEARS, {"count": 0, "dropped": 0}))
-        it = {"source": "bus", "topic": "path.arrived", "data": {"n": 1}, "time": 1}
-        self.assertTrue(self.host.heard("fx", "bus:path.arrived", it))
-        self.assertEqual(self.host.call_sync("fx.heard"), [{"entry": "bus:path.arrived", "item": it}])
-        self.assertTrue(any("ready:" in line and "hears bus:path.arrived, fx:said" in line for line in self.output()))
+        it = {"source": "bus", "topic": "mail.arrived", "data": {"n": 1}, "time": 1}
+        self.assertTrue(self.host.heard("fx", "bus:mail.arrived", it))
+        self.assertEqual(self.host.call_sync("fx.heard"), [{"entry": "bus:mail.arrived", "item": it}])
+        self.assertTrue(any("ready:" in line and "hears bus:mail.arrived, fx:said" in line for line in self.output()))
         self.host.stop("fx")
         self.assertTrue(until(lambda: self.host.get("fx")["state"] == "stopped"))
         self.assertEqual(self.host.hearing(), {})
-        self.assertFalse(self.host.heard("fx", "bus:path.arrived", it))     # nothing kept for later
+        self.assertFalse(self.host.heard("fx", "bus:mail.arrived", it))     # nothing kept for later
         self.assertEqual(self.host.get("fx")["heard"], {"count": 1, "dropped": 0})   # its last run's
         self.host.call_sync("fx.echo", {"text": ""})              # a new run: nothing comes again
         self.assertEqual(self.host.call_sync("fx.heard"), [])
@@ -421,17 +421,17 @@ class HostHearing(HostCase):
         self.assertTrue(check["ok"], check)
         said = [p for p in check["problems"] if p["where"] == f"{M.MANIFEST}: start"]
         self.assertEqual([p["level"] for p in said], ["warning"])
-        self.assertIn("bus:path.arrived, fx:said", said[0]["message"])
+        self.assertIn("bus:mail.arrived, fx:said", said[0]["message"])
 
     def test_at_most_600_a_minute(self):
         self.add(hears=self.HEARS)
         self.host.call_sync("fx.echo", {"text": ""})
         now = [100.0]
         self.host.clock = lambda: now[0]
-        it = {"source": "bus", "topic": "path.arrived", "data": {}, "time": 1}
+        it = {"source": "bus", "topic": "mail.arrived", "data": {}, "time": 1}
         proc, told = self.host.procs["fx"], []
         for n in range(H.HEARD_PER_MINUTE + 5):
-            told.append(self.host.heard("fx", "bus:path.arrived", it))
+            told.append(self.host.heard("fx", "bus:mail.arrived", it))
             if n % 100 == 99:                                     # (its pipe takes 256 lines that wait at most)
                 self.assertTrue(until(proc.outbox.empty))
         self.assertEqual((told.count(True), told.count(False)), (H.HEARD_PER_MINUTE, 5))
@@ -440,9 +440,9 @@ class HostHearing(HostCase):
         self.assertEqual(len(said), 1)                            # said once a minute
         self.assertTrue(until(lambda: sum("more than 600 items" in line for line in self.output()) == 1))
         now[0] += 59.0
-        self.assertFalse(self.host.heard("fx", "bus:path.arrived", it))
+        self.assertFalse(self.host.heard("fx", "bus:mail.arrived", it))
         now[0] += 1.0                                             # the next minute
-        self.assertTrue(self.host.heard("fx", "bus:path.arrived", it))
+        self.assertTrue(self.host.heard("fx", "bus:mail.arrived", it))
         self.assertTrue(until(lambda: len(self.host.call_sync("fx.heard")) == H.HEARD_PER_MINUTE + 1))
         self.assertEqual(self.host.get("fx")["heard"], {"count": H.HEARD_PER_MINUTE + 1, "dropped": 6})
 
@@ -456,7 +456,7 @@ class HostHearing(HostCase):
         self.assertFalse(self.host.heard("fx", "bus:x", {"source": "bus"}))
 
     def test_a_wrong_one_does_not_start(self):
-        self.add(hears=[{"entry": "bus:path.arrived", "when": "elite"}])
+        self.add(hears=[{"entry": "bus:mail.arrived", "when": "elite"}])
         with self.assertRaises(Exception) as cm:
             self.host.call_sync("fx.echo", {"text": ""})
         self.assertIn("when is an object", str(cm.exception))

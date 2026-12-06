@@ -27,7 +27,7 @@ def record(path, **more):
 class Entries(unittest.TestCase):
     def test_a_path_as_the_tree_writes_it(self):
         for entry, what in ((MAIL, "ui.window.MailFrame.open"), (AUCTION, "ui.window.AuctionHouseFrame"),
-                            ("state:sm.act.drive", "sm.act.drive"), ("state:ui", "ui"), ("state:UI_2", "UI_2"),
+                            ("state:sm.act.collect", "sm.act.collect"), ("state:ui", "ui"), ("state:UI_2", "UI_2"),
                             ("state:a.b.c.d.e.f.g.h", "a.b.c.d.e.f.g.h"), ("state:" + "a" * 120, "a" * 120),
                             ("state:ui.window.*", "ui.window"), ("state:ui.*", "ui"), ("state:9.x", "9.x")):
             self.assertEqual(V.hear_split(entry), ("state", what), entry)
@@ -46,10 +46,10 @@ class Entries(unittest.TestCase):
             self.assertLess(len(why), 520, entry)                         # (a long entry is cut in the message)
 
     def test_other_sources_keep_their_rule(self):
-        for entry in ("game:Combat", "bus:Path.arrived", "route:Step", "chat:Guild", "voice:Said", "State:ui", "bus:a.b.*.c"):
+        for entry in ("game:Combat", "bus:Mail.arrived", "route:Step", "chat:Guild", "voice:Said", "State:ui", "bus:a.b.*.c"):
             self.assertIsNone(V.hear_split(entry), entry)
             self.assertEqual(V.hear_problem(entry), f"{entry!r} is no hear entry", entry)
-        for entry, what in (("game:combat.start", "combat.start"), ("game:*", "*"), ("bus:path.*", "path.*"),
+        for entry, what in (("game:combat.start", "combat.start"), ("game:*", "*"), ("bus:mail.*", "mail.*"),
                             ("voice:said", "said"), ("statex:said", "said")):
             self.assertEqual(V.hear_split(entry), (entry.split(":")[0], what), entry)
         self.assertIn("bus is heard by a topic", V.hear_problem("bus:*"))
@@ -74,10 +74,10 @@ class Entries(unittest.TestCase):
     def test_the_hears_an_extension_describes(self):
         out = []
         hears = V.check_hears([{"entry": MAIL}, {"entry": "state:ui.window.*"}, {"entry": "state:ui.window"},
-                               {"entry": AUCTION, "when": {"data.to": True}}, {"entry": "bus:path.*"}], out)
+                               {"entry": AUCTION, "when": {"data.to": True}}, {"entry": "bus:mail.*"}], out)
         self.assertEqual(out, [])
         self.assertEqual(hears, [{"entry": MAIL}, {"entry": "state:ui.window"},      # (.* and without: one entry)
-                                 {"entry": AUCTION, "when": {"data.to": True}}, {"entry": "bus:path.*"}])
+                                 {"entry": AUCTION, "when": {"data.to": True}}, {"entry": "bus:mail.*"}])
         out = []
         self.assertIsNone(V.check_hears([{"entry": "state:ui.win-dow"}, {"entry": "game:Combat"}], out))
         self.assertEqual([p["where"] for p in out], ["initialize: hears[0]", "initialize: hears[1]"])
@@ -152,10 +152,10 @@ class Reactions(unittest.IsolatedAsyncioTestCase):
         f.r._heard_by = lambda eid, entry, item: heard.append((eid, entry, item["data"]["path"]))
         await f.r.refresh()
         self.assertEqual(f.hears, [sorted([MAIL, "state:sm"])])
-        for item in (record("ui.window.MailFrame.open"), record("ui.window.MailFrame"), record("sm.act.drive", to="run"),
-                     record("sm.act.drive", to="done"), record("ui.window.mailframe.open")):
+        for item in (record("ui.window.MailFrame.open"), record("ui.window.MailFrame"), record("sm.act.collect", to="run"),
+                     record("sm.act.collect", to="done"), record("ui.window.mailframe.open")):
             await f.r.item(item)
-        self.assertEqual(heard, [("watcher", MAIL, "ui.window.MailFrame.open"), ("watcher", "state:sm", "sm.act.drive")])
+        self.assertEqual(heard, [("watcher", MAIL, "ui.window.MailFrame.open"), ("watcher", "state:sm", "sm.act.collect")])
 
     def test_what_the_catalog_says(self):
         off = {"game": {"values": ["combat"], "kinds": None}}
@@ -184,10 +184,10 @@ class Merging(unittest.TestCase):
         shares = R.plan_hears(fill + ["state:ui.window.MailFrame.open", "state:ui.window.MailFrameX.open",
                                       "state:ui.window.Mailbox"])
         self.assertEqual(sorted(e for s in shares for e in s if e.startswith("state:")), ["state:ui.window"])
-        shares = R.plan_hears(fill + ["state:ui.window.MailFrame", "state:ui.Window.MailFrame", "state:sm.act.drive",
-                                      "state:sm.act.drive.step", "state:watcher.count"])
+        shares = R.plan_hears(fill + ["state:ui.window.MailFrame", "state:ui.Window.MailFrame", "state:sm.act.collect",
+                                      "state:sm.act.collect.step", "state:watcher.count"])
         self.assertEqual(sorted(e for s in shares for e in s if e.startswith("state:")),
-                         ["state:sm.act.drive", "state:ui", "state:watcher.count"])   # window and Window: only ui
+                         ["state:sm.act.collect", "state:ui", "state:watcher.count"])   # window and Window: only ui
         for share in shares:
             for entry in share:
                 self.assertIsNotNone(V.hear_split(entry), entry)          # never state:*, never a .*
