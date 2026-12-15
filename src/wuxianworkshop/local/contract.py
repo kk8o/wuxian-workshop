@@ -11,11 +11,14 @@ keeps an extension from loading.
                Where the table is not whole (the game is not online), what could not be checked is said in one
                warning, never reported as missing
     polls      a loop that calls the game and waits less than POLL_UNDER seconds a round, the calls and sleeps
-               written in the loop or in a function of the file it calls directly (one level); a for loop whose
-               rounds are known only when it calls the game more than POLL_MOST times in all: each call takes one of
-               the game's mailbox slots (MAILBOX a game process), so the game half should Emit and the extension hear
+               written in the loop (a while loop's condition too) or in a function of the file it calls directly (one
+               level); a while loop that waits nowhere waits 0 s; a for loop whose rounds are known only when it
+               calls the game more than POLL_MOST times in all, one whose rounds are not known only when it sleeps:
+               each call takes one of the game's mailbox slots (MAILBOX a game process), so the game half should Emit
+               and the extension hear
     hears      bus:<x>.<topic> (the description's hears [{entry, when?}] when it has them, and the @ext.on("...") of
-               the sources) for a topic the game's extension x does not declare
+               the sources) for a topic the game's extension x does not declare; bus:<x>.<prefix>.* when it declares
+               no topic that starts so
     commands   an argument named like a command (ENUM_NAMES) declared as a bare "string": in the extension's own Lua
                where it is declared, in the game's table at the first call of the capability
     lab        (a preview) what is a lab module's and not declared: a call of lab.<module>.<name> or a hear of
@@ -49,6 +52,8 @@ SNAPSHOT = "files.json"            # what changed() compares with, in the extens
 LIST_MOST = 20                     # entries of one list of changed at most (counts gives the whole number)
 POLL_UNDER = 2.0                   # seconds: a loop that calls the game and waits less a round is a poll
 POLL_MOST = 200                    # calls to the game in all of a for loop whose rounds are known: no more is no poll
+WAITS = ("sleep", "wait", "wait_for", "get", "join", "recv", "recv_into", "recvfrom", "accept", "select", "input",
+         "read", "readline", "result", "acquire", "events")   # calls that may wait (waits): sleep, Event.wait, Queue.get…
 MAILBOX = MAILBOX_POOL             # mailbox slots of one game process: one call to the game takes one
 SOURCE_MOST = 1 << 20              # bytes of a Python or Lua file read at most
 SOURCES_MOST = 400                 # files of each kind read at most
@@ -954,6 +959,32 @@ def naps_in(src, nodes):
     return out
 
 
+def waits(nodes):
+    """whether one of these nodes may wait for a time the source does not write out: an await, a yield (whoever reads
+    it sets the pace), or a call of WAITS (time.sleep(t), stop.wait(), q.get(), sock.recv(n), fut.result(), the SDK's
+    events…; get and join only with no argument but a flag or a time, not dict.get(key) or ", ".join(...)). (A function
+    of the file a loop calls is judged by what it writes: poll_problems leaves its call out)"""
+    for node in nodes:
+        if isinstance(node, (ast.Await, ast.Yield, ast.YieldFrom)):
+            return True
+        if not isinstance(node, ast.Call):
+            continue
+        f = node.func
+        name = f.attr if isinstance(f, ast.Attribute) else f.id if isinstance(f, ast.Name) else None
+        if name not in WAITS:
+            continue
+        if name in ("get", "join") and node.args and not (isinstance(node.args[0], ast.Constant)
+                                                          and isinstance(node.args[0].value, (bool, int, float))):
+            continue
+        return True
+    return False
+
+
+def once(loop):
+    """whether a loop ends in its first round whatever happens: a return, break or raise written in its body itself"""
+    return any(isinstance(s, (ast.Return, ast.Break, ast.Raise)) for s in loop.body)
+
+
 def rounds_of(loop, src):
     """how many rounds a for loop runs when the source shows it: over a literal list / tuple / set, a module constant
     that is one, a range() of numbers written out, or enumerate / reversed / sorted / list / tuple of one of those;
@@ -978,11 +1009,14 @@ def rounds_of(loop, src):
 
 
 def poll_problems(src, local_ids, deadline=None):
-    """the loops that call the game and wait less than POLL_UNDER seconds a round: the calls written in the loop, and
-    those of a function it calls directly (one of the file's module-level functions, or a method of its class through
-    self.), one level deep; a round lasts the shortest sleep written in the loop plus, for each such function it calls,
-    the shortest sleep written in that function. A for loop whose rounds the source shows (rounds_of) is no poll while
-    it calls the game POLL_MOST times or fewer in all"""
+    """the loops that call the game and wait less than POLL_UNDER seconds a round: the calls written in the loop (a
+    while loop's condition among them: it runs every round), and those of a function it calls directly (one of the
+    file's module-level functions, or a method of its class through self.), one level deep; a round lasts the shortest
+    sleep written in the loop plus, for each such function it calls, the shortest sleep written in that function. One
+    with no such sleep lasts 0 s, unless it may wait for a time not written out (waits: sleep(t), q.get(), an await…).
+    A for loop whose rounds the source shows (rounds_of) is no poll while it calls the game POLL_MOST times or fewer in
+    all; one whose rounds it does not show only when it sleeps (no sleep: it goes through what it reads once). A loop
+    that ends in its first round (once) is none"""
     module = {f.name: f for f in src.tree.body if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef))}
     where = scopes(src.tree)
     found = []
@@ -990,11 +1024,14 @@ def poll_problems(src, local_ids, deadline=None):
         if not isinstance(loop, (ast.While, ast.For, ast.AsyncFor)):
             continue
         due(deadline)
+        if once(loop):
+            continue
         cls, around = where.get(id(loop), (None, []))
-        nodes = list(lexical(loop.body))
+        nodes = list(lexical(([loop.test] if isinstance(loop, ast.While) else []) + loop.body))
         direct, via = game_calls(src, nodes, local_ids), []
         own = naps_in(src, nodes)
         naps = [min(own, key=lambda n: n[1])] if own else []
+        held = waits(n for n in nodes if not (isinstance(n, ast.Call) and called_function(n, module, cls)))
         for node in nodes:
             fn = called_function(node, module, cls) if isinstance(node, ast.Call) else None
             if fn is None or fn in around:                  # (not the function the loop is in: one level only)
@@ -1006,11 +1043,15 @@ def poll_problems(src, local_ids, deadline=None):
             theirs = naps_in(src, body)
             if theirs:
                 naps.append(min(theirs, key=lambda n: n[1]))
-        if not (direct or via) or not naps:
+            elif waits(body):
+                held = True
+        if not (direct or via):
             continue
+        rounds = rounds_of(loop, src)
+        if not naps and (held or rounds is None and not isinstance(loop, ast.While)):
+            continue                                        # it waits as long as something else says; or reads a list
         seconds = sum(s for _, s in naps)
         per_round = len(direct) + sum(len(cs) for *_, cs in via)
-        rounds = rounds_of(loop, src)
         if seconds >= POLL_UNDER or rounds is not None and rounds * per_round <= POLL_MOST:
             continue
         found.append((loop, direct, via, naps, seconds, per_round, rounds))
@@ -1028,11 +1069,14 @@ def poll_problems(src, local_ids, deadline=None):
         lines = ", ".join(str(n) for n in sorted({line for line, _ in naps}))
         whole = (f"; it runs {rounds} rounds, {rounds * per_round} calls to the game in all"
                  if rounds is not None else "")
+        pace = (f"waits {seconds:g} s a round (line{'s' if ',' in lines else ''} {lines})" if naps
+                else "does not wait between rounds")
+        gone = (f"in about {max(1, round(minutes))} minutes or a little more" if naps
+                else "as fast as the game answers")
         out.append(problem(
             "warning", f"{src.at(loop)}: poll",
-            f"this loop calls {'; and '.join(said)}, and waits {seconds:g} s a round (line{'s' if ',' in lines else ''}"
-            f" {lines}){whole}: each call to the game takes one mailbox slot, a game process has "
-            f"{MAILBOX}, so at this pace they are gone in about {max(1, round(minutes))} minutes or a little more "
+            f"this loop calls {'; and '.join(said)}, and {pace}{whole}: each call to the game takes one mailbox slot, "
+            f"a game process has {MAILBOX}, so at this pace they are gone {gone} "
             f"(mailbox_full: a poll every 0.3 s lasts some 80 to 170 minutes)",
             f"let the game half say when the state changes: self:Emit(\"<topic>\", data) there (declared with "
             f"ext:Event), and hear it here with @ext.on(\"bus:{target}.<topic>\"); a call is fine for a single read, "
@@ -1059,7 +1103,8 @@ def hear_entries(sources, described):
 
 
 def hear_problems(sources, described, game, lua, online):
-    """the bus:<x>.<topic> hears whose topic the game's extension x does not declare"""
+    """the bus:<x>.<topic> hears whose topic the game's extension x does not declare, and the bus:<x>.<prefix>.* ones
+    none of whose topics starts with <x>.<prefix>."""
     out = []
     for entry, where in hear_entries(sources, described):
         if not entry.startswith("bus:") or "." not in entry[4:]:
@@ -1070,15 +1115,19 @@ def hear_problems(sources, described, game, lua, online):
         if not tables or lua.get(x) is not None and lua[x].dynamic_topics:
             continue                                        # (its Lua declares events by names not written out)
         topics = set().union(*(k.topics for k in tables))
-        if topic in topics:
+        prefix = topic[:-1] if topic.endswith(".*") else None          # "mail." of mail.*
+        if topic in topics if prefix is None else any(t.startswith(prefix) for t in topics):
             continue
         said = "its addons/ Lua" if lua.get(x) is not None else (
             "the game's WuxianKit" if online else "the WuxianKit table saved when the game was last online")
+        name = topic.split(".", 1)[1]
         out.append(problem("warning", f"{where}: {entry}",
-                           f"{x} declares no event {topic} ({said}; it has: "
-                           f"{', '.join(sorted(topics)[:LIST_MOST]) or 'none'}): a misspelt topic is never heard",
-                           f"hear one of those, or declare it there with ext:Event(\"{topic.split('.', 1)[1]}\", ...) "
-                           f"and Emit it"))
+                           (f"{x} declares no event {topic}" if prefix is None else
+                            f"{x} declares no event that starts with {prefix}")
+                           + f" ({said}; it has: {', '.join(sorted(topics)[:LIST_MOST]) or 'none'}): a misspelt "
+                           + ("topic" if prefix is None else "prefix") + " is never heard",
+                           f"hear one of those, or declare it there with ext:Event(\"{name}\", ...) and Emit it"
+                           if prefix is None else "hear one of those, or a prefix one of them starts with"))
     return out
 
 

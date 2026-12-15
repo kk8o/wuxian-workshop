@@ -21,6 +21,16 @@ DATA_TEST = ("import os\nimport unittest\nfrom pathlib import Path\n\n\nclass T(
 A_TEST = "import unittest\n\n\nclass T(unittest.TestCase):\n    def test_it(self):\n        self.assertTrue(True)\n"
 
 
+def leaving_test(pid_file, wait=0):
+    """a test that starts a process holding its output (it lives 60 s), writes its pid to pid_file, then waits wait
+    seconds and passes"""
+    return ("import subprocess\nimport sys\nimport time\nimport unittest\n\n\nclass T(unittest.TestCase):\n"
+            "    def test_it(self):\n"
+            "        p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+            f"        open({str(pid_file)!r}, 'w').write(str(p.pid))\n"
+            f"        time.sleep({wait})\n")
+
+
 class GateCase(HostCase):
     def setUp(self):
         super().setUp()
@@ -228,6 +238,36 @@ class Check(GateCase):
         self.assertFalse((kept / "written.txt").exists())              # not in the folder the extension keeps
         self.assertEqual([p for p in Path(tempfile.gettempdir()).glob("wuxian-ext-data-*") if p.is_dir()
                           and (p / "written.txt").exists()], [])       # and the temporary one is gone
+
+    def test_a_process_its_tests_leave_keeps_nothing_waiting(self):
+        pid_file = self.root / "left.pid"
+        self.add(tests={"test_left.py": leaving_test(pid_file)})
+        t0 = time.monotonic()
+        res = self.host.check("fx")
+        self.assertLess(time.monotonic() - t0, 30)
+        self.assertTrue(res["ok"], res["problems"])
+        self.assertEqual((res["tests"]["ran"], res["tests"]["failed"]), (1, 0), res["tests"]["output"])
+        self.assertTrue(gone(int(pid_file.read_text())))              # ended with them
+
+    def test_tests_past_the_limit_end_with_what_they_started(self):
+        from wuxianworkshop.local import check as C
+        pid_file = self.root / "left.pid"
+        self.add(tests={"test_left.py": leaving_test(pid_file, wait=60)})
+        with mock.patch.object(C, "TESTS_TIMEOUT", 3.0):
+            t0 = time.monotonic()
+            res = self.host.check("fx")
+            self.assertLess(time.monotonic() - t0, 30)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["tests"]["failed"], 1)
+        self.assertIn("the tests took more than 3 s", res["tests"]["output"])
+        self.assertTrue(gone(int(pid_file.read_text())))
+
+    def test_a_tests_folder_with_no_test(self):
+        self.add(tests={"fixture.txt": "not a test"})
+        res = self.host.check("fx")
+        self.assertTrue(res["ok"], res["problems"])
+        self.assertEqual((res["tests"]["ran"], res["tests"]["failed"]), (0, 0), res["tests"]["output"])
+        self.assertNotIn("tests", [p["where"] for p in res["problems"]])
 
 
 if __name__ == "__main__":

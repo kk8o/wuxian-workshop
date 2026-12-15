@@ -284,11 +284,47 @@ class Polls(Folder):
             "a local extension": "def run():\n    while True:\n        ext.call('voice.say')\n"
                                  "        time.sleep(0.1)\n",
             "no call": "def run():\n    while True:\n        time.sleep(0.1)\n",
+            "over what it reads": "def run(names):\n    for name in names:\n        ext.call('mail.state')\n",
+            "a queue says when": "def run(q):\n    while True:\n        item = q.get()\n"
+                                 "        ext.call('mail.take', item)\n",
+            "an event with no time": "def run():\n    while True:\n        stop.wait()\n        ext.call('mail.state')\n",
+            "an await": "async def run(q):\n    while True:\n        await q.get()\n        ext.call('mail.state')\n",
+            "a generator": "def run():\n    while True:\n        yield ext.call('mail.state')\n",
+            "a sleep in what it calls": "def nap(t):\n    time.sleep(t)\n\n\ndef run():\n    while True:\n"
+                                        "        ext.call('mail.state')\n        nap(3)\n",
+            "once": "def run():\n    while True:\n        return ext.call('mail.state')\n",
+            "once, broken off": "def run():\n    while not ext.call('mail.state'):\n        break\n",
         }
         entries = [dict(id="voice", described=None)]
         for name, body in cases.items():
             with self.subTest(name):
                 self.assertEqual(self.polls(body, entries), [])
+
+    def test_loops_that_wait_nowhere_and_waits_in_the_condition(self):
+        cases = {   # name: (body, line of the loop, what the message says of its pace)
+            "no sleep": ("def run():\n    while True:\n        ext.call('mail.state')\n", 12,
+                         "does not wait between rounds"),
+            "the call in the condition": ("def run():\n    while not ext.call('mail.state').get('ready'):\n"
+                                          "        pass\n", 12, "does not wait between rounds"),
+            "the call in the condition, a sleep": ("def run():\n    while not ext.call('mail.state')['ready']:\n"
+                                                   "        time.sleep(0.1)\n", 12, "waits 0.1 s a round (line 13)"),
+            "the wait in the condition": ("def run():\n    while not stop.wait(0.2):\n        ext.call('mail.state')\n",
+                                          12, "waits 0.2 s a round (line 12)"),
+            "many known rounds": ("def run():\n    for i in range(100000):\n        ext.call('mail.state')\n", 12,
+                                  "does not wait between rounds; it runs 100000 rounds, 100000 calls to the game"),
+            "through a function": ("def read():\n    return ext.call('mail.state')\n\n\ndef run():\n"
+                                   "    while True:\n        read()\n", 16, "does not wait between rounds"),
+        }
+        for name, (body, line, pace) in cases.items():
+            with self.subTest(name):
+                found = self.polls(body)
+                self.assertEqual(len(found), 1, found)
+                self.assertEqual(found[0]["where"], f"main.py:{line}: poll")
+                self.assertIn(pace, found[0]["message"])
+                if "does not wait" in pace:
+                    self.assertIn("they are gone as fast as the game answers", found[0]["message"])
+        self.assertEqual(self.polls("def run():\n    while not stop.wait(2):\n        ext.call('mail.state')\n"), [])
+        self.assertEqual(self.polls("def run():\n    for i in range(200):\n        ext.call('mail.state')\n"), [])
 
     def test_through_a_function_it_calls(self):
         # a common way: the call is in a helper, the loop calls the helper and sleeps
@@ -402,6 +438,20 @@ class Hears(Folder):
                                  'ext.on("bus:nobody.x")\next.on("game:combat.start")\n', kit=table, online=True)
         self.assertEqual([p["where"] for p in found], ["main.py:3: bus:tune.chnged"], found)
         self.assertIn("(the game's WuxianKit; it has: tune.changed)", found[0]["message"])
+
+    def test_a_prefix(self):
+        found = self.hears(dict(capabilities=[], hears=[dict(entry="bus:mini_game.*"),
+                                                         dict(entry="bus:mini_game.emptied.*")]))
+        self.assertEqual([p["where"] for p in found], ["initialize: hears: bus:mini_game.emptied.*"], found)
+        self.assertIn("mini_game declares no event that starts with mini_game.emptied. (its addons/ Lua; it has: "
+                      "mini_game.emptied): a misspelt prefix is never heard", found[0]["message"])
+        table = kit(("tune", {}, ["changed", "saved"]))
+        found = self.hears(None, '@ext.on("bus:tune.*")\ndef heard(item):\n    pass\n\n\n'
+                                 'ext.on("bus:tun.*")\n', kit=table, online=True)
+        self.assertEqual(found, [])                       # (tun: no table of it, nothing to say)
+        found = self.hears(None, 'ext.on("bus:tune.chang.*")\n', kit=table, online=True)
+        self.assertEqual(len(found), 1, found)
+        self.assertIn("tune declares no event that starts with tune.chang.", found[0]["message"])
 
     def test_no_hears_no_finding(self):
         self.assertEqual(self.hears(dict(capabilities=[])), [])
