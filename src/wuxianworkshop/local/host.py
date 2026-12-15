@@ -20,7 +20,8 @@ autostart()); it runs until it is stopped, set off, removed or the daemon ends (
 tree ended after SHUTDOWN_WAIT seconds). One that crashed starts again at its next call; one with start "workshop" that
 crashed (exited by itself with another code than 0), hung or could not start is started again by the workshop itself
 (again(), restart()): after 1, 5, 30 and 120 s (BACKOFF, counted over its crashes in a row: a run of STEADY seconds or
-more forgets those before), no more after RESTARTS in a row (then a call or extension_load starts it). Nothing of it
+more forgets those before), no more after RESTARTS in a row or more than HOURLY within an hour (then a call or
+extension_load starts it); a stop calls a restart off and its row says so. Nothing of it
 runs before its command is approved (allow(): the registry says whether; else it is refused with needs_approval until
 the player confirms it in the App, or, where the player's setting says so (auto()), the workshop approves it by itself;
 never one whose entry has ask, which was not written on this computer), and nothing of one that needs a newer workshop
@@ -129,6 +130,9 @@ BACKOFF = (1.0, 5.0, 30.0, 120.0)     # seconds before a call starts it again, a
 RESTARTS = 5                          # crashes in a row of a start "workshop" one after which the workshop starts it
 #                                       again by itself (again()); after one more it waits for a call or extension_load
 STEADY = 120.0                        # seconds a run lasts after which its crash is the first in a row again
+HOURLY = 10                           # crashes within an hour (in a row or not) after which the workshop no longer
+#                                       starts it by itself: one that crashes each time after STEADY seconds would be
+#                                       started again for ever, and each start of one that drives an app asks the game
 HELD_EVENTS = 100                     # events of an extension that has not answered initialize yet, kept at most
 EVENT_MAX = 64 * 1024                 # bytes of one event's data (as JSON) at most: a larger one is dropped
 EVENT_BURST, EVENT_RATE = 200, 50.0   # events of one extension passed on at once, and a second after that; more: dropped
@@ -149,7 +153,7 @@ def first_line(text, most=500):
 
 def blank_run(state, since):
     return dict(state=state, since=round(since, 3), why=None, started=None, exit_code=None, error=None, fails=0,
-                retry_at=0.0, crashes=0)
+                retry_at=0.0, crashes=0, crash_times=[])
 
 
 ADDONS_KEPT = 5.0                     # seconds a row's addons (where they stand in the game's AddOns) are kept
@@ -1035,7 +1039,7 @@ class Host:
     def forgive(self, e):
         """(under the lock) its failed starts and crashes are forgotten: an explicit start does not wait"""
         run = self.run(e)
-        run.update(fails=0, retry_at=0.0, crashes=0)
+        run.update(fails=0, retry_at=0.0, crashes=0, crash_times=[])
         if run["state"] == "backoff":
             run.update(state="stopped", since=round(time.time(), 3))
 
@@ -2021,17 +2025,18 @@ class Host:
                     fails = run["fails"] + 1
                     wait = BACKOFF[min(fails, len(BACKOFF)) - 1]
                     crashes = self.again(eid)
+                    gave_up = self.given_up(eid, crashes) if crashes is not None else None
                     if crashes is None:
                         then = (f"A call starts it again no sooner than {wait:.0f} s from now; extension_load starts "
                                 f"it at once")
-                    elif crashes <= RESTARTS:
+                    elif gave_up is None:
                         then = f"The workshop starts it again in {wait:.0f} s; extension_load starts it at once"
                     else:
-                        then = self.given_up(crashes)
+                        then = gave_up
                     self.to(eid, "backoff", f"it could not start ({fails} time{'s' if fails > 1 else ''} in a row): "
                                             f"{said}. {then}",
                             started=started, error=said, fails=fails, retry_at=time.time() + wait)
-                    if crashes is not None and crashes <= RESTARTS:
+                    if crashes is not None and gave_up is None:
                         self.schedule(eid, wait)
                 if proc is not None:
                     proc.stopping = True               # (under the lock: a start that comes now waits for its end)
@@ -2065,9 +2070,12 @@ class Host:
                     self.to(proc.id, "stopped", f"it was stopped after {took}", started=proc.started,
                             exit_code=proc.exit_code, error=None)
                 elif proc.ready:
-                    crashes = self.again(proc.id, proc.started) if proc.exit_code != 0 else None
-                    if crashes is not None:
-                        then = self.then(proc.id, crashes)
+                    if self.runs[proc.id]["state"] == "hung":  # counted (and scheduled) when it was found hung
+                        then = self.pending(proc.id) or then
+                    else:
+                        crashes = self.again(proc.id, proc.started) if proc.exit_code != 0 else None
+                        if crashes is not None:
+                            then = self.then(proc.id, crashes)
                     self.to(proc.id, "exited", f"it exited by itself with code {proc.exit_code} after {took}; {then}",
                             started=proc.started, exit_code=proc.exit_code,
                             error=None if proc.exit_code == 0 else
@@ -2099,23 +2107,42 @@ class Host:
         if m is None or m["id"] != eid or m["start"] != "workshop":
             return None
         run = self.run(e)
-        steady = started is not None and time.time() - started >= STEADY
+        now = time.time()
+        steady = started is not None and now - started >= STEADY
         run["crashes"] = crashes = (0 if steady else run.get("crashes", 0)) + 1
+        run["crash_times"] = [t for t in run.get("crash_times") or () if now - t < 3600] + [now]
         return crashes
 
     def then(self, eid, crashes):
         """(under the lock) what comes after a crash or a hang of a start "workshop" extension (again(): crashes), for
         its row: it is started again after BACKOFF (scheduled here), or no more (given_up)"""
-        if crashes > RESTARTS:
-            return self.given_up(crashes)
+        gave_up = self.given_up(eid, crashes)
+        if gave_up is not None:
+            return gave_up
         wait = BACKOFF[min(crashes, len(BACKOFF)) - 1]
         self.schedule(eid, wait)
         return f"the workshop starts it again in {wait:.0f} s"
 
-    @staticmethod
-    def given_up(crashes):
-        return (f"it ended {crashes} times in a row, so the workshop no longer starts it by itself: extension_logs "
-                f"shows why; a call or extension_load starts it")
+    def given_up(self, eid, crashes):
+        """(under the lock) why the workshop no longer starts it by itself (RESTARTS in a row, HOURLY within an hour),
+        else None"""
+        if crashes > RESTARTS:
+            said = f"it ended {crashes} times in a row"
+        else:
+            hour = len((self.runs.get(eid) or {}).get("crash_times") or ())
+            if hour <= HOURLY:
+                return None
+            said = f"it ended {hour} times within an hour"
+        return (f"{said}, so the workshop no longer starts it by itself: extension_logs shows why; a call or "
+                f"extension_load starts it")
+
+    def pending(self, eid):
+        """(under the lock) what comes next for one whose crash or hang was counted already: the restart scheduled
+        then, or None when there is none"""
+        timer = self.restarts.get(eid)
+        if timer is None:
+            return None
+        return f"the workshop starts it again in {max(0.0, timer.at - time.time()):.0f} s"
 
     def schedule(self, eid, wait):
         """(under the lock) restart(eid) in `wait` seconds (one at a time: a restart scheduled before is called off)"""
@@ -2123,7 +2150,7 @@ class Host:
         if self.closing:
             return
         timer = threading.Timer(max(0.0, wait), self.restart, (eid,))
-        timer.name, timer.daemon = f"wuxian-ext-{eid}-again", True
+        timer.name, timer.daemon, timer.at = f"wuxian-ext-{eid}-again", True, time.time() + max(0.0, wait)
         self.restarts[eid] = timer
         timer.start()
 
@@ -2148,7 +2175,11 @@ class Host:
                 self.schedule(eid, wait)
                 return
             what = {"exited": "it crashed", "hung": "it hung", "backoff": "it could not start"}[run["state"]]
-        fut = self.ensure(eid, f"started again by the workshop after {what}")
+            try:                                       # (under the lock: a stop or a removal that comes now waits
+                fut = self.ensure(eid, f"started again by the workshop after {what}")  # for it, then ends this start)
+            except ApiError as e:
+                fut = Future()
+                fut.set_exception(e)
         if fut.done() and fut.exception() is not None:
             self.note(f"local extension {eid}: not started again: "
                       f"{first_line(getattr(fut.exception(), 'message', fut.exception()), 300)}")
@@ -2161,8 +2192,11 @@ class Host:
         e = self.entry(eid)
         eid = e["id"]
         with self.lock:
+            called_off = eid in self.restarts
             self.unschedule(eid)                       # (one that crashed is not started again by itself either)
             proc, fut = self.procs.get(eid), self.starting.get(eid)
+            if called_off and proc is None and fut is None:     # its row said the workshop starts it again
+                self.to(eid, "stopped", "it was stopped; the workshop does not start it again by itself")
             if fut is not None:
                 fut.stopped = True                     # its start sees this before it spawns, and before it is ready
             if proc is not None:
@@ -2176,8 +2210,10 @@ class Host:
                 fut.exception(SHUTDOWN_WAIT + 2 * KILL_WAIT)
             except Exception:                          # not within that time: its row says where it is
                 pass
-        if (proc is not None or fut is not None) and not quiet:
+        if (proc is not None or fut is not None or called_off) and not quiet:
             self.note(f"local extension {eid}: stopped")
+        if called_off and proc is None and fut is None:
+            self.changed()
         return self.get(eid)
 
     def close(self):

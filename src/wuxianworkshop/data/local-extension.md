@@ -155,9 +155,9 @@ than 0) or a hang:
 - `"start": "use"`: the next call starts it again (after several failed starts in a row the workshop waits 1, 5, 30,
   then 120 seconds between tries).
 - `"start": "workshop"` (it hears, or drives an app, without any call): the workshop starts it again by itself after
-  1, 5, 30, then 120 seconds; after 5 crashes in a row (a run of 2 minutes or more counts as a fresh start) it stops
-  trying, and its row says so: fix it, then `extension_load`. A stop, `extension_set` off or a removal ends the
-  tries.
+  1, 5, 30, then 120 seconds; after 5 crashes in a row (a run of 2 minutes or more counts as a fresh start), or more
+  than 10 within an hour (in a row or not), it stops trying, and its row says so: fix it, then `extension_load`. A
+  stop, `extension_set` off or a removal ends the tries (a stop's row says it is not started again).
 
 ### Who lets it run
 

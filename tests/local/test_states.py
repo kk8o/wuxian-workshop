@@ -2,6 +2,8 @@
 after starts that failed, one with start "workshop" started again by itself after a crash, a hang or a failed start,
 a stop while it starts, starts and stops at once, a protocol the workshop does not speak,
 cancel and deadline_ms, ping and hung, the events it tells before it has answered initialize, describe."""
+import os
+import signal
 import threading
 import time
 import unittest
@@ -144,10 +146,13 @@ class Again(HostCase):
                 self.host.call_sync("fx.crash")
             self.assertTrue(until(lambda: self.host.get("fx")["state"] == "exited"))
             self.assertIn("fx", self.host.restarts)
-            self.host.stop("fx")
+            row = self.host.stop("fx")
             self.assertEqual(self.host.restarts, {})
+            self.assertEqual(row["state"], "stopped")                               # its row no longer says
+            self.assertIn("the workshop does not start it again", row["why"])         # it starts again
+            self.assertNotIn("starts it again in", row["why"])
             time.sleep(1.5)
-        self.assertEqual((self.host.get("fx")["state"], len(self.pids())), ("exited", 1))
+        self.assertEqual((self.host.get("fx")["state"], len(self.pids())), ("stopped", 1))
         # use: its next call starts it, the workshop does not
         self.add("u", mode="")
         self.host.call_sync("u.echo", {"text": "a"})
@@ -156,6 +161,91 @@ class Again(HostCase):
         self.assertTrue(until(lambda: self.host.get("u")["state"] == "exited"))
         self.assertIn("its next call starts it again", self.host.get("u")["why"])
         self.assertEqual(self.host.restarts, {})
+
+    def window(self, act):
+        """the restart's timer has decided to start it again: `act` comes from another thread just then (it waits
+        for the lock when the restart holds it, as it should)"""
+        real, done = H.Host.ensure, []
+
+        def ensure(host, eid, why=None, *a, **k):
+            if why and why.startswith("started again by the workshop") and not done:
+                t = threading.Thread(target=lambda: done.append(act(eid)), daemon=True)
+                t.start()
+                t.join(0.5)
+            return real(host, eid, why, *a, **k)
+        return mock.patch.object(H.Host, "ensure", ensure), done
+
+    def test_a_stop_while_it_is_started_again(self):
+        self.add(start="workshop")
+        self.assertTrue(self.running())
+        patch, done = self.window(lambda eid: self.host.stop(eid))
+        with mock.patch.object(H, "BACKOFF", (0.5,)), patch:
+            with self.assertRaises(ApiError):
+                self.host.call_sync("fx.crash")
+            self.assertTrue(until(lambda: done, 10))
+            time.sleep(1.0)
+        row = self.host.get("fx")
+        self.assertEqual((row["state"], row["pid"]), ("stopped", None))                # the player's stop holds
+        self.assertEqual((self.host.procs, self.host.starting, self.host.restarts), ({}, {}, {}))
+
+    def test_a_removal_while_it_is_started_again(self):
+        self.add(start="workshop")
+        self.assertTrue(self.running())
+        caught, hook = [], threading.excepthook
+        threading.excepthook = lambda a: caught.append(f"{a.thread.name}: {a.exc_type.__name__}: {a.exc_value}")
+        patch, done = self.window(lambda eid: self.host.remove(eid))
+        try:
+            with mock.patch.object(H, "BACKOFF", (0.5,)), patch:
+                with self.assertRaises(ApiError):
+                    self.host.call_sync("fx.crash")
+                self.assertTrue(until(lambda: done, 10))
+                time.sleep(1.0)
+        finally:
+            threading.excepthook = hook
+        self.assertEqual(caught, [])                                                  # nothing thrown in the timer
+        self.assertEqual((self.host.procs, self.host.starting, self.host.restarts), ({}, {}, {}))
+
+    def test_a_hang_that_ends_by_itself_counts_once(self):
+        self.add(start="workshop", extra="caps")
+        self.assertTrue(self.running())
+        self.assertEqual(self.host.call_sync("fx.hang"), {"deaf": True})
+        pid = self.host.get("fx")["pid"]
+        with mock.patch.object(R, "PING_TIMEOUT", 0.5), mock.patch.object(H, "BACKOFF", (3.0, 30.0)):
+            with self.assertRaises(ApiError):
+                self.host.call_sync("fx.echo", {"text": "a"}, timeout=0.3)
+            self.assertTrue(until(lambda: self.host.get("fx")["state"] == "hung", 5))
+            timer = self.host.restarts["fx"]
+            os.kill(pid, signal.SIGTERM)                                              # e.g. a watchdog ends it
+            self.assertTrue(until(lambda: self.host.get("fx")["state"] == "exited", 10))
+            row = self.host.get("fx")
+            self.assertEqual(self.host.runs["fx"]["crashes"], 1)                     # the hang counted, not again
+            self.assertIs(self.host.restarts.get("fx"), timer)                       # the restart as it was
+            self.assertRegex(row["why"], r"the workshop starts it again in [0-3] s")
+            self.assertTrue(self.running(pid))
+        self.assertIn("started again by the workshop after it crashed", self.host.get("fx")["why"])
+
+    def test_too_many_crashes_within_an_hour(self):
+        """a run of STEADY seconds starts the crashes in a row afresh, but not the crashes of the last hour: one that
+        crashes each time after a while is no longer started again by itself after HOURLY of them"""
+        self.add(start="workshop")
+        self.assertTrue(self.running())
+        with mock.patch.object(H, "BACKOFF", (0.3,)), mock.patch.object(H, "STEADY", 0.0), \
+                mock.patch.object(H, "HOURLY", 3, create=True):
+            for n in range(4):
+                pid = self.host.get("fx")["pid"]
+                with self.assertRaises(ApiError):
+                    self.host.call_sync("fx.crash")
+                self.assertTrue(until(lambda: self.host.get("fx")["state"] == "exited"))
+                if n < 3:
+                    self.assertEqual(self.host.runs["fx"]["crashes"], 1)             # never in a row
+                    self.assertTrue(self.running(pid), n)
+            time.sleep(1.0)
+            row = self.host.get("fx")
+            self.assertEqual((row["state"], self.host.restarts), ("exited", {}))
+            self.assertIn("it ended 4 times within an hour, so the workshop no longer starts it by itself", row["why"])
+            self.host.load_("fx")                                                     # extension_load: afresh
+            self.assertTrue(self.running())
+            self.assertEqual(self.host.runs["fx"]["crash_times"], [])
 
 
 class StartAndStop(HostCase):
