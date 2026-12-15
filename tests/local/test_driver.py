@@ -193,7 +193,8 @@ class Driven(HostCase):
                 del data["env"]["FIXTURE_APPS"]
                 (folder / M.MANIFEST).write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
             self.host.add(str(folder))
-            self.assertTrue(until(lambda: self.host.get(eid)["state"] == "stopped" and self.host.get(eid)["error"]),
+            self.assertTrue(until(lambda: self.host.get(eid)["state"] == "stopped" and self.host.get(eid)["error"]
+                                  and self.host.get(eid)["pid"] is None),     # (its process ends just after)
                             self.host.get(eid))
             row = self.host.get(eid)
             self.assertIn(words, row["error"])
