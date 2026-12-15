@@ -4,6 +4,7 @@ soon after the last one's idle end lingers (idle=LINGER); openings for a session
 answered; slot_rate is the last hour's, and the agent hears when the slots left last only a few hours at it."""
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 from wuxianworkshop.core import frame as F, mailbox as MB
@@ -276,6 +277,47 @@ class Pool(unittest.TestCase):
         self.hello(c.slot, features=6)                  # an older addon after all: it reads no further
         self.assertEqual(c.pool, MB.LEGACY_POOL)
         self.assertTrue(c.full)
+
+    def test_a_program_started_again_with_the_pool_used_up(self):
+        """the same game process, the program started again after its last slot was written: full at once, before any
+        HELLO (an addon that stands by may show none for long). No session opens, status says no standby, the agent hears
+        it once, and a request fails saying so (not "the game did not answer"), with no packet written"""
+        mail = MB.mail_dir(self.addons)
+        (mail / f"{MB.POOL:05d}.ttf").write_bytes(b"x")
+        got, failed = [], []
+        c = link.Companion(self.addons, clock=lambda: self.t, log=lambda text: None, ping_every=1e9,
+                           on_debug=lambda kind, text: got.append((kind, text)))
+        c.standby = True
+        c.on_open_failed = failed.append
+        c.new_process("P1-1")
+        self.assertEqual((c.slot, c.pool, c.full), (MB.POOL + 1, MB.POOL, True))
+        self.assertFalse(c.can_open())
+        self.assertNotEqual(c.link_state(), "standby")
+        slots = [text for kind, text in got if kind == "SLOTS"]
+        self.assertEqual(len(slots), 1)
+        self.assertTrue(slots[0].startswith(f"mailbox full: all {MB.POOL} slots"), slots)
+        c.say("hello")
+        for _ in range(4):
+            self.t += 0.5
+            c.tick()
+        self.assertEqual(c.stats["packets"], 0)
+        self.assertEqual(len(failed), 1, failed)
+        self.assertIn("mailbox full", failed[0])
+        self.assertNotIn("did not answer", failed[0])
+        self.assertEqual([r for r in c.outbox if r[0] == MB.TEXT], [])
+        self.assertEqual(len([text for kind, text in got if kind == "SLOTS"]), 1)    # said once
+
+    def test_a_slot_that_cannot_be_written_is_no_silent_game(self):
+        """an opening whose packet cannot be written (the game holds the file): the request fails saying so, not as
+        "the game did not answer" """
+        failed = []
+        self.c.on_open_failed = failed.append
+        self.c.say("hello")
+        with unittest.mock.patch.object(MB, "write_slot", side_effect=PermissionError("in use")):
+            self.c.tick()
+        self.assertEqual(len(failed), 1, failed)
+        self.assertIn("could not be written", failed[0])
+        self.assertNotIn("did not answer", failed[0])
 
     def test_the_mailbox_files(self):
         """install makes what is missing and says which; reset and last_written read the folder once"""
