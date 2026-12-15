@@ -6,6 +6,7 @@ import os
 
 MUTEX = r"Local\WuxianWorkshop"
 ERROR_ALREADY_EXISTS = 183
+ERROR_ACCESS_DENIED = 5
 
 
 def instance_mutex(name=None):
@@ -14,7 +15,9 @@ def instance_mutex(name=None):
 
 
 class SingleInstance:
-    """a named mutex held for the life of the process: the second CreateMutexW of the name says ERROR_ALREADY_EXISTS"""
+    """a named mutex held for the life of the process: the second CreateMutexW of the name says ERROR_ALREADY_EXISTS;
+    one this process may not open (made by a process run as administrator, this one not, or the other way round) gives
+    no handle and ERROR_ACCESS_DENIED: also another instance"""
 
     def __init__(self, name=MUTEX):
         self.name, self.handle = name, None
@@ -25,8 +28,8 @@ class SingleInstance:
 
     def acquire(self):
         h = self.k32.CreateMutexW(None, 0, self.name)
-        if not h:                                    # cannot tell: do not keep the daemon from running
-            return True
+        if not h:                                    # it exists and is not ours to open: another instance holds it;
+            return ctypes.get_last_error() != ERROR_ACCESS_DENIED     # another failure cannot tell: run
         if ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
             self.k32.CloseHandle(h)
             return False
