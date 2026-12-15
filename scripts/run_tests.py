@@ -17,8 +17,11 @@ the whole suite or part of it), the size of the module's file when it has no tim
 (--limit); past that its worker is stopped with every process it started (Windows: taskkill /T while the tree is whole,
 then a job object for those whose parent has gone; elsewhere its process group), the module fails and a new worker runs
 the rest; a module whose result came in is never past it (its worker may already be stopping: it is given no other
-module, a new worker runs the rest). Whatever goes wrong in the run itself (a worker that cannot be started or
-written to) fails the run with exit status 2 and the summary is still printed. The exit status is 0 when every test
+module, a new worker runs the rest). A worker may take GRACE seconds (--grace) to start (to report its package) and to
+end once it is told to stop (a test that left a thread that is no daemon, or a process, keeps it alive): past that it is
+ended like one past the limit; one that did not start fails the run, one that did not end after its last module does
+not (it is said). Whatever goes wrong in the run itself (a worker that cannot be started or written to) fails the run
+with exit status 2 and the summary is still printed. The exit status is 0 when every test
 passed (unittest's wasSuccessful) and some test ran, 1 when one did not pass or none ran, 2 when a worker
 died: in a module, past the limit, or before it reported (its package does not import; it is not replaced, the modules
 left with no worker fail).
@@ -43,6 +46,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 TIMES = ROOT / "build" / "test-times.json"
 LIMIT = 15 * 60                                      # seconds a module may take (the slowest takes about 20)
+GRACE = 30.0                                         # seconds a worker may take to start, and to end once told to stop
 
 
 # ---- worker side
@@ -235,6 +239,7 @@ class Worker:
                                      start_new_session=os.name != "nt")
         self.job = _job(self.proc)                    # before it is sent a name: it has started nothing yet
         self.name, self.since, self.ready, self.overdue, self.answered = None, 0.0, False, False, False
+        self.born, self.stopped, self.late = time.monotonic(), None, False
         self.thread = threading.Thread(target=self._read, args=(answers,), daemon=True)
         self.thread.start()
 
@@ -265,6 +270,7 @@ class Worker:
         return True
 
     def stop(self):
+        self.stopped = time.monotonic()
         try:
             self.proc.stdin.write("\n")
             self.proc.stdin.close()
@@ -282,8 +288,9 @@ def _failed(name, why):
                 errors=[[name, why]])
 
 
-def run(names, jobs, pixels=None, quiet=False, limit=LIMIT):
-    """run the names on `jobs` workers, each name for at most `limit` seconds; returns (exit status, totals dict)"""
+def run(names, jobs, pixels=None, quiet=False, limit=LIMIT, grace=GRACE):
+    """run the names on `jobs` workers, each name for at most `limit` seconds, each worker given `grace` seconds to
+    start and to end once told to stop; returns (exit status, totals dict)"""
     times, known = read_times(), set(modules())
     guess = estimates(names, times)
     todo = sorted(names, key=lambda n: -guess[n])
@@ -298,6 +305,7 @@ def run(names, jobs, pixels=None, quiet=False, limit=LIMIT):
     jobs = max(1, min(jobs, len(todo)))
     numbers = itertools.count(1)
     workers, results, broken, done, start = [], [], [], 0, time.perf_counter()
+    lingered = []                                     # workers that did not end once told to stop (no failure)
     try:
         for _ in range(jobs):
             workers.append(Worker(next(numbers), env, logs, answers))
@@ -312,8 +320,9 @@ def run(names, jobs, pixels=None, quiet=False, limit=LIMIT):
                     workers.remove(w)
                     if not w.ready:                   # before it reported: a new one would end the same way
                         broken.append((f"worker {w.index}", w.log))
-                        results.append(_failed(f"worker {w.index}", f"the worker ended before it started (exit "
-                                                                    f"{w.proc.wait()}); its output: {w.log}"))
+                        why = (f"the worker did not start within {grace:g} s: it was stopped" if w.late
+                               else f"the worker ended before it started (exit {w.proc.wait()})")
+                        results.append(_failed(f"worker {w.index}", f"{why}; its output: {w.log}"))
                         continue
                     if w.name is not None:
                         broken.append((w.name, w.log))
@@ -351,6 +360,14 @@ def run(names, jobs, pixels=None, quiet=False, limit=LIMIT):
             for x in workers:                         # past the limit: stopped, it ends as a crash above
                 if x.name is not None and not x.answered and not x.overdue and now - x.since > limit:
                     x.overdue = True
+                    x.kill()
+                elif x.name is None and not x.late and (not x.ready and now - x.born > grace or
+                                                        x.stopped is not None and now - x.stopped > grace):
+                    x.late = True                     # its end above: a crash before it started, else nothing lost
+                    if x.ready:
+                        lingered.append(x.log)
+                        print(f"worker {x.index} did not end {grace:g} s after it was told to stop (a test left a "
+                              f"thread or a process running): it was stopped; its output: {x.log}", flush=True)
                     x.kill()
     except KeyboardInterrupt:
         for x in workers:
@@ -390,7 +407,7 @@ def run(names, jobs, pixels=None, quiet=False, limit=LIMIT):
     if not totals["run"]:
         extra.append("no test ran")
     print(("OK" if ok else "FAILED") + (f" ({', '.join(extra)})" if extra else ""))
-    if ok and not broken:
+    if ok and not broken and not lingered:
         _rmtree(logs)
     else:
         print(f"worker output: {logs}")
@@ -412,6 +429,8 @@ def main(argv=None):
     ap.add_argument("-q", "--quiet", action="store_true", help="no line per module")
     ap.add_argument("--limit", type=float, default=LIMIT, metavar="SECONDS",
                     help="the time a module may take; past it the module fails (default: %(default)g)")
+    ap.add_argument("--grace", type=float, default=GRACE, metavar="SECONDS",
+                    help="the time a worker may take to start, and to end once told to stop (default: %(default)g)")
     ap.add_argument("--list", action="store_true", help="print the modules it would run, slowest first, and stop")
     ap.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
@@ -423,7 +442,7 @@ def main(argv=None):
         for n in sorted(names, key=lambda n: -guess[n]):
             print(f"{guess[n]:7.1f}  {n}")
         return 0
-    return run(names, args.jobs, pixels=args.pixels, quiet=args.quiet, limit=args.limit)[0]
+    return run(names, args.jobs, pixels=args.pixels, quiet=args.quiet, limit=args.limit, grace=args.grace)[0]
 
 
 if __name__ == "__main__":

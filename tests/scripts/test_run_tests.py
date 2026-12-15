@@ -32,6 +32,9 @@ class T(unittest.TestCase):
                          stderr=subprocess.DEVNULL)
         time.sleep(120)
 """
+# a test that leaves a thread that is no daemon: its worker does not end when told to stop after its last module
+LEAVES_A_THREAD = ("import threading\nimport time\nimport unittest\n\n\nclass T(unittest.TestCase):\n"
+                   "    def test_ok(self):\n        threading.Thread(target=time.sleep, args=(300,)).start()\n")
 QUICK = "import time\nimport unittest\n\n\nclass T(unittest.TestCase):\n    def test_ok(self):\n        time.sleep(0.3)\n"
 # a module that ends a little past a limit of 0.2 s, well before the run looks at the time again (it does every second):
 # its result is the first thing the run hears of it; large, so that it runs first
@@ -99,6 +102,28 @@ class RunTests(unittest.TestCase):
         size = beat.stat().st_size
         time.sleep(1.5)
         self.assertEqual(beat.stat().st_size, size, "the process the module started still runs")
+
+    def test_a_worker_that_does_not_end_when_told_to_stop_is_stopped(self):
+        """a test left a thread that is no daemon running: past the grace after its last module the worker is ended,
+        the summary is printed, and that is no failure (it is said)"""
+        root = self.checkout("", {"test_a": LEAVES_A_THREAD, "test_b": PASSES})
+        start = time.monotonic()
+        code, out = self.run_in(root, "-j", "1", "--grace", "2")
+        self.assertLess(time.monotonic() - start, 60, out)
+        self.assertEqual(code, 0, out)
+        self.assertIn("Ran 2 tests", out)
+        self.assertRegex(out, r"(?m)^OK$")
+        self.assertIn("did not end 2 s after it was told to stop", out)
+
+    def test_a_worker_that_does_not_start_is_stopped(self):
+        """a worker that never reports (its package's import hangs) is ended past the grace and fails the run"""
+        root = self.checkout("import time\ntime.sleep(300)\n", {"test_a": PASSES})
+        start = time.monotonic()
+        code, out = self.run_in(root, "-j", "1", "--grace", "2")
+        self.assertLess(time.monotonic() - start, 60, out)
+        self.assertEqual(code, 2, out)
+        self.assertIn("did not start within 2 s", out)
+        self.assertNotRegex(out, r"(?m)^OK")
 
     def test_the_limit_holds_while_other_workers_answer(self):
         """one worker hangs while another answers every 0.3 s for about 9 s: the hung one is stopped at its limit, and
