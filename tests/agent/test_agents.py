@@ -135,6 +135,21 @@ class Codex(Base):
         with self.assertRaises(A.AgentError):
             A.connect("codex", home=self.home, env=self.env, verify=False)
 
+    def test_a_file_not_in_utf8_is_an_error_of_its_row(self):
+        """config.toml saved as GBK (a Chinese comment from an ANSI editor): Codex's row says so, the others are listed;
+        nothing is written"""
+        self.config().parent.mkdir()
+        data = "# 我的配置\nmodel = \"gpt-5\"\n".encode("gbk")
+        self.config().write_bytes(data)
+        out = A.status(home=self.home, env=self.env)
+        st = next(h for h in out["hosts"] if h["id"] == "codex")
+        self.assertEqual(st["state"], "error")
+        self.assertIn("UTF-8", st["detail"])
+        self.assertEqual(len(out["hosts"]), len(A.HOSTS))
+        with self.assertRaises(A.AgentError):
+            A.connect("codex", home=self.home, env=self.env, verify=False)
+        self.assertEqual(self.config().read_bytes(), data)
+
     def test_wuxian_home_goes_into_an_env_table(self):
         self.config().parent.mkdir()
         with unittest.mock.patch.object(A, "program", lambda env=None: dict(PROG, env={"WUXIAN_HOME": r"C:\it's\home"})):
@@ -281,11 +296,19 @@ class WorkBuddy(Base):
 class FakeClaude:
     """claude mcp add / remove / get against $CLAUDE_CONFIG_DIR/.claude.json, as the real command line does"""
 
-    def __init__(self, healthy=True):
+    def __init__(self, healthy=True, add_fails=None):
         self.calls, self.healthy = [], healthy
+        self.add_fails = add_fails              # "rc": the add answers 1; "timeout": it does not finish (run_command's)
 
     def __call__(self, argv, env, timeout=None):
         self.calls.append(list(argv[1:]))
+        if A.unsafe(argv):                                          # as run_command refuses it
+            raise A.AgentError(A.unsafe(argv))
+        if argv[2] == "add" and self.add_fails:
+            fails, self.add_fails = self.add_fails, None             # once: putting the old entry back works
+            if fails == "timeout":
+                raise A.AgentError("claude mcp add did not finish within 90 seconds")
+            return 1, "Error: something went wrong\n"
         path = Path(env["CLAUDE_CONFIG_DIR"]) / ".claude.json"
         data = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
         servers = data.setdefault("mcpServers", {})
@@ -385,6 +408,53 @@ class Claude(ClaudeHome):
             A.connect("claude", home=self.home, env=self.env, run=self.fake)
         manual = A.status(home=self.home, env=self.env)["manual"]
         self.assertIn(f'claude mcp add --scope user --transport stdio wuxian -- {PROG["command"]} mcp', manual["claude"])
+
+    def test_connected_already_is_left_alone(self):
+        """an entry that starts this program as it is: Connect (or `wuxian agents connect all`) removes and adds
+        nothing"""
+        self.put_cli()
+        A.connect("claude", home=self.home, env=self.env, run=self.fake, verify=False)
+        self.fake.calls.clear()
+        st = A.connect("claude", home=self.home, env=self.env, run=self.fake, verify=False)
+        self.assertEqual((st["state"], self.fake.calls), ("ok", []))
+
+    def test_a_failed_add_puts_the_old_entry_back(self):
+        """the add fails (an error, or more than 90 s) after the old entry was removed: it is written again, and the
+        error says so"""
+        self.put_cli()
+        old = {"type": "stdio", "command": r"D:\dev\wuxian\.venv\Scripts\wuxian.exe", "args": ["mcp"],
+               "env": {"WUXIAN_HOME": r"D:\dev\home"}}
+        for fails in ("rc", "timeout"):
+            (self.cfg / ".claude.json").write_text(json.dumps({"mcpServers": {"wuxian": old}}), encoding="utf-8")
+            fake = FakeClaude(add_fails=fails)
+            with self.assertRaises(A.AgentError) as caught:
+                A.connect("claude", home=self.home, env=self.env, run=fake, verify=False)
+            self.assertIn("claude mcp add", str(caught.exception))
+            self.assertTrue("已恢复" in str(caught.exception) or "is back" in str(caught.exception), str(caught.exception))
+            self.assertEqual([c[:2] for c in fake.calls], [["mcp", "remove"], ["mcp", "add"], ["mcp", "add"]])
+            data = json.loads((self.cfg / ".claude.json").read_text(encoding="utf-8"))
+            self.assertEqual(data["mcpServers"]["wuxian"], old)
+
+    def test_an_old_entry_it_cannot_write_again_is_said_gone(self):
+        self.put_cli()
+        (self.cfg / ".claude.json").write_text(json.dumps({"mcpServers": {"wuxian": {
+            "type": "http", "url": "http://127.0.0.1:1/mcp", "headers": {"X": "y"}}}}), encoding="utf-8")
+        with self.assertRaises(A.AgentError) as caught:
+            A.connect("claude", home=self.home, env=self.env, run=FakeClaude(add_fails="rc"), verify=False)
+        self.assertTrue("没能恢复" in str(caught.exception) or "could not be put back" in str(caught.exception))
+
+    def test_an_add_a_cmd_shim_cannot_run_removes_nothing(self):
+        """claude.cmd (npm's) and a path with & in it: refused before the old entry is removed"""
+        (self.bin / "claude.cmd").write_bytes(b"")
+        old = {"type": "stdio", "command": r"D:\old\wuxian.exe", "args": ["mcp"], "env": {}}
+        (self.cfg / ".claude.json").write_text(json.dumps({"mcpServers": {"wuxian": old}}), encoding="utf-8")
+        with unittest.mock.patch.object(A, "program", lambda env=None: dict(PROG, command=r"C:\R&D\wuxian.exe")):
+            with self.assertRaises(A.AgentError) as caught:
+                A.connect("claude", home=self.home, env=self.env, run=self.fake, verify=False)
+        self.assertIn("R&D", str(caught.exception))
+        self.assertEqual(self.fake.calls, [])
+        data = json.loads((self.cfg / ".claude.json").read_text(encoding="utf-8"))
+        self.assertEqual(data["mcpServers"]["wuxian"], old)
 
     def test_a_failed_check_is_reported(self):
         self.put_cli()
