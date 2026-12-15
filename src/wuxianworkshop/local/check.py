@@ -1,8 +1,8 @@
 r"""The checks of a local extension that need more than its files (manifest.py checks those): check(host, ident) starts
 a process of its own, initializes it (its description checked), shuts it down, and runs the extension's tests (python
--m unittest discover -s tests in its folder, with its Python, TESTS_TIMEOUT seconds); the answer is {ok, problems,
-capabilities, running?, tests?}, each problem as manifest.problem gives it. The check's process writes
-<state>\extensions\<id>\check.log; its events are dropped and its calls refused.
+-m unittest discover -s tests in its folder, with its Python, TESTS_TIMEOUT seconds; a process they leave ends with
+them); the answer is {ok, problems, capabilities, running?, tests?}, each problem as manifest.problem gives it. The
+check's process writes <state>\extensions\<id>\check.log; its events are dropped and its calls refused.
 
 No second process of an extension that runs: while the registered one runs (or is being started) the check starts
 none, takes the description it gave at its start and says so (running: its pid, and a warning; extension_load checks
@@ -25,6 +25,7 @@ from ..daemon.api import ApiError
 from . import contract as CT
 from . import manifest as M
 from .logs import Output, clock, tail
+from . import process as P
 from .process import CREATE_NO_WINDOW, DATA_ENV, WINDOWS
 from .registry import check_folder
 from . import rpc as R
@@ -32,6 +33,7 @@ from .rpc import INIT_TIMEOUT, Down
 
 TESTS_TIMEOUT = 120.0         # seconds the extension's tests may take (check)
 TESTS_OUTPUT = 4000           # characters of the tests' output kept
+NO_TESTS = 5                  # unittest's exit status when no test ran (Python 3.12 on)
 
 
 def check_description(eid, answer):
@@ -241,29 +243,65 @@ def check_message(proc, msg):
 
 def run_tests(host, m):
     """{ran, failed, output} of `python -m unittest discover -s tests` in the extension's folder, with its Python;
-    None when it has no tests folder or is no Python extension. The tests get a data folder of their own
-    (WUXIAN_EXTENSION_DATA: an empty temporary one, gone afterwards), never the one the extension keeps things in"""
+    None when it has no tests folder or is no Python extension. A tests folder with no test in it is ran 0, failed 0
+    (unittest's NO TESTS RAN). The tests get a data folder of their own (WUXIAN_EXTENSION_DATA: an empty temporary
+    one, gone afterwards), never the one the extension keeps things in. Their output goes to temporary files, not
+    pipes, and they run in a job object of their own (process.job_of; elsewhere a process group): a process a test
+    started and left keeps nothing waiting, and it is ended with them, at their end or past TESTS_TIMEOUT"""
     folder = Path(m["folder"])
     if not m["run"] or not (folder / "tests").is_dir():
         return None
     python = m["python"] if m["python"] else (host.interpreter(m) if m["run"][0].strip().lower() == "python" else None)
     if not python:
         return None
-    kw = dict(creationflags=CREATE_NO_WINDOW) if WINDOWS else {}
+    kw = dict(creationflags=CREATE_NO_WINDOW) if WINDOWS else dict(start_new_session=True)
+    late = False
     try:
-        with tempfile.TemporaryDirectory(prefix="wuxian-ext-data-", ignore_cleanup_errors=True) as data:
+        with tempfile.TemporaryDirectory(prefix="wuxian-ext-data-", ignore_cleanup_errors=True) as data, \
+                tempfile.TemporaryDirectory(prefix="wuxian-ext-tests-", ignore_cleanup_errors=True) as outs:
             env = dict(host.environment(m), **{DATA_ENV: data})
-            done = subprocess.run([python, "-m", "unittest", "discover", "-s", "tests"], cwd=str(folder),
-                                  env=env, stdin=subprocess.DEVNULL, capture_output=True,
-                                  timeout=TESTS_TIMEOUT, **kw)
-    except subprocess.TimeoutExpired as e:
-        text = ((e.stderr or b"") + (e.stdout or b"")).decode("utf-8", "replace")
-        return dict(ran=0, failed=1, output=f"the tests took more than {TESTS_TIMEOUT:.0f} s\n" + text[-TESTS_OUTPUT:])
+            err_path, out_path = Path(outs) / "stderr", Path(outs) / "stdout"
+            with open(err_path, "wb") as err, open(out_path, "wb") as out:
+                proc = subprocess.Popen([python, "-m", "unittest", "discover", "-s", "tests"], cwd=str(folder),
+                                        env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=err, **kw)
+            job = P.job_of(proc)
+            try:
+                try:
+                    code = proc.wait(TESTS_TIMEOUT)
+                except subprocess.TimeoutExpired:
+                    late = True
+                    P.kill_tree(proc.pid)                  # while the tree is whole
+            finally:
+                if job is not None:                        # what they left, whose parent has gone too
+                    P.job_terminate(job)
+                    P.job_close(job)
+                elif not WINDOWS:
+                    P.kill_tree(proc.pid)
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait()
+            text = (_tail(err_path) + _tail(out_path)).decode("utf-8", "replace")
     except OSError as e:
         return dict(ran=0, failed=1, output=f"the tests could not run: {e}")
-    text = (done.stderr + done.stdout).decode("utf-8", "replace")
+    if late:
+        return dict(ran=0, failed=1, output=f"the tests took more than {TESTS_TIMEOUT:.0f} s\n" + text[-TESTS_OUTPUT:])
     ran = re.search(r"^Ran (\d+) tests?", text, re.M)
     counts = re.search(r"^FAILED \(([^)]*)\)", text, re.M)
-    failed = sum(int(n) for k, n in re.findall(r"(failures|errors|unexpected successes)=(\d+)", counts[1])) \
-        if counts else (0 if done.returncode == 0 else 1)
+    if counts:
+        failed = sum(int(n) for k, n in re.findall(r"(failures|errors|unexpected successes)=(\d+)", counts[1]))
+    elif code == NO_TESTS and re.search(r"^NO TESTS RAN", text, re.M):
+        failed = 0                                         # (Python 3.12 on: a folder with no test exits 5)
+    else:
+        failed = 0 if code == 0 else 1
     return dict(ran=int(ran[1]) if ran else 0, failed=failed, output=text[-TESTS_OUTPUT:])
+
+
+def _tail(path, size=1 << 18):
+    """the last size bytes of a file (b"" when it cannot be read)"""
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - size))
+            return f.read()
+    except OSError:
+        return b""

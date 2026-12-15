@@ -730,8 +730,8 @@ The library:
 
 ### Testing
 
-`tests/` runs at every `extension_load` and `extension_check`, without the game. `answers` stands in for the game's
-capabilities and `t.hear` for its events:
+`tests/` runs at every `extension_load` and `extension_check`, without the game, 120 s at most; a process a test
+starts and leaves is ended with them. `answers` stands in for the game's capabilities and `t.hear` for its events:
 
 ```python
 import unittest
