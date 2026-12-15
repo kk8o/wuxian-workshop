@@ -12,7 +12,7 @@ import re
 from pathlib import Path
 
 from . import DEVELOPER_ADDON, LAB_ADDON, PLATFORM_ADDON, VERIFIED_CLIENTS
-from ..agent.lint import toc_line
+from ..agent.lint import find_toc as lint_find_toc, toc_line
 from ..core import savedvars
 from ..core.game import game_dir as find_game_dir, read_build_info
 from ..paths import state_dir
@@ -62,16 +62,9 @@ def plain(text):
 
 
 def find_toc(folder):
-    """the .toc of an addon folder: <folder>.toc, else one with a flavour suffix (<folder>_Mainline.toc and the like,
-    Mainline first); None when there is none"""
-    folder = Path(folder)
-    exact = folder / f"{folder.name}.toc"
-    if exact.is_file():
-        return exact
-    others = sorted(p for p in folder.glob("*.toc")
-                    if p.stem.lower().startswith(folder.name.lower()) and p.stem[len(folder.name):len(folder.name) + 1] in "_-")
-    others.sort(key=lambda p: "mainline" not in p.stem.lower())
-    return others[0] if others else None
+    """the .toc of an addon folder: <folder>.toc, else one with a flavour suffix (<folder>_Camelot.toc, then
+    _Mainline, then the others); None when there is none. check (agent/lint.py) takes the same one"""
+    return lint_find_toc(folder)
 
 
 def _list(value):

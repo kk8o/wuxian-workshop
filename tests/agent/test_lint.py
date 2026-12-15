@@ -420,6 +420,30 @@ class Addons(unittest.TestCase):
                          [("undefined", 3, lint.GUARDED_HINT)])                   # only tested there
         self.assertEqual((r["unconfirmed"], r["guarded"], r["ok"]), ({}, {}, False))
 
+    def test_capitals_alone_are_asked_of_the_game(self):
+        """an event's name read as a global (the quotes forgotten) is a warning; a global in capitals only its look vouches
+        for (ERR_..., a misspelled one) is no finding, but the running game settles it"""
+        self.write("Foo.toc", "## Interface: 16001\nCore.lua\n")
+        self.write("Core.lua", "local f = CreateFrame(\"Frame\")\n"                           # 1
+                               "f:RegisterEvent(PLAYER_LOGIN)\n"                              # 2 no quotes
+                               "f:SetScript(\"OnEvent\", function(self, event, msg)\n"         # 3
+                               "  if msg == ERR_FREIND_ONLINE_SS then print(1) end\n"         # 4 misspelled
+                               "end)\n"
+                               "print(SOME_CONSTANT_GONE + 1)\n")                              # 6 surely fails
+        r = lint.check(self.folder)
+        self.assertEqual([(f["code"], f["line"], f["hint"]) for f in r["warnings"]],
+                         [("event-global", 2, 'quote it: "PLAYER_LOGIN"')])
+        self.assertEqual((r["errors"], r["unconfirmed"]), ([], {"ERR_FREIND_ONLINE_SS": ["Core.lua:4"],
+                                                                "SOME_CONSTANT_GONE": ["Core.lua:6"]}))
+        self.assertEqual(lint.live_names(r), ["ERR_FREIND_ONLINE_SS", "PLAYER_LOGIN", "SOME_CONSTANT_GONE"])
+        kept = lint.apply_seen(dict(r, warnings=list(r["warnings"])), {"PLAYER_LOGIN": {"type": "event", "valid": True}})
+        self.assertEqual([f["code"] for f in kept["warnings"]], ["event-global"])    # an event: no word on a global
+        lint.apply_live(r, {"PLAYER_LOGIN": "nil", "ERR_FREIND_ONLINE_SS": "nil", "SOME_CONSTANT_GONE": "nil"})
+        self.assertEqual([(f["code"], f["line"], f["hint"]) for f in r["errors"]],
+                         [("undefined", 2, 'quote it: "PLAYER_LOGIN"'), ("undefined", 6, lint.PATTERN_HINT)])
+        self.assertEqual([(f["code"], f["line"]) for f in r["warnings"]], [("undefined", 4)])   # only compared there
+        self.assertFalse(r["ok"])
+
     def test_the_game_scan_is_what_exists(self):
         """a pack with a scan of the running game: what the documentation leaves out exists (C_Garrison.GetGarrisonInfo,
         Enum.GameRule), what it lists and the game lacks does not, and the Usage strings vouch for nothing more: a function
@@ -527,6 +551,38 @@ class Addons(unittest.TestCase):
         self.assertEqual(r["notes"][0]["message"], "the client does not load this addon: its ## AllowLoadGameType leaves "
                                                    "out camelot")
 
+    def test_placeholders_of_a_toc_path(self):
+        """[Family] is Mainline and [Game] is Camelot, as the client fills them in; another placeholder is a note, not a
+        missing file"""
+        self.write("Foo.toc", "## Interface: 16001\n[Family]\\Flavor.lua\n[game]\\Only.lua\n[TextLocale]\\L.lua\n"
+                              "[Family]\\Gone.lua\n")
+        self.write("Mainline/Flavor.lua", "local x = = 1\n")
+        self.write("Camelot/Flavor.lua", "local y = 2\n")
+        self.write("Camelot/Only.lua", "local z = 3\n")
+        self.write("zhCN/L.lua", "local l = 4\n")
+        r = lint.check(self.folder)
+        self.assertEqual(self.codes(r, "errors"), {("syntax", "Mainline/Flavor.lua", 1), ("toc-missing", "Foo.toc", 5)})
+        self.assertEqual(r["files"], 2)
+        self.assertEqual([(n["code"], n["line"]) for n in r["notes"] if n["code"] != "not-loaded"],
+                         [("toc-placeholder", 4)])
+        self.assertIn("Camelot/Flavor.lua", next(n["message"] for n in r["notes"] if n["code"] == "not-loaded"))
+
+    def test_the_toc_with_a_suffix_the_installer_takes(self):
+        """without <folder>.toc: _Camelot, then _Mainline, before the others (not _Classic because it comes first by
+        name); the installer takes the same one"""
+        from wuxianworkshop.installer.addons import find_toc
+        self.write("Foo_Classic.toc", "## Interface: 11507\nclassic.lua\n")
+        self.write("Foo_Mainline.toc", "## Interface: 16001\nmain.lua\n")
+        self.write("classic.lua", "local t = table.unpack({})\n")
+        self.write("main.lua", "local x = 1\n")
+        self.assertEqual((lint.find_toc(self.folder).name, find_toc(self.folder).name), ("Foo_Mainline.toc",) * 2)
+        r = lint.check(self.folder)
+        self.assertEqual((r["errors"], r["warnings"], r["files"]), ([], [], 1))
+        self.write("Foo_Camelot.toc", "## Interface: 16001\nmain.lua\n")
+        self.assertEqual((lint.find_toc(self.folder).name, find_toc(self.folder).name), ("Foo_Camelot.toc",) * 2)
+        self.write("Foo.toc", "## Interface: 16001\nmain.lua\n")
+        self.assertEqual(lint.find_toc(self.folder).name, "Foo.toc")
+
     def test_a_bom_in_front_is_dropped_as_the_client_does(self):
         self.write("Foo.toc", "## Interface: 16001\nData.lua\nUse.lua\n")
         data = self.write("Data.lua", b"\xef\xbb\xbfFooTable = { [\"a\"] = \"A\" }\n")
@@ -598,12 +654,26 @@ class Addons(unittest.TestCase):
                                "f:RegisterEvent(\"UNIT_HEALTH_FREQUENT\")\n"                 # 3
                                "local Target = TargetUnit\n"                                # 4 never called
                                "local function fire() CastSpellByName(\"x\") end\n"         # 5
-                               "local Pick = PickupAction\n"                                # 6 called through Pick
+                               "local Pick = UseAction\n"                                   # 6 called through Pick
                                "f:SetScript(\"OnEvent\", function() Pick(1) end)\n")        # 7
         r = lint.check(self.folder)
         self.assertEqual(self.codes(r, "errors"), {("event-restricted", "Core.lua", 2), ("event-unknown", "Core.lua", 3),
                                                    ("protected", "Core.lua", 5), ("protected", "Core.lua", 6)})
         self.assertEqual(self.codes(r, "warnings"), {("protected", "Core.lua", 4)})
+
+    def test_a_protected_name_the_retail_client_lets_addons_call_is_a_warning(self):
+        """the API manual's protected list is read from the exe: what the retail client blocks only in combat or not at
+        all (BuyMerchantItem, SetView) is a warning where it is called, for try to settle; nothing where only read"""
+        self.write("Foo.toc", "## Interface: 16001\nCore.lua\n")
+        self.write("Core.lua", "local f = CreateFrame(\"Frame\")\n"                           # 1
+                               "f:SetScript(\"OnEvent\", function() BuyMerchantItem(1, 5) end)\n"   # 2
+                               "SetView(2)\n"                                                 # 3
+                               "local Pick = PickupContainerItem\n"                          # 4 never called
+                               "CastSpellByName(\"x\")\n")                                   # 5
+        r = lint.check(self.folder)
+        self.assertEqual(self.codes(r, "errors"), {("protected", "Core.lua", 5)})
+        self.assertEqual(self.codes(r, "warnings"), {("protected", "Core.lua", 2), ("protected", "Core.lua", 3)})
+        self.assertIn("may be protected", r["warnings"][0]["message"])
 
     def test_names_from_a_setfenv_environment_are_not_globals(self):
         """oUF's tags run with a table of their own as their globals (_TAGS, Hex, _COLORS): such names are noted, not

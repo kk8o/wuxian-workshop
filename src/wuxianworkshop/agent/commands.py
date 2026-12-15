@@ -222,7 +222,7 @@ class AgentCommands:
             return None
         if path.is_file():
             return [path], None
-        toc = next((t for t in [path / f"{path.name}.toc"] + sorted(path.glob("*.toc")) if t.is_file()), None)
+        toc = lint.find_toc(path)
         if toc is None:
             self._tell("RUN", f"{verb} {spec}: no .toc in that folder")
             return None
