@@ -126,7 +126,8 @@ def build_parser():
     p = sub.add_parser("try", help="do something in the game and see what came of it: errors, prints, blocked, events")
     p.add_argument("code", nargs="*", help="the Lua (several words are joined with spaces)")
     p.add_argument("--slash", help='a slash command line instead ("/myaddon show"; the / may be left out: Git Bash turns '
-                                   'an argument that starts with / into a path)')
+                                   'an argument that starts with / into a path). Only a command an addon registered '
+                                   'runs: the game\'s own, such as /roll or /invite, are refused')
     p.add_argument("--seconds", type=float, default=2, help="how long to collect afterwards (0-30, default 2)")
     p.add_argument("--addon", help="the addon whose name and namespace the code gets as ...")
     p.add_argument("--snap", action="store_true", help="a screenshot at the end")

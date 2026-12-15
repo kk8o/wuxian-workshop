@@ -4,6 +4,7 @@ moves the folder at once and the SavedVariables once the game process has gone; 
 own addons and another's are refused. No MCP tool removes. A stand-in client folder, never the real one."""
 import asyncio
 import os
+import shutil
 import tempfile
 import time
 import unittest
@@ -12,6 +13,7 @@ from pathlib import Path
 from unittest import mock
 
 from tests.daemon.test_server import MUTEX, FakeGame, request
+from wuxianworkshop.agent import made as M
 from wuxianworkshop.core import mailbox as MB
 from wuxianworkshop.daemon import server
 
@@ -131,6 +133,47 @@ class MadeApi(unittest.TestCase):
         self.assertEqual((row["folder"], row["saved"], row["files"]), ("moved", "moved", 3))
         self.assertEqual(row["hint"], "the game does not load it any more")
         self.assertFalse(any(p.exists() for p in files))
+
+    def test_files_in_use_are_said_and_left_listed(self):
+        """a move across volumes that could not remove a file in use: remove's row lists it (left) and its hint says
+        it goes by itself once the program holding it closes it; a restore that leaves files of the entry's copy says
+        they stay in the entry"""
+        self.addon("HeldOpen")
+
+        def partly(keep):
+            def move(src, dst):                                    # the copy whole, `keep` still at the source
+                Path(dst).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copytree(src, dst)
+                for p in Path(src).iterdir():
+                    if p.name != keep:
+                        p.unlink()
+                raise M.Partly(f"{keep} in use", [keep])
+            return move
+
+        with mock.patch.object(self.service, "game_runs", return_value=False), \
+                mock.patch.object(M, "_move", partly("HeldOpen.lua")):
+            row = self.post({"action": "remove", "addon": "HeldOpen"})
+        self.assertEqual((row["folder"], row["left"]), ("moved", ["HeldOpen.lua"]))
+        self.assertIn("1 file(s) of its folder are in use by another program (often the game or an editor)", row["hint"])
+        self.assertIn("removed by themselves once it closes them", row["hint"])
+        removed = {r["addon"]: r for r in request(self.handle, "GET", "/api/made")["removed"]}
+        self.assertEqual(removed["HeldOpen"]["left"], ["HeldOpen.lua"])
+        logs = [e["text"] for e in request(self.handle, "GET", "/api/logs?limit=1000")["entries"]]
+        self.assertTrue(any("removed addon HeldOpen" in t and "1 files in use left in AddOns" in t for t in logs))
+        with mock.patch.object(M, "_move", partly("HeldOpen.toc")):
+            back = self.post({"action": "restore", "id": row["id"]})
+        self.assertEqual(back["left"], ["HeldOpen.toc"])
+        self.assertIn("1 file(s) of the removed copy are in use by another program", back["hint"])
+        self.assertIn(back["path"], back["hint"])
+        self.assertTrue((self.addons / "HeldOpen" / "HeldOpen.lua").is_file())
+        plain = self.addon("NothingHeld")
+        with mock.patch.object(self.service, "game_runs", return_value=False):
+            row = self.post({"action": "remove", "addon": "NothingHeld"})
+        self.assertEqual(row["left"], [])
+        self.assertNotIn("in use", row["hint"])
+        back = self.post({"action": "restore", "id": row["id"]})
+        self.assertEqual((back["left"], back["hint"]), ([], "the game finds it when it starts again"))
+        self.assertTrue(plain.is_dir())
 
     def test_refused(self):
         self.addon("NotMine", PLAIN)

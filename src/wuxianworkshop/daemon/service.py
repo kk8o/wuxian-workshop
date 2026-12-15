@@ -2308,7 +2308,8 @@ class Service:
         except made.MadeError as e:
             raise ApiError(e.status, e.code, str(e)) from None
         self.journal.add("INFO", f"removed addon {addon}: folder {row['folder']}, SavedVariables {row['saved']} "
-                                 f"({row['files']} files) in {row['path']}")
+                                 f"({row['files']} files) in {row['path']}"
+                                 + (f"; {len(row['left'])} files in use left in AddOns" if row["left"] else ""))
         if runs:
             hint = ("the game runs: the addon stays loaded until the game starts again; its SavedVariables files are "
                     "moved once the game has exited")
@@ -2316,18 +2317,27 @@ class Service:
             hint = "the game does not load it any more"
         if row["folder"] == "waiting":
             hint += "; its folder is in use and is moved as soon as it can be"
+        if row["left"]:
+            hint += (f"; {len(row['left'])} file(s) of its folder are in use by another program (often the game or an "
+                     "editor) and cannot be removed yet: they are removed by themselves once it closes them (left)")
         return dict(row, game_runs=runs, hint=hint)
 
     async def made_restore(self, eid):
-        """(the App's 恢复) a removed addon back where it was (agent/made.py restore)"""
+        """(the App's 恢复) a removed addon back where it was (agent/made.py restore); files of the entry's copy that
+        were in use stay in the entry (left)"""
         try:
             res = await asyncio.to_thread(made.restore, eid)
         except made.MadeError as e:
             raise ApiError(e.status, e.code, str(e)) from None
         self.journal.add("INFO", f"removed addon {res['addon']} put back ({len(res['files'])} SavedVariables files"
                                  + (f"; {len(res['kept'])} kept in {res['path']}: the game made them again" if res["kept"] else "")
+                                 + (f"; {len(res['left'])} files in use left in {res['path']}" if res["left"] else "")
                                  + ")")
-        return dict(res, hint="the game finds it when it starts again")
+        hint = "the game finds it when it starts again"
+        if res["left"]:
+            hint += (f"; {len(res['left'])} file(s) of the removed copy are in use by another program (often the game "
+                     f"or an editor) and stay in {res['path']} (left): delete them there once it closes them")
+        return dict(res, hint=hint)
 
     async def errors(self, addon=None, limit=100, game_dir=None):
         """the errors !WuxianWorkshop collected (its SavedVariables, as of the last logout or /reload), newest first;

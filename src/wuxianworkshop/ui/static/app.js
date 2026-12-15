@@ -31,10 +31,11 @@
                                           last, build}], total}: what !WuxianWorkshop kept as of the last logout / reload
      GET  /api/made                    -> {addons:[{name, title, version, how: toc | history, changed, bytes, files,
                                           saved_variables, saved_files, loaded, errors:{kept, session}, removing}],
-                                          removed:[{id, addon, title, time, folder, saved: moved | waiting, files}],
-                                          game_runs, removed_dir}: the addons an agent made (agent/made.py; /api/addons
-                                          marks them made); POST {action: remove, addon} -> the removed row with
-                                          game_runs and hint, {action: restore, id} -> {addon, folder, files, kept}
+                                          removed:[{id, addon, title, time, folder, saved: moved | waiting, files,
+                                          left}], game_runs, removed_dir}: the addons an agent made (agent/made.py;
+                                          /api/addons marks them made); POST {action: remove, addon} -> the removed row
+                                          with game_runs and hint, {action: restore, id} -> {addon, folder, files, kept,
+                                          left, hint}; left: files in use that could not be removed yet
      GET  /api/update, POST {action}   -> {supported, reason, state, current, latest, size, notes, progress, error,
                                           checked}; actions check / download / apply (apply restarts the program); the
                                           state also comes with every status as status.update
@@ -1674,6 +1675,7 @@ function appState() {
         let text = r.game_runs ? t('已移除 {name}：重启游戏前仍会加载，存档变量在游戏退出后移走。', { name })
                                : t('已移除 {name}：插件与存档变量已移到本机保存。', { name });
         if (r.folder === 'waiting') text += t('文件夹被占用，能移动时自动移走。');
+        if (r.left && r.left.length) text += t('{n} 个文件被占用，暂时删不掉；关掉占用它的程序（常见是游戏或编辑器）后自动清理。', { n: r.left.length });
         this.made.result = text;
         this.say(t('已移除 {name}', { name }));
         if (this.addons.sel === name) this.addons.sel = '#made';
@@ -1689,7 +1691,8 @@ function appState() {
       try {
         const r = await this.api('/api/made', { body: { action: 'restore', id } });
         this.made.result = t('已恢复 {name}：重启游戏后加载。', { name: r.addon })
-          + (r.kept.length ? t('游戏已重新生成 {n} 个存档变量文件，原文件留在移除记录里。', { n: r.kept.length }) : '');
+          + (r.kept.length ? t('游戏已重新生成 {n} 个存档变量文件，原文件留在移除记录里。', { n: r.kept.length }) : '')
+          + (r.left && r.left.length ? t('{n} 个文件被占用，暂时删不掉，留在移除记录里；关掉占用它的程序后可以手动删除。', { n: r.left.length }) : '');
         await this.loadAddons();
       } catch (e) {
         this.say(t('恢复失败：') + e.message);

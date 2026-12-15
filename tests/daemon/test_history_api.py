@@ -145,6 +145,9 @@ class KeptVersions(unittest.TestCase):
         self.assertTrue(tools["history"].annotations.read_only_hint)
         self.assertFalse(tools["checkpoint"].annotations.destructive_hint)
         self.assertTrue(tools["restore"].annotations.destructive_hint)
+        for word in ("read before anything is touched", "restore_stopped (409)", "put back", "the version to restore"):
+            self.assertIn(word, tools["restore"].description)
+        self.assertLess(len(tools["restore"].description), 1600)
         self.assertEqual(kept.structured_content["id"], 1)
         self.assertEqual(listed.structured_content["now"]["changed"], ["Core.lua"])
         self.assertIn("+print('new')", diff.structured_content["files"][0]["diff"])

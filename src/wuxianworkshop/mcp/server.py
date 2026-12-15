@@ -788,9 +788,13 @@ def build_server(backend, name="wuxian"):
     @mcp.tool(annotations=DESTRUCTIVE)
     async def restore(addon: str, id: int) -> dict[str, Any]:
         """Put an addon's files back as a kept version had them (`history` lists them): tell the user first. Example:
-        {"addon": "MyAddon", "id": 12}. The files that differ are written, those the version did not have are removed.
-        The files as they are now are kept first (`saved`: restoring that one undoes this). The game still runs the code
-        it has: `load` the addon, or `reload` (a watched addon, `watched`: true, gets the files loaded by its watch)."""
+        {"addon": "MyAddon", "id": 12}. Every file of the version is read before anything is touched; then the files the
+        version did not have are removed and those that differ written. The files as they are now are kept first
+        (`saved`: restoring that one undoes this). A file that cannot be removed or written (in use, e.g. by an editor)
+        stops it: the files done so far are put back and it answers restore_stopped (409) naming that file; close what
+        holds it and restore again. Files that could not be put back either are listed, with the version to restore to
+        get the files as they were. The game still runs the code it has: `load` the addon, or `reload` (a watched
+        addon, `watched`: true, gets the files loaded by its watch)."""
         return await call(backend.restore(addon, id))
 
     @mcp.tool(annotations=DESTRUCTIVE)
