@@ -98,7 +98,7 @@ def toc_files(toc):
     """(the Lua files an addon loads, in order; its XML files that also make frames or templates): what the client
     loads of the .toc's folder, as agent/lint.py reads it (read_toc, loaded_files): the .toc's lines for this client's
     game type, the XML files' <Script file> and <Include file> followed (comments skipped), a missing file left out;
-    nothing when the .toc's ## AllowLoadGameType leaves this client out"""
+    nothing when the .toc's ## AllowLoadGameType or ## ExcludeLoadGameType leaves this client out"""
     loaded = lint.loaded_files(toc.parent, lint.read_toc(toc))
     return loaded["lua"], [p for p in loaded["xml"] if _makes_frames(p)]
 
@@ -226,8 +226,9 @@ class AgentCommands:
         if toc is None:
             self._tell("RUN", f"{verb} {spec}: no .toc in that folder")
             return None
-        if not lint.read_toc(toc)["loads"]:
-            self._tell("RUN", f"{verb} {path.name}: the client does not load this addon: its ## AllowLoadGameType "
+        info = lint.read_toc(toc)
+        if not info["loads"]:
+            self._tell("RUN", f"{verb} {path.name}: the client does not load this addon: its ## {info['left_out_by']} "
                               f"leaves out {lint.GAME_TYPE}")
             return None
         files, frames = toc_files(toc)

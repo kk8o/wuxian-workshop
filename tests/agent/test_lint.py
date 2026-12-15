@@ -578,6 +578,9 @@ class Addons(unittest.TestCase):
         self.write("classic.lua", "local t = table.unpack({})\n")
         self.write("main.lua", "local x = 1\n")
         self.assertEqual(both(), ("Foo_Classic.toc",) * 2)                   # nothing else
+        r = lint.check(self.folder)
+        said = [n["message"] for n in r["notes"] if n["code"] == "not-loaded"]
+        self.assertTrue(any("the client does not load this addon" in m and "Foo_Classic.toc" in m for m in said), said)
         self.write("Foo_Wrath.toc", "## Interface: 30403\nclassic.lua\n")
         self.write("Foo.toc", "## Interface: 16001\nmain.lua\n")
         self.assertEqual(both(), ("Foo.toc",) * 2)                           # before another suffix
@@ -591,6 +594,11 @@ class Addons(unittest.TestCase):
         (self.folder / "Foo_Camelot.toc").unlink()
         (self.folder / "Foo_Mainline.toc").unlink()
         self.assertEqual(both(), ("Foo.toc",) * 2)
+        dash = self.addon("Dash", {"Dash-Mainline.toc": "## Interface: 16001\nMain.lua\n", "Main.lua": "local x = 1\n"})
+        self.assertIsNone(lint.find_toc(dash))                               # a hyphen is no suffix the client reads
+        self.assertIsNone(find_toc(dash))
+        from wuxianworkshop.local import manifest
+        self.assertIsNone(manifest.addon_toc(dash))
 
     def test_mainline_conditions_count_here(self):
         """the client reads the lines for its family too: [AllowLoadGameType mainline] loads, [ExcludeLoadGameType
@@ -606,6 +614,25 @@ class Addons(unittest.TestCase):
         other = self.addon("Retail", {"Retail.toc": "## Interface: 16001\n## AllowLoadGameType: mainline\nMain.lua\n",
                                       "Main.lua": "local x = = 1\n"})
         self.assertEqual([f["code"] for f in lint.check(other)["errors"]], ["syntax"])
+
+    def test_the_whole_addon_excluded(self):
+        """## ExcludeLoadGameType leaves the addon out as the client does: one that names camelot or mainline, also
+        after an ## AllowLoadGameType: mainline (as blizzard_garrisonui has them)"""
+        for name, lines, loads in (("Garrison", "## AllowLoadGameType: mainline\n## ExcludeLoadGameType: camelot\n", False),
+                                   ("NoCamelot", "## ExcludeLoadGameType: camelot\n", False),
+                                   ("NoFamily", "## ExcludeLoadGameType: mainline, classic\n", False),
+                                   ("NoClassic", "## ExcludeLoadGameType: standard, classic\n", True)):
+            with self.subTest(name):
+                folder = self.addon(name, {f"{name}.toc": "## Interface: 16001\n" + lines + "Main.lua\n",
+                                           "Main.lua": "local x = = 1\n"})
+                self.assertEqual(lint.read_toc(folder / f"{name}.toc")["loads"], loads)
+                r = lint.check(folder)
+                if loads:
+                    self.assertEqual([f["code"] for f in r["errors"]], ["syntax"])
+                else:
+                    self.assertEqual((r["errors"], r["files"]), ([], 0))
+                    self.assertEqual(r["notes"][0]["message"], "the client does not load this addon: its "
+                                                               "## ExcludeLoadGameType leaves out camelot")
 
     def test_a_bom_in_front_is_dropped_as_the_client_does(self):
         self.write("Foo.toc", "## Interface: 16001\nData.lua\nUse.lua\n")

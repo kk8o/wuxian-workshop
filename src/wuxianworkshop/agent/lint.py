@@ -1317,9 +1317,9 @@ def toc_line(text):
 
 def read_toc(toc):
     """{interface: [ints], saved: [names], files: [(line, path text)], title, deps: [addon names], ouf: the global an
-    embedded oUF takes (## X-oUF) or None, loads: False when ## AllowLoadGameType leaves this client out}: the lines
-    that load on this client (toc_line)"""
-    info = dict(interface=[], saved=[], files=[], title=None, deps=[], ouf=None, loads=True)
+    embedded oUF takes (## X-oUF) or None, loads: False when ## AllowLoadGameType or ## ExcludeLoadGameType leaves
+    this client out (left_out_by: which of them)}: the lines that load on this client (toc_line)"""
+    info = dict(interface=[], saved=[], files=[], title=None, deps=[], ouf=None, loads=True, left_out_by=None)
     text = toc.read_bytes().decode("utf-8-sig", "replace")
     for n, line in enumerate(text.splitlines(), 1):
         s = line.strip()
@@ -1341,8 +1341,11 @@ def read_toc(toc):
                 info["deps"] += [v.strip() for v in value.split(",") if v.strip()]
             elif key == "x-ouf":
                 info["ouf"] = value or None
-            elif key == "allowloadgametype":
-                info["loads"] = bool(GAME_TYPES & {v.lower() for v in re.split(r"[\s,]+", value) if v})
+            elif key in ("allowloadgametype", "excludeloadgametype"):
+                named = bool(GAME_TYPES & {v.lower() for v in re.split(r"[\s,]+", value) if v})
+                if named == (key == "excludeloadgametype") and info["loads"]:
+                    info["loads"] = False
+                    info["left_out_by"] = "AllowLoadGameType" if key == "allowloadgametype" else "ExcludeLoadGameType"
             continue
         if s.startswith("#"):
             continue
@@ -1423,18 +1426,26 @@ def loaded_files(folder, info):
     return out
 
 
+TOC_READ = {"_camelot": 0, "_mainline": 1, "": 2}   # the suffixes of the .toc the client reads, in its order
+
+
 def find_toc(folder):
     """the .toc of an addon folder as the client reads it (scripts/build_ui_pack.py, checked in the game):
     <folder>_Camelot.toc (its game type), else <folder>_Mainline.toc (its family), else <folder>.toc; else one with
-    another suffix, by name (the client loads none of those: check still has a list to read). The installer and load
-    take the same one (installer.addons.find_toc). None when there is none"""
+    another suffix after an underscore, by name (the client loads none of those: check still has a list to read, and
+    says so: client_reads). A hyphen (<folder>-Mainline.toc) is no suffix it reads. The installer and load take the
+    same one (installer.addons.find_toc). None when there is none"""
     folder = Path(folder)
     n = len(folder.name)
     tocs = sorted(p for p in folder.glob("*.toc") if p.is_file() and p.stem.lower().startswith(folder.name.lower())
-                  and p.stem[n:n + 1] in ("", "_", "-"))
-    rank = {"_camelot": 0, "_mainline": 1, "": 2}
-    tocs.sort(key=lambda p: rank.get(p.stem[n:].lower(), 3))
+                  and p.stem[n:n + 1] in ("", "_"))
+    tocs.sort(key=lambda p: TOC_READ.get(p.stem[n:].lower(), 3))
     return tocs[0] if tocs else None
+
+
+def client_reads(folder, toc):
+    """whether the client reads this .toc of the addon folder (find_toc found one of another suffix: it does not)"""
+    return Path(toc).stem[len(Path(folder).name):].lower() in TOC_READ
 
 
 def _in_library(rel):
@@ -1837,9 +1848,14 @@ def check(path, addons=None, ix=None, ui=None):
         left = sorted((rel_of(p) for p in addon_files(folder) if p.suffix.lower() in (".lua", ".xml")
                        and _key(p) not in reached
                        and not (_key(p.parent) == _key(folder) and p.name.lower().startswith("bindings"))), key=str.lower)
+        if not client_reads(folder, toc):
+            note("not-loaded", f"the client does not load this addon: it reads only {folder.name}_Camelot.toc, "
+                               f"{folder.name}_Mainline.toc or {folder.name}.toc, and the folder has {toc.name} "
+                               f"(checked here as if it were read)",
+                 f"name it {folder.name}.toc for this client")
         if not tocinfo["loads"]:
-            note("not-loaded", f"the client does not load this addon: its ## AllowLoadGameType leaves out {GAME_TYPE}",
-                 "its files were not checked")
+            note("not-loaded", f"the client does not load this addon: its ## {tocinfo['left_out_by']} leaves out "
+                               f"{GAME_TYPE}", "its files were not checked")
         elif left:
             note("not-loaded", f"{len(left)} files are not loaded on this client ({GAME_TYPE}): no .toc line for it "
                                f"reaches them: {', '.join(left[:20])}" + (", ..." if len(left) > 20 else ""),

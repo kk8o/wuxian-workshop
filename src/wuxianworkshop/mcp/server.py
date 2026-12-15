@@ -618,8 +618,8 @@ def build_server(backend, name="wuxian"):
         - reset (default true): the addon's OnUnload runs before and OnReload after (the new_addon template has both).
         - A version of the addon is kept first (`kept`: its id; `history` and `restore` go back).
         - The game itself sees new files and .toc changes only after a full restart; `load` works meanwhile.
-        - Refused: WoWBridge's own files, and an addon this client does not load (its ## AllowLoadGameType leaves camelot
-          out). Fails like `run` when the link is down or hot loading is off."""
+        - Refused: WoWBridge's own files, and an addon this client does not load (its ## AllowLoadGameType or
+          ## ExcludeLoadGameType leaves camelot out). Fails like `run` when the link is down or hot loading is off."""
         return await call(backend.load(target, None, reset, timeout_ms, check))
 
     @mcp.tool(annotations=READ_ONLY)
