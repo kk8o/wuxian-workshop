@@ -1718,7 +1718,8 @@ function appState() {
         const r = await this.api('/api/made', { body: { action: 'restore', id } });
         this.made.result = t('已恢复 {name}：重启游戏后加载。', { name: r.addon })
           + (r.kept.length ? t('游戏已重新生成 {n} 个存档变量文件，原文件留在移除记录里。', { n: r.kept.length }) : '')
-          + (r.left && r.left.length ? t('{n} 个文件被占用，暂时删不掉，留在移除记录里；关掉占用它的程序后可以手动删除。', { n: r.left.length }) : '');
+          + (r.left && r.left.length ? t('{n} 个文件被占用，暂时删不掉，留在移除记录里；关掉占用它的程序后自动清理。', { n: r.left.length }) : '')
+          + (r.changed && r.changed.length ? t('{n} 个文件在恢复期间被写入，留在移除记录里。', { n: r.changed.length }) : '');
         await this.loadAddons();
       } catch (e) {
         this.say(t('恢复失败：') + e.message);

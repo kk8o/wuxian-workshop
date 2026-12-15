@@ -34,7 +34,11 @@ stays loaded until the game starts again), so remove() leaves them "waiting" whi
 them when the caller says it has stopped (the daemon asks every SETTLE_EVERY seconds and when the game process goes).
 restore() puts the folder and the files back; a file the game made again meanwhile stays where it is and ours stays
 in the entry (kept). A folder of the addon's name in AddOns that holds only empty folders (what a removal left) is
-removed first; one with anything else in it is named and stays.
+removed first; one with anything else in it is named and stays. Put back across volumes, a file of the entry's copy
+that another program holds open stays in the entry ("left_in_entry", with its size and time then: "left_stamps") and
+settle() removes it once it can, only as it was then (one changed since stays, said in "problems"), the entry too once
+nothing else is in it ("entry_left" while a program has its current folder in the emptied entry); a file written into
+the copy while it was put back stays ("changed_in_entry").
 """
 import errno
 import json
@@ -798,17 +802,37 @@ def removed():
         return [_row(m, entry) for entry, m in entries()]
 
 
+def _put_back():
+    """[(entry folder, manifest)] of the addons put back whose entry still holds what settle() is to remove: files of
+    the copy that were in use (left_in_entry), the emptied entry (entry_left)"""
+    out = []
+    for entry in removed_dir().iterdir():
+        m = _read(entry / "manifest.json") if entry.is_dir() else None
+        if m and m.get("restored") and (m.get("left_in_entry") or m.get("entry_left")):
+            out.append((entry, m))
+    return out
+
+
 def waiting():
-    """whether a removal still waits for something (a folder in use, files for the game to exit)"""
+    """whether a removal still waits for something (a folder in use, files for the game to exit), or what an addon put
+    back left in its entry (files in use)"""
     with _lock:
-        return any(_waits(m) for _, m in entries())
+        return any(_waits(m) for _, m in entries()) or bool(_put_back())
 
 
 def settle(game_runs):
     """does what the removals left waiting: a folder that was in use is tried again, files a move left in AddOns are
-    removed; while the game does not run, the SavedVariables files are moved. The rows of the entries that changed"""
+    removed; while the game does not run, the SavedVariables files are moved; files of a copy put back that were in use
+    are removed from its entry (_tidy). The rows of the entries that changed (one put back: restored, its path None when
+    the entry went)"""
     done = []
     with _lock:
+        for entry, m in _put_back():
+            before = (m.get("left_in_entry"), m.get("entry_left"))
+            gone = _tidy(m, entry)
+            if gone or (m.get("left_in_entry"), m.get("entry_left")) != before:
+                done.append(dict(_row(m, None if gone else entry), restored=True,
+                                 left=list(m.get("left_in_entry") or []), changed=list(m.get("changed_in_entry") or [])))
         for entry, m in entries():
             before = (m["folder"], m["saved"], m.get("left"), m.get("left_folder"), m.get("moving"))
             if m["folder"] == "waiting":
@@ -863,10 +887,12 @@ def restore(eid):
     folder of its name that holds only empty folders (MadeError in_use while a program holds it, addon_exists when it
     cannot be removed otherwise); a folder of its name with anything else in it: MadeError addon_exists, which names
     what is in it. Moved back across volumes with files of the entry that could not be removed: those stay in the entry
-    (left). A folder whose move stopped midway (the entry holds a copy, the manifest says waiting): the folder in AddOns
+    (left) for now. A folder whose move stopped midway (the entry holds a copy, the manifest says waiting): the folder in AddOns
     is made whole from the copy first (_resume; MadeError while it cannot be, the copy stays); the entry never goes
-    while anything not put back is in it. {id, addon, folder: bool (moved back), files: [rel], kept: [rel], left: [rel],
-    restart: True}"""
+    while anything not put back is in it; files of the copy that were in use (left) settle() removes from it once they
+    can be, and the entry with them. {id, addon, folder: bool (moved back), files: [rel], kept: [rel], left: [rel],
+    changed: [rel] (written into the copy while it was put back: stay in the entry), restart: True, path: the entry's
+    while it stays}"""
     entry = _entry_dir(eid)
     with _lock:
         m = _read(entry / "manifest.json")
@@ -887,7 +913,7 @@ def restore(eid):
             if m.get("left"):
                 raise MadeError(f"{', '.join(m['left'][:10])} of {m['addon']} in {addons} still in use by another program: "
                                 "close it, then put the addon back", 409, "in_use")
-        left = []
+        left, changed = [], []
         if m["folder"] == "moved":
             _clear_same_name(m, entry, addons)
             if not addons.is_dir():
@@ -895,7 +921,7 @@ def restore(eid):
             try:
                 _move(entry / "addon" / m["addon"], back)
             except Partly as e:                       # back whole; the rest of the entry's copy stays in it
-                left = e.left + e.changed
+                left, changed = e.left, e.changed
             except OSError as e:
                 raise MadeError(f"{m['addon']} could not be put back: {e}", 409, "in_use") from None
         folder_back = m["folder"] == "moved" or whole
@@ -917,13 +943,70 @@ def restore(eid):
         m.update(restored=round(time.time(), 3), folder="restored" if folder_back else m["folder"],
                  saved="restored", kept=kept)
         m.pop("left", None)
-        if left:
+        copy = entry / "addon" / m["addon"]
+        if left:                                      # removed by settle() once they can be, as they are now
             m["left_in_entry"] = left
-        rest = [r for r in _content(entry, 20) if r not in ("manifest.json", "manifest.json.tmp")]
-        stays = bool(kept or left or rest)
-        if stays:                                     # (anything not put back: never removed with the entry)
-            _write(entry, m)
-        else:
-            shutil.rmtree(entry, ignore_errors=True)
-        return dict(id=eid, addon=m["addon"], folder=folder_back, files=put, kept=kept, left=left, restart=True,
-                    path=str(entry) if stays else None)
+            m["left_stamps"] = {rel: list(_stamp(copy / rel) or ()) for rel in left}
+        if changed:
+            m["changed_in_entry"] = changed
+        gone = _close_entry(m, entry)
+        return dict(id=eid, addon=m["addon"], folder=folder_back, files=put, kept=kept, left=left, changed=changed,
+                    restart=True, path=None if gone else str(entry))
+
+
+def _close_entry(m, entry):
+    """(an addon put back) its entry removed when nothing is left in it but its manifest and empty folders; else, or
+    when the emptied entry cannot be removed (entry_left while a program has its current folder in it: settle tries
+    again), its manifest written. Whether it went"""
+    rest = [r for r in _content(entry, 20) if r not in ("manifest.json", "manifest.json.tmp")]
+    if not (m.get("kept") or m.get("left_in_entry") or m.get("changed_in_entry") or rest):
+        for name in ("manifest.json", "manifest.json.tmp"):
+            _forget(entry / name)
+        stuck = _drop_dirs(entry)
+        if stuck is None:
+            return True
+        m["entry_left"] = _busy(stuck)
+        m["entry_error"] = f"the emptied entry {entry} stays: {_stuck_why(stuck)}"
+    else:
+        m.pop("entry_left", None)
+        m.pop("entry_error", None)
+    _write(entry, m)
+    return False
+
+
+def _tidy(m, entry):
+    """(an addon put back across volumes) the files of the entry's copy that were in use then (left_in_entry) removed
+    now when they can be: only one as it was then (left_stamps; one changed since stays, in changed_in_entry and
+    problems; one behind a link stays); then the entry when nothing else is in it (_close_entry). Whether it went"""
+    copy = entry / "addon" / m["addon"]
+    stamps = m.get("left_stamps") or {}
+    still = []
+    for rel in m.get("left_in_entry") or []:
+        p = copy / rel
+        if _through_link(copy, rel):
+            m.setdefault("problems", []).append(f"{rel}: behind a link in the removal record now, left there")
+            continue
+        if not p.is_file():
+            continue                                  # removed by hand meanwhile
+        if list(_stamp(p) or ()) != stamps.get(rel):
+            m.setdefault("problems", []).append(f"{rel}: changed in the removal record since it was put back, left there")
+            m["changed_in_entry"] = sorted(set(m.get("changed_in_entry") or []) | {rel})
+            continue
+        try:
+            _unlink(p)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            still.append(rel)
+    if still:
+        m["left_in_entry"] = still
+        m["left_stamps"] = {rel: stamps.get(rel) for rel in still}
+    else:
+        m.pop("left_in_entry", None)
+        m.pop("left_stamps", None)
+        if os.path.isdir(entry / "addon") and not _content(entry / "addon", 1):
+            _drop_dirs(entry / "addon")               # (one a program is in: entry_left, below)
+    if still:
+        _write(entry, m)
+        return False
+    return _close_entry(m, entry)
