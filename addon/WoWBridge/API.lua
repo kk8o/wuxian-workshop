@@ -111,11 +111,11 @@ local function Room()
 end
 
 -- an addon's callback: its error is reported as the client reports any (the debug window, logs, with the callback's
--- stack) and not thrown at the caller; returns the error, or nil
+-- stack) and not thrown at the caller; returns the error in words (ns.Text: a secret one is "<secret>"), or nil
 local function Safe(fn, ...)
 	local args, n, failed = { ... }, select("#", ...), nil
 	xpcall(function() return fn(unpack(args, 1, n)) end, function(e)
-		failed = tostring(e)
+		failed = ns.Text(e)
 		geterrorhandler()(e)
 	end)
 	return failed
@@ -400,7 +400,7 @@ end
 local function Traceback(e)
 	local stack = debugstack and debugstack(2) or ""
 	stack = stack:match("^(.-)%[C%]: in function 'xpcall'") or stack       -- the function's own frames, not the caller's
-	return tostring(e) .. "\n" .. stack:sub(1, 1500)
+	return ns.Text(e) .. "\n" .. stack:sub(1, 1500)       -- (a secret error joined would raise in here)
 end
 
 -- `call`: the exposed function run with args; {"ok":true,"result":...} or {"ok":false,"error":...} as JSON

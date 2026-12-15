@@ -193,6 +193,21 @@ class EndToEnd(unittest.TestCase):
             with self.assertRaises(ApiError):
                 asyncio.run(svc.call_exposed(*bad))
 
+    def test_a_callback_that_errors_with_a_secret(self):
+        """an exposed function, or a request's callback, whose error is a secret value (error(UnitHealth("target"))):
+        the agent still gets the error, as "<secret>" (not "error in error handling")"""
+        s = self.s
+        s.lua.execute(b"SECRET = setmetatable({}, { __tostring = function(v) return v end, "
+                      b"__len = function() error('secret: length') end, __concat = function() error('secret: joined') end }) "
+                      b"function issecretvalue(v) return rawequal(v, SECRET) end")
+        s.lua.execute(b'FooWB:Expose("hp", function() error(SECRET) end)')
+        out = json.loads(s.lua.eval(b'WoWBridge.Call("Foo", "hp")').decode())
+        self.assertFalse(out["ok"])
+        self.assertTrue(out["error"].startswith("<secret>"), out["error"])
+        s.lua.execute(b'SecretReq = FooWB:Request("ask", {}, function() error(SECRET) end, 30)')
+        out = json.loads(s.lua.eval(b"WoWBridge.Reply(SecretReq, {})").decode())
+        self.assertEqual((out["ok"], out.get("callback_error")), (True, "<secret>"))
+
     def test_a_request_and_its_answer(self):
         """Request: an event with a request id; respond hands the answer to the callback once; no answer in time is
         "timeout", a link too busy to take the question "dropped" at once"""
