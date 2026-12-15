@@ -3,6 +3,7 @@ stay whole, past its size the file becomes debug.log.1 (KEEP older files), a ren
 close() lets the file go, and the values of secret fields are written as REDACTED."""
 import json
 import os
+import random
 import re
 import tempfile
 import threading
@@ -287,6 +288,87 @@ class Redact(unittest.TestCase):
                 self.assertNotIn("SECRET"[:max(1, cut - text.index("SECRET"))] + "-", out)
                 self.assertTrue(out.endswith(REDACTED), out)
 
+    def test_a_name_at_the_end_of_another_fields_value(self):
+        """a value that ends with a secret name and its separator (a URL template ...?access_token=, a label "token:"):
+        its closing quote is no secret value's opening one; the secret field after it keeps its name and is redacted,
+        on one line, in a Dump that event data's JSON or %q carries"""
+        dump = '{\n  login = "https://h/oauth?access_token=",\n  password = "SECRET-1",\n}'
+        inline = '{ hint = "token:", token = "SECRET-2" }'
+        self.assertEqual(redact(inline), '{ hint = "token:", token = "' + REDACTED + '" }')
+        self.assertEqual(redact(esc(inline)), esc(inline).replace("SECRET-2", REDACTED))
+        self.assertEqual(redact('{ note = "enter password = ", password = "SECRET-3" }'),
+                         '{ note = "enter password = ", password = "' + REDACTED + '" }')
+        for text in (lua_q(dump), json.dumps({"text": dump}), json.dumps({"result": lua_q(dump)}), dump, esc(dump),
+                     json.dumps({"login": "https://h/?access_token=", "password": "SECRET-1"})):
+            out = redact(text)
+            self.assertNotIn("SECRET", out, text)
+            self.assertIn("password", out, text)
+
+    def test_a_table_as_a_secrets_value(self):
+        """a secret name's value that is a table or an array (JSON's, Lua's, a Dump over lines, escaped) or Python's
+        b'...': all of it redacted, brackets and all, the text around it as it was; cut short: to the end"""
+        cases = {'{"token": {"value": "SECRETG", "exp": 1}, "n": 1}': '{"token": R, "n": 1}',
+                 '{"password": ["SECRETH", "x"], "n": 1}': '{"password": R, "n": 1}',
+                 'token = { "SECRETI" }, x = 1': 'token = R, x = 1',
+                 'creds = { token = { value = "SECRETJ", n = { 1 } } }': 'creds = { token = R }',
+                 '{\n  secret = {\n    value = "S}",\n  },\n  name = "Bob",\n}': '{\n  secret = R,\n  name = "Bob",\n}',
+                 '"{\\"token\\": {\\"v\\": \\"S]\\"}, \\"n\\": 1}"': '"{\\"token\\": R, \\"n\\": 1}"',
+                 "{'token': b'SECRETQ', 'n': 1}": "{'token': b'R', 'n': 1}",
+                 '{"token": {"v": "SECRETK…': '{"token": R',
+                 '"{\\"token\\": {\\"v\\": \\"SECRETL…" next': '"{\\"token\\": R" next'}
+        for text, want in cases.items():
+            self.assertEqual(redact(text), want.replace("R", REDACTED), text)
+        for kept in ('key = { "CTRL-A", "CTRL-SHIFT-B", "ALT-C" }', 'local t = { token = { } }', '{"token": []}',
+                     'token = [[]] y'):
+            self.assertEqual(redact(kept), kept)
+
+    def test_names_written_otherwise(self):
+        """a WoW colour code on the name (|cff..token|r, Quote's \\124c..), camel *Key and names written together, a
+        Set-Cookie header, name:value with no space (not a method's call), a URL-encoded field; a key binding's key
+        stays"""
+        for text in ('|cff33ff99token|r = "SECRET1"', '|cffffd100password = "SECRET2"|r',
+                     '\\124cff33ff99token = \\"SECRET3\\"', '\\013token = \\"SECRET4\\"',
+                     'print("|cff00ff00token:|r SECRET5")', '{"sessionKey": "SECRET6"}', '{"appKey": "SECRET7"}',
+                     '{"SecretAccessKey": "SECRET8"}', '{"accesstoken": "SECRET9"}', '{"ACCESSTOKEN": "SECRET10"}',
+                     '{"clientsecret": "SECRET11"}', 'Set-Cookie: sid=SECRET12; Path=/', 'password:SECRET13',
+                     'Authorization:Bearer SECRET14', 'q=%7B%22token%22%3A%22SECRET15%22%7D',
+                     'redirect=https%3A%2F%2Fh%2Fcb%3Ftoken%3DSECRET16%26x%3D1', '{"apiKey": "SECRET17"}'):
+            self.assertNotIn("SECRET", redact(text), text)
+        self.assertEqual(redact('redirect=cb%3Ftoken%3DSECRET%26x%3D1'), 'redirect=cb%3Ftoken%3D' + REDACTED + '%26x%3D1')
+        for kept in ('key = "Escape"', '{"hotKey": "CTRL-1"}', '{"sortKey": "name"}', 'self.password:SetText("x")',
+                     'if token:len() > 0 then', '{"tokens": 3}', '{"key": "F1"}'):
+            self.assertEqual(redact(kept), kept)
+
+    def test_random_structures(self):
+        """JSON, pretty JSON, Lua Dumps (over lines and on one) of random fields, a secret one among them, put 0-3 times
+        into another's value (escaped, a JSON field, a Lua field): no secret is left (a fixed seed; the review's 20,000
+        cases, fewer, with values that end in a name and its separator more often)"""
+        pieces = ["\\", '"', "'", "\n", " ", "a", "C:\\", "{", "}", "[[", "]]", "=", ":", "token", "\t", ",", "…",
+                  'x\\"y', "?access_token=", "token:", "password = "]
+        names = ["token", "api_key", "password", "accessToken", "client_secret", "Authorization", "X-Api-Key", "secret"]
+        rnd = random.Random(1215)
+
+        def some():
+            return "".join(rnd.choice(pieces) for _ in range(rnd.randint(0, 5)))
+
+        def dump(d):
+            return "{\n" + "".join(f"  {k if k.isidentifier() else '[' + lua_q(k) + ']'} = {lua_q(v)},\n"
+                                   for k, v in sorted(d.items())) + "}"
+        for i in range(1500):
+            secret = f"SECRET{i}Z"
+            d = {rnd.choice(["a", "body", "dir", "login", "msg", "note"]) + str(rnd.randint(0, 9)): some()
+                 for _ in range(rnd.randint(0, 4))}
+            d[rnd.choice(names)] = secret
+            form = rnd.choice(["json", "indented", "lua", "lua on a line"])
+            text = (json.dumps(d, ensure_ascii=False) if form == "json"
+                    else json.dumps(d, indent=1, ensure_ascii=False) if form == "indented"
+                    else dump(d) if form == "lua" else dump(d).replace("\n", " "))
+            for _ in range(rnd.randint(0, 3)):
+                how = rnd.choice(["esc", "json", "lua"])
+                text = (esc(text) if how == "esc" else json.dumps({"x": some(), "body": text}, ensure_ascii=False)
+                        if how == "json" else dump({"x": some(), "body": text}))
+            self.assertNotIn(secret, redact(text), text)
+
     def test_long_runs_of_backslashes_take_no_time(self):
         """no regex goes back over a long run of backslashes from every place in it (it took seconds at 40,000)"""
         n = 40000
@@ -295,7 +377,10 @@ class Redact(unittest.TestCase):
                  '"{\\"token\\":\\"' + "\\" * n + "x", "token = " * n, '"token":"' * n, 'token=\\"' * n,
                  "a-" * n + "token", "token" + " " * n + "=x", 'token = \\"' + '\\\\\\"' * n + "x",
                  ('token = "' + "x" * 50 + "\n") * (n // 10), "Authorization: " + " " * n, "token = [[" + "]" * n,
-                 json.dumps({"body": json.dumps({"x": "\\" * n, "token": "s"})})]
+                 json.dumps({"body": json.dumps({"x": "\\" * n, "token": "s"})}),
+                 '"token="a' * (n // 5), 'token="a"b' * (n // 5), "token = {" * (n // 5), 'token: ["x",' * (n // 5),
+                 "key = {" * (n // 5), "|cffffd100token|r" * (n // 10), "%22token%22%3A%22" * (n // 10),
+                 'token = {\\"x\\" \\\\\\"' * (n // 10)]
         for text in texts:
             start = time.perf_counter()
             redact(text)
