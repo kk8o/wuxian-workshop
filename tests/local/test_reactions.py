@@ -628,7 +628,7 @@ class Hearing(unittest.IsolatedAsyncioTestCase):
         await r.set({"hear": "voice:said", "call": "voice.play"})
         self.assertEqual(hears, [["voice:said"]])
 
-    async def test_hear_failure_kept_and_retried(self):
+    async def test_hear_failure_kept_and_asked_again(self):
         self.f.hear_fail = "game not running"
         await self.f.r.set({"hear": "game:combat", "call": "voice.play"})
         await self.f.r.set({"hear": "voice:said", "call": "voice.play"})
@@ -636,9 +636,44 @@ class Hearing(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rows[0]["error"], "not heard: game not running")
         self.assertIsNone(rows[1]["error"])                       # a local one is heard all the same
         self.f.hear_fail = None
-        await self.f.r.refresh()                                  # same union, told again after a failure
+        await self.f.r.refresh()                                  # refused as it is: not asked again (a slot each)
+        self.assertEqual(self.f.hears, [])
+        self.assertEqual(self.f.r.list()[0]["error"], "not heard: game not running")
+        await self.f.r.hear_again()                               # a UI reload, kit.ready: asked again
         self.assertEqual(self.f.hears, [["game:combat"]])
         self.assertIsNone(self.f.r.list()[0]["error"])
+
+    async def test_one_refused_leaves_the_others_heard(self):
+        """without a catalog (an older WuxianKit, or its manifest not read yet) the game refuses the whole union for
+        one entry: only that reaction is not heard, those set before and after it are, and nothing is asked again"""
+        asked = []
+
+        async def hear(entries):
+            asked.append(list(entries))
+            if "game:combat.begin" in entries:
+                raise RuntimeError("game:combat.begin is no kind of game")
+
+        r = Reactions(self.f.call, hear, KINDS.get)
+        await r.set({"hear": "game:combat.start", "call": "voice.play", "owner": "companion"})
+        await r.set({"hear": "game:combat.begin", "call": "voice.play"})
+        await r.set({"hear": "game:quest.turnin", "call": "voice.play"})
+        self.assertEqual([(row["hear"], row["error"]) for row in r.list()],
+                         [("game:combat.start", None),
+                          ("game:combat.begin", "not heard: game:combat.begin is no kind of game"),
+                          ("game:quest.turnin", None)])
+        self.assertEqual(asked[-1], ["game:combat.start", "game:quest.turnin"])
+        n = len(asked)
+        await r.refresh()
+        await r.refresh()
+        self.assertEqual(asked[n:], [])
+        await r.clear(r.list()[1]["id"])                          # the bad one goes: the others as they were
+        self.assertEqual(asked[n:], [])
+        await r.set({"hear": "game:combat.begin", "call": "voice.play"})   # set again: asked, refused again
+        self.assertIn("not heard", r.list()[-1]["error"])
+        self.assertEqual(asked[-1], ["game:combat.start", "game:quest.turnin"])
+        n = len(asked)
+        await r.refresh()
+        self.assertEqual(asked[n:], [])
 
     async def test_sync_callbacks(self):
         seen = []

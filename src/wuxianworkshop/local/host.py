@@ -17,10 +17,13 @@ told to on_change(revision) and the subscribers (subscribe).
 
 An extension starts on the first call of one of its capabilities (start "use"), or with the daemon (start "workshop",
 autostart()); it runs until it is stopped, set off, removed or the daemon ends (close(): shutdown to each, its process
-tree ended after SHUTDOWN_WAIT seconds). One that crashed starts again at its next call. Nothing of it runs before its
-command is approved (allow(): the registry says whether; else it is refused with needs_approval until the player
-confirms it in the App, or, where the player's setting says so (auto()), the workshop approves it by itself; never
-one whose entry has ask, which was not written on this computer), and nothing of one that needs a newer workshop
+tree ended after SHUTDOWN_WAIT seconds). One that crashed starts again at its next call; one with start "workshop" that
+crashed (exited by itself with another code than 0), hung or could not start is started again by the workshop itself
+(again(), restart()): after 1, 5, 30 and 120 s (BACKOFF, counted over its crashes in a row: a run of STEADY seconds or
+more forgets those before), no more after RESTARTS in a row (then a call or extension_load starts it). Nothing of it
+runs before its command is approved (allow(): the registry says whether; else it is refused with needs_approval until
+the player confirms it in the App, or, where the player's setting says so (auto()), the workshop approves it by itself;
+never one whose entry has ask, which was not written on this computer), and nothing of one that needs a newer workshop
 than this one (require(): requires_unmet).
 
 An extension is where its folder is. One whose folder is right in the extensions' home folder (Host.home, home.py) is
@@ -42,8 +45,10 @@ Where an extension is, is one field, its state (self.runs[id], changed only by t
     starting   its process is being started and initialized
     running    it answered initialize
     hung       it runs but did not answer ping after a call timed out: its next call ends its tree and starts it again
+               (start "workshop": the workshop does, see above)
     stopping   it was asked to stop
-    exited     it ended by itself (the row's exit_code and error); its next call starts it again
+    exited     it ended by itself (the row's exit_code and error); its next call starts it again (start "workshop", a
+               code other than 0: the workshop does, see above)
     backoff    it could not start; after 1, 2, 3 and more failures in a row a call starts it again no sooner than 1, 5,
                30 and 120 s later (BACKOFF). An initialize that worked, extension_load, set on and an approval forget
                the failures
@@ -121,6 +126,9 @@ PLAYER_ACTIONS = ("approve", "replace_addon", "start_game", "restart_game", "ena
 # half is outdated, the text says what to update (the version report's sentence: compat)
 WAKE_PING = 30.0                      # seconds between two pings of an extension while a wake waits for its answer
 BACKOFF = (1.0, 5.0, 30.0, 120.0)     # seconds before a call starts it again, after 1, 2, 3 and more failed starts
+RESTARTS = 5                          # crashes in a row of a start "workshop" one after which the workshop starts it
+#                                       again by itself (again()); after one more it waits for a call or extension_load
+STEADY = 120.0                        # seconds a run lasts after which its crash is the first in a row again
 HELD_EVENTS = 100                     # events of an extension that has not answered initialize yet, kept at most
 EVENT_MAX = 64 * 1024                 # bytes of one event's data (as JSON) at most: a larger one is dropped
 EVENT_BURST, EVENT_RATE = 200, 50.0   # events of one extension passed on at once, and a second after that; more: dropped
@@ -141,7 +149,7 @@ def first_line(text, most=500):
 
 def blank_run(state, since):
     return dict(state=state, since=round(since, 3), why=None, started=None, exit_code=None, error=None, fails=0,
-                retry_at=0.0)
+                retry_at=0.0, crashes=0)
 
 
 ADDONS_KEPT = 5.0                     # seconds a row's addons (where they stand in the game's AddOns) are kept
@@ -239,7 +247,9 @@ class Host:
         self.procs = {}               # id -> its Proc (starting, running or being stopped)
         self.starting = {}            # id -> the Future of its start in progress (stopped: stop() came meanwhile;
         #                               probe: nobody waits for the process, only for its description)
-        self.runs = {}                # id -> where it is: state, since, why, started, exit_code, error, fails, retry_at
+        self.runs = {}                # id -> where it is: state, since, why, started, exit_code, error, fails,
+        #                               retry_at, crashes (in a row, of one with start "workshop": again())
+        self.restarts = {}            # id -> the threading.Timer that starts it again (restart())
         self.outputs = {}             # id -> Output
         self.lines = {}               # output path -> Lines
         self.listeners = {}
@@ -1023,9 +1033,9 @@ class Host:
                        player=self.player_says("approve", title, changed=approval == "changed"))
 
     def forgive(self, e):
-        """(under the lock) its failed starts are forgotten: an explicit start does not wait"""
+        """(under the lock) its failed starts and crashes are forgotten: an explicit start does not wait"""
         run = self.run(e)
-        run.update(fails=0, retry_at=0.0)
+        run.update(fails=0, retry_at=0.0, crashes=0)
         if run["state"] == "backoff":
             run.update(state="stopped", since=round(time.time(), 3))
 
@@ -1046,7 +1056,7 @@ class Host:
 
     # --- registering
 
-    def add(self, path, replace=False, seen=None):
+    def add(self, path, replace=False, seen=None, made=None):
         """registers an extension by its folder or its manifest (an absolute path): its row (the one there when the
         folder is registered already, whatever its manifest says now, with already True: this call registered
         nothing, so whoever asked did not make it theirs). ApiError bad_manifest (with problems: an id
@@ -1054,7 +1064,15 @@ class Host:
         at once when its manifest says start "workshop". A package (a .zip that is no folder) is installed instead
         (add_package): its row with package {file, replaced}; replace: the player said it takes the place of the
         version there (without it needs_replace asks), seen: the sha256 of the package they compared (new.package
-        .sha256 of that answer; another file by now: ApiError changed)"""
+        .sha256 of that answer; another file by now: ApiError changed).
+
+        made: a folder the workshop has just written (new_extension's template, in the home's .incoming: home.incoming)
+        whose content becomes path, a new or empty folder right in the extensions' home folder. It is moved there and
+        registered under one hold of the lock, so discover() never finds it unregistered (it would take it for one
+        somebody else put there: ask). ApiError folder_not_empty (409) when path has something in it by now; made is
+        gone either way"""
+        if made is not None:
+            return self.adopt(Path(made), path)
         if not isinstance(path, str) or not path.strip():
             raise ApiError(400, "bad_request", "path: the full path of an extension's folder (or its "
                                                "wuxian-extension.json), or of a package (.zip)")
@@ -1074,6 +1092,35 @@ class Host:
         if m is None:
             raise ApiError(400, "bad_manifest", str(M.ManifestError(problems)), problems=problems)
         e = self.register(folder, m)
+        if m["start"] == "workshop" and e["id"] == m["id"]:
+            self.ensure(m["id"], "start workshop")
+        return self.get(e["id"])
+
+    def adopt(self, made, path):
+        """(add with made) the folder the workshop wrote takes its place and is registered: its row"""
+        try:
+            p = Path(path)
+            if not p.is_absolute() or not H.inside(p, self.home):
+                raise ApiError(400, "bad_request", f"path: a folder right in the extensions folder ({self.home})")
+            m, problems = M.check_manifest(made, taken=self.taken_ids())
+            if m is None:
+                raise ApiError(400, "bad_manifest", str(M.ManifestError(problems)), problems=problems)
+
+            def move():                                # (under the lock, before the entry is written)
+                other = next((x for x in self.load()["extensions"] if x["id"] == m["id"]), None)
+                if other is not None:                  # (nothing is moved for an id that is taken)
+                    raise ApiError(409, "extension_exists", f"the id {m['id']} is taken by {other['path']}: give this "
+                                                            f"one another id, or extension_remove that one first")
+                if os.path.lexists(p):
+                    try:
+                        p.rmdir()                      # an empty folder; anything else is not replaced
+                    except OSError:
+                        raise ApiError(409, "folder_not_empty", f"{p} is not empty: give another folder, or "
+                                                                f"extension_add an extension that is there") from None
+                os.rename(made, p)
+            e = self.register(p.resolve(), m, before=move)
+        finally:
+            H.drop_incoming(made)                      # (moved to its place: not there any more)
         if m["start"] == "workshop" and e["id"] == m["id"]:
             self.ensure(m["id"], "start workshop")
         return self.get(e["id"])
@@ -1292,7 +1339,7 @@ class Host:
             except OSError:
                 pass
 
-    def register(self, folder, m, ask=False, how="registered"):
+    def register(self, folder, m, ask=False, how="registered", found=False, before=None):
         """a new entry for the extension in `folder`: {id, path, enabled true, options {}, described None}, with
         ask true when `ask` (it was not written on this computer: a package, or a folder found in the extensions'
         home folder; allow() then leaves its approval to the player). Saved, noted (`how`: the note's word for what
@@ -1301,16 +1348,20 @@ class Host:
         folder: its folder as the registry keeps it, an absolute, resolved path (str or Path). m: its manifest as
         manifest.check_manifest(folder, taken=host.taken_ids()) gave it; the caller checked it, here only its id is
         read. A folder that is registered already keeps its entry, which is what comes back (ask is set on it when
-        `ask`; nothing else of it changes: reset() is for a folder whose content was replaced). ApiError
-        extension_exists (409) when another folder has the id"""
+        `ask`, unless `found`: discover's, which leaves one registered meanwhile as it is; nothing else of it changes:
+        reset() is for a folder whose content was replaced). ApiError extension_exists (409) when another folder has
+        the id. before: called under the lock before anything else (adopt: the folder takes its place there); what it
+        raises comes out of here, nothing registered"""
         folder = str(folder)
         key = os.path.normcase(folder)
         new = False
         with self.lock:
+            if before is not None:
+                before()
             data = self.load()
             same = next((e for e in data["extensions"] if os.path.normcase(e["path"]) == key), None)
             if same is not None:
-                if not ask or same.get("ask"):
+                if not ask or found or same.get("ask"):
                     return same
                 same["ask"] = True
                 self.save(data)
@@ -1370,6 +1421,7 @@ class Host:
         data["extensions"] = [x for x in data["extensions"] if x is not there]
         self.save(data)
         self.runs.pop(e["id"], None)
+        self.unschedule(e["id"])
         self.addon_states.pop(e["id"], None)
         left = self.procs.pop(e["id"], None)           # one that would not end: nothing of it stays here
         return left, self.outputs.pop(e["id"], None)
@@ -1393,8 +1445,9 @@ class Host:
         game's AddOns then (take_addons: only folders with its mark, a version of each kept in the history): addons
         [{folder, removed, kept, why}] of those found there ([] when it has none, none is there or the game folder
         is not known: then the answer's hint names the folders that may still be there; why "foreign": not this
-        extension's, left; "busy": the game holds it, left, and the answer's hint says what to do). What it kept in
-        its data folder stays (the folder is not touched here)"""
+        extension's, left; "busy": the game holds it, "not_kept": no version of it can be kept in the history first
+        (detail says why): both left, and the answer's hint names them and says what to do). What it kept in its data
+        folder stays (the folder is not touched here)"""
         e = self.entry(eid)
         home = self.origin(e) == "home"
         names = self.addon_names(e["path"])            # (read while the folder is there)
@@ -1419,9 +1472,17 @@ class Host:
             self.forgotten(e, held, "" if kept is None else f"; its folder is kept as {kept}")
         out = dict(removed=True, id=e["id"], path=e["path"], kept=kept, addons=self.take_addons(e["id"], names))
         busy = [g["folder"] for g in out["addons"] if g["why"] == "busy"]
+        unkept = [g for g in out["addons"] if g["why"] == "not_kept"]
+        hints = []
         if busy:
-            out["hint"] = (f"{', '.join(busy)}: still in the game's AddOns, the game holds its files: quit the game, "
-                           f"then delete the folder{'s' if len(busy) > 1 else ''} there")
+            hints.append(f"{', '.join(busy)}: still in the game's AddOns, the game holds its files: quit the game, "
+                         f"then delete the folder{'s' if len(busy) > 1 else ''} there")
+        for g in unkept:
+            hints.append(f"{g['folder']}: still in the game's AddOns, no version of it could be kept in the history "
+                         f"first ({g.get('detail') or 'it holds what the history does not keep'}): delete the folder "
+                         f"there yourself")
+        if hints:
+            out["hint"] = "; ".join(hints)
         elif names and not out["addons"] and self.game_addons() is None:
             out["hint"] = (f"the game's AddOns folder is not known, so nothing was looked for there: if "
                            f"{', '.join(names)} {'is' if len(names) == 1 else 'are'} in it, delete "
@@ -1483,7 +1544,12 @@ class Host:
         try:
             now = {n.casefold() for n in names}
             old = [n for n in G.marked(addons, eid) if n.casefold() not in now]
-            return [g["folder"] for g in G.remove(old, addons, eid) if g["removed"]] if old else []
+            rows = G.remove(old, addons, eid) if old else []
+            for g in rows:
+                if g["why"] == "not_kept":
+                    self.note(f"local extension {eid}: {g['folder']}, no longer one of its addons, left in AddOns: "
+                              f"{g.get('detail')}")
+            return [g["folder"] for g in rows if g["removed"]]
         except Exception as ex:
             self.note(f"local extension {eid}: the addons it names no more could not be taken out of AddOns: {ex!r}")
             return []
@@ -1534,8 +1600,8 @@ class Host:
     def take_addons(self, eid, names):
         """(remove, and look: its folder in the extensions folder went) the extension's addon folders taken out of
         the game's AddOns (gameside.remove): the ones named, and whatever else carries its mark there (an addon of
-        an earlier version of it); the rows of those that were there, [{folder, removed, kept, why}]; [] while the
-        game folder is not known. Not under the lock"""
+        an earlier version of it); the rows of those that were there, [{folder, removed, kept, why, detail?}]; []
+        while the game folder is not known. Not under the lock"""
         self.forget_addons(eid)
         addons = self.game_addons()
         if addons is None:
@@ -1554,7 +1620,10 @@ class Host:
         if gone:
             self.note(f"local extension {eid}: game addon{'s' if len(gone) > 1 else ''} deleted from AddOns: "
                       f"{', '.join(gone)}")
-        return [g for g in rows if g["why"] in (None, "foreign", "busy")]
+        for g in rows:
+            if g["why"] == "not_kept":
+                self.note(f"local extension {eid}: game addon {g['folder']} left in AddOns: {g.get('detail')}")
+        return [g for g in rows if g["why"] in (None, "foreign", "busy", "not_kept")]
 
     def install(self, eid, replace=None):
         """extension_install: the extension's game addons put into the game's AddOns now: {id, addons: [{folder,
@@ -1683,7 +1752,7 @@ class Host:
                 why = f"{first['where']}: {first['message']}" + (f" ({first['hint']})" if first.get("hint") else "")
             else:
                 try:
-                    self.register(folder, m, ask=True, how="found in the extensions folder, registered")
+                    self.register(folder, m, ask=True, how="found in the extensions folder, registered", found=True)
                     changed = True
                 except ApiError as refused:            # extension_exists: another folder has its id
                     why = first_line(refused.message, 300)
@@ -1951,10 +2020,19 @@ class Host:
                     run = self.runs[eid]
                     fails = run["fails"] + 1
                     wait = BACKOFF[min(fails, len(BACKOFF)) - 1]
+                    crashes = self.again(eid)
+                    if crashes is None:
+                        then = (f"A call starts it again no sooner than {wait:.0f} s from now; extension_load starts "
+                                f"it at once")
+                    elif crashes <= RESTARTS:
+                        then = f"The workshop starts it again in {wait:.0f} s; extension_load starts it at once"
+                    else:
+                        then = self.given_up(crashes)
                     self.to(eid, "backoff", f"it could not start ({fails} time{'s' if fails > 1 else ''} in a row): "
-                                            f"{said}. A call starts it again no sooner than {wait:.0f} s from now; "
-                                            f"extension_load starts it at once",
+                                            f"{said}. {then}",
                             started=started, error=said, fails=fails, retry_at=time.time() + wait)
+                    if crashes is not None and crashes <= RESTARTS:
+                        self.schedule(eid, wait)
                 if proc is not None:
                     proc.stopping = True               # (under the lock: a start that comes now waits for its end)
             if proc is not None:
@@ -1978,6 +2056,7 @@ class Host:
         """(its waiter thread) a process ended: by a stop, or by itself. One that ended before it was ready is its
         start's to tell of; one a new start took over (hung, stopped late) says nothing about the extension now"""
         took = duration(time.time() - proc.started)
+        then = "its next call starts it again"
         with self.lock:
             current = self.procs.get(proc.id) is proc
             if current:
@@ -1986,8 +2065,10 @@ class Host:
                     self.to(proc.id, "stopped", f"it was stopped after {took}", started=proc.started,
                             exit_code=proc.exit_code, error=None)
                 elif proc.ready:
-                    self.to(proc.id, "exited", f"it exited by itself with code {proc.exit_code} after {took}; its "
-                                               f"next call starts it again",
+                    crashes = self.again(proc.id, proc.started) if proc.exit_code != 0 else None
+                    if crashes is not None:
+                        then = self.then(proc.id, crashes)
+                    self.to(proc.id, "exited", f"it exited by itself with code {proc.exit_code} after {took}; {then}",
                             started=proc.started, exit_code=proc.exit_code,
                             error=None if proc.exit_code == 0 else
                             f"it exited with code {proc.exit_code} (extension_logs shows why)")
@@ -1996,9 +2077,81 @@ class Host:
         if current and proc.ready:
             if not proc.stopping:
                 self.note(f"local extension {proc.id}: exited with code {proc.exit_code} after {took}"
-                          + ("" if proc.exit_code == 0 else " (extension_logs shows its output); its next call starts "
-                                                            "it again"))
+                          + ("" if proc.exit_code == 0 else f" (extension_logs shows its output); {then}"))
             self.changed()
+
+    # --- starting again by itself
+
+    def again(self, eid, started=None):
+        """(under the lock) an extension crashed, hung or could not start (started: when the run that ended began;
+        None: a start that failed): its crashes in a row, counted now, when the workshop starts it again by itself (it
+        is on and its manifest says start "workshop"; a run of STEADY seconds or more forgets the crashes before it);
+        None when it does not (start "use": its next call does)"""
+        if self.closing:
+            return None
+        try:
+            e = self.entry(eid)
+        except ApiError:
+            return None
+        if not e["enabled"]:
+            return None
+        m, _ = M.check_manifest(e["path"])
+        if m is None or m["id"] != eid or m["start"] != "workshop":
+            return None
+        run = self.run(e)
+        steady = started is not None and time.time() - started >= STEADY
+        run["crashes"] = crashes = (0 if steady else run.get("crashes", 0)) + 1
+        return crashes
+
+    def then(self, eid, crashes):
+        """(under the lock) what comes after a crash or a hang of a start "workshop" extension (again(): crashes), for
+        its row: it is started again after BACKOFF (scheduled here), or no more (given_up)"""
+        if crashes > RESTARTS:
+            return self.given_up(crashes)
+        wait = BACKOFF[min(crashes, len(BACKOFF)) - 1]
+        self.schedule(eid, wait)
+        return f"the workshop starts it again in {wait:.0f} s"
+
+    @staticmethod
+    def given_up(crashes):
+        return (f"it ended {crashes} times in a row, so the workshop no longer starts it by itself: extension_logs "
+                f"shows why; a call or extension_load starts it")
+
+    def schedule(self, eid, wait):
+        """(under the lock) restart(eid) in `wait` seconds (one at a time: a restart scheduled before is called off)"""
+        self.unschedule(eid)
+        if self.closing:
+            return
+        timer = threading.Timer(max(0.0, wait), self.restart, (eid,))
+        timer.name, timer.daemon = f"wuxian-ext-{eid}-again", True
+        self.restarts[eid] = timer
+        timer.start()
+
+    def unschedule(self, eid):
+        """(under the lock) a restart scheduled for it is called off (a stop, set off, a removal)"""
+        timer = self.restarts.pop(eid, None)
+        if timer is not None:
+            timer.cancel()
+
+    def restart(self, eid):
+        """(its timer's thread) a start "workshop" extension that crashed, hung or could not start is started again,
+        unless something else happened to it meanwhile (it was started, stopped, set off or removed)"""
+        with self.lock:
+            if self.restarts.get(eid) is not threading.current_thread():
+                return                                 # called off, or another one scheduled
+            del self.restarts[eid]
+            run = self.runs.get(eid) or {}
+            if self.closing or run.get("state") not in ("exited", "hung", "backoff"):
+                return
+            wait = run["retry_at"] - time.time() if run["state"] == "backoff" else 0
+            if wait > 0:                               # (a timer that woke a moment early)
+                self.schedule(eid, wait)
+                return
+            what = {"exited": "it crashed", "hung": "it hung", "backoff": "it could not start"}[run["state"]]
+        fut = self.ensure(eid, f"started again by the workshop after {what}")
+        if fut.done() and fut.exception() is not None:
+            self.note(f"local extension {eid}: not started again: "
+                      f"{first_line(getattr(fut.exception(), 'message', fut.exception()), 300)}")
 
     # --- stopping
 
@@ -2008,6 +2161,7 @@ class Host:
         e = self.entry(eid)
         eid = e["id"]
         with self.lock:
+            self.unschedule(eid)                       # (one that crashed is not started again by itself either)
             proc, fut = self.procs.get(eid), self.starting.get(eid)
             if fut is not None:
                 fut.stopped = True                     # its start sees this before it spawns, and before it is ready
@@ -2031,6 +2185,8 @@ class Host:
         seconds have their trees ended (all at once)"""
         with self.lock:
             self.closing = True
+            for eid in list(self.restarts):
+                self.unschedule(eid)
             procs = list(self.procs.values())
             for fut in self.starting.values():
                 fut.stopped = True
@@ -2259,15 +2415,17 @@ class Host:
                 if not alive and self.procs.get(proc.id) is proc and proc.running and not proc.stopping \
                         and self.runs[proc.id]["state"] == "running":
                     hung = True
-                    why = (f"a call of it timed out and it did not answer ping within {timeout:.0f} s: its next call "
-                           f"ends its process tree and starts it again")
+                    crashes = self.again(proc.id, proc.started)
+                    then = ("its next call ends its process tree and starts it again" if crashes is None else
+                            self.then(proc.id, crashes).replace("starts it again", "ends its process tree and "
+                                                                                    "starts it again", 1))
+                    why = (f"a call of it timed out and it did not answer ping within {timeout:.0f} s: {then}")
                     self.to(proc.id, "hung", why, error=why)
             if not asked.done():
                 proc.cancel(asked)
             if hung:
                 proc.output.write(f"-- {clock()} hung: it did not answer ping within {timeout:.0f} s")
-                self.note(f"local extension {proc.id}: hung (no answer to ping within {timeout:.0f} s); its next "
-                          f"call starts it again")
+                self.note(f"local extension {proc.id}: hung (no answer to ping within {timeout:.0f} s); {then}")
                 self.changed()
         threading.Thread(target=judge, name=f"wuxian-ext-{proc.id}-ping", daemon=True).start()
         return asked

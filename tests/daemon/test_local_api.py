@@ -921,13 +921,21 @@ class LocalApi(LocalDaemon, unittest.TestCase):
     def test_new_extension(self):
         def files(folder, eid, title, addon=None, taken=(), where=None):
             make_extension(folder, eid, title=title or eid)
+            self.svc.local.discover(force=True)          # a listing of the App just then: it finds nothing
             return [str(Path(folder) / "wuxian-extension.json"), str(Path(folder) / "main.py")]
         with mock.patch.object(scaffold, "new_extension_files", side_effect=files, create=True) as made:
             res = self.ok("POST", "/api/local/new", {"id": "fresh", "title": "新的"})
-        folder = self.root / "home" / "extensions" / "fresh"
-        made.assert_called_once_with(str(folder), "fresh", "新的", addon=None, where="local",
+        home = self.root / "home" / "extensions"
+        folder = home / "fresh"
+        made.assert_called_once_with(mock.ANY, "fresh", "新的", addon=None, where="local",
                                      taken={"sense": None, "tune": None, "guide": None})
+        written = Path(made.call_args[0][0])             # beside the home folder, then moved to its place
+        self.assertEqual((written.parent, written.name.startswith("fresh-")), (home / ".incoming", True))
+        self.assertFalse(written.parent.exists())
         self.assertEqual((res["row"]["id"], res["row"]["title"], res["row"]["path"]), ("fresh", "新的", str(folder)))
+        self.assertNotIn("already", res["row"])
+        self.assertNotIn("ask", self.svc.local.entry("fresh"))      # the workshop's own: not one found there
+        self.assertTrue((folder / "main.py").is_file())
         self.assertEqual(len(res["files"]), 2)
         self.assertIn("extension_load", res["guide"])
         with mock.patch.object(scaffold, "new_extension_files", None, create=True):

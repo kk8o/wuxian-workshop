@@ -149,8 +149,15 @@ the workshop's own: `WUXIAN_EXTENSION=<id>`, `WUXIAN_HOME`, `WUXIAN_EXTENSION_DA
 `ext.data`: see Packages), `PYTHONPATH` (the folder of `wuxiankit.py` first), `PYTHONUNBUFFERED=1` and
 `PYTHONIOENCODING=utf-8`. A variable the code reads and none of these gives is not there: name it in `pass`.
 
-Once started it keeps running; after a crash the next call starts it again (after several failed starts in a row the
-workshop waits 1, 5, 30, then 120 seconds between tries); when the workshop exits it sends `shutdown`.
+Once started it keeps running; when the workshop exits it sends `shutdown`. After a crash (an exit with a code other
+than 0) or a hang:
+
+- `"start": "use"`: the next call starts it again (after several failed starts in a row the workshop waits 1, 5, 30,
+  then 120 seconds between tries).
+- `"start": "workshop"` (it hears, or drives an app, without any call): the workshop starts it again by itself after
+  1, 5, 30, then 120 seconds; after 5 crashes in a row (a run of 2 minutes or more counts as a fresh start) it stops
+  trying, and its row says so: fix it, then `extension_load`. A stop, `extension_set` off or a removal ends the
+  tries.
 
 ### Who lets it run
 
@@ -615,9 +622,11 @@ kept, addons}`.
 - A folder in the extensions folder moves to the recycle area, `.removed\<id>-<date>-<time>` in that folder (`kept`
   is its path; the newest 20 are kept). `folder_busy`: something holds the folder open, and the extension stays
   registered: close it and remove again.
-- The game addons the workshop installed for it are deleted from AddOns (`addons: [{folder, removed, kept}]`; a
-  version of each stays in the workshop's history, `wuxian history`). One without its mark is left. When the game's
-  folder is not known they stay where they are.
+- The game addons the workshop installed for it are deleted from AddOns (`addons: [{folder, removed, kept, why}]`;
+  a version of each stays in the workshop's history, `wuxian history`). One without its mark is left (`why`
+  `foreign`), one the game holds too (`busy`), and so is one the history cannot keep (`not_kept`: a file over 16 MB,
+  a folder whose name starts with a dot; `detail` says which): the answer's `hint` names those left and what to do.
+  When the game's folder is not known they stay where they are.
 - What it kept in `ext.data` stays: an extension of that id added again finds it.
 - Remove what the player asked to remove, nothing else.
 
@@ -827,13 +836,15 @@ row's `error` and `extension_check` say which app is missing on which side.
   reload, a lost link, a restart of the workshop). The workshop keeps where the wakes got, for each extension and
   app: once the function returned, the wake's `next`. A process that ended inside a wake gets its items again at
   its next start. What the function raises goes to the log, and the next wake comes all the same.
-- When the app ends: stopped by the player (`why` `player`), it stays stopped until they press 开始 on its card, or
-  until the next login or UI reload; anything else (`expired`, `left`, `extension`, ...), the workshop opens it
-  again after 5 seconds. When WuxianKit will not open it, the workshop tries again after 5 seconds, then twice as
+- When the app ends: stopped by the player (`why` `player`), it stays stopped until they press 开始 on its card,
+  across UI reloads and logins (the workshop reads its status again after each and opens it only when its last stop
+  was not the player's); anything else (`expired`, `left`, `extension`, ...), the workshop opens it again after 5
+  seconds. When WuxianKit will not open it, the workshop tries again after 5 seconds, then twice as
   long each time (60 at most); after 5 refusals in a row only every 15 minutes, and at once after a login or UI
   reload or when what WuxianKit declares changes (`kit.changed`). While the game is away it waits.
 - When the process stops (stopped, set off, crashed), the workshop stops the app in the game (`why` `extension`),
-  and its reactions and its hold on the link go with it.
+  and its reactions and its hold on the link go with it. Once the workshop has started it again after a crash, it
+  opens the app again.
 - Reports: `ext.report(app, key, state, step=None, text=None, done=None, total=None, retry=None, data=None)` tells
   the game how a piece of the app's work stands. `key` names the piece (at most 64 bytes; a new report of the same
   key takes the place of the one before), `state` is `"run"`, `"done"`, `"failed"` or `"retry"`, `step` the app's
@@ -999,7 +1010,7 @@ Workshop to extension:
   answer gets the items again at its next start.
 - `ping {}` -> `{}`, within 5 seconds, also while calls and wakes are open: the workshop asks after a call timed
   out and now and then while a wake waits, and takes an extension that does not answer for hung (it ends the
-  process tree before the next call starts it again).
+  process tree before the next call starts it again; with `"start": "workshop"` the workshop does so by itself).
 - `shutdown {}` -> `{}`, then exit. After 5 seconds the workshop ends the process tree.
 - notification `options {options: {name: value}}`: all values, after one changed.
 - notification `cancel {id}`: the workshop no longer waits for the request `id` (its time is up, or whoever asked is

@@ -477,7 +477,10 @@ def remove(names, addons, eid):
     """the extension's addon folders taken out of AddOns, a version of each kept in the history first:
     [dict(folder, removed, kept, why)] in the names' order. Only a folder with this extension's mark goes; why says
     what kept another: None (removed), "missing", "foreign" (no mark, or another extension's: left as it is),
-    "busy" (the game holds it: left as it is), "bad_name", "no_game_folder". Never raises for one of these"""
+    "busy" (the game holds it: left as it is), "not_kept" (no version of it can be kept in the history first: a file
+    over history.MAX_FILE, a folder whose name starts with a dot, too many files; left as it is, and the row's detail
+    says what), "bad_name", "no_game_folder". Never raises for one of these: the names after it are dealt with all
+    the same"""
     out = []
     for name in ([] if isinstance(names, str) else names):
         row = dict(folder=name, removed=False, kept=None, why=None)
@@ -499,6 +502,9 @@ def remove(names, addons, eid):
             continue
         try:
             row["kept"] = X._keep(addons, name, "remove", str(held.get("version") or ""))
+        except X.NotKept as e:                      # (nothing that cannot be given back is deleted)
+            row.update(why="not_kept", detail=str(e))
+            continue
         except OSError:
             pass
         for _ in range(20):

@@ -1,5 +1,6 @@
 """Where a local extension is (host.py: one state, since when and why), with real processes of the fixture: the wait
-after starts that failed, a stop while it starts, starts and stops at once, a protocol the workshop does not speak,
+after starts that failed, one with start "workshop" started again by itself after a crash, a hang or a failed start,
+a stop while it starts, starts and stops at once, a protocol the workshop does not speak,
 cancel and deadline_ms, ping and hung, the events it tells before it has answered initialize, describe."""
 import threading
 import time
@@ -82,6 +83,79 @@ class Backoff(HostCase):
         self.assertTrue(any("it cannot be used: it speaks protocol 9" in line for line in self.output()))
         self.assertTrue(gone(self.pids()[0]))                                        # it is stopped
         self.assertEqual(self.host.procs, {})
+
+
+class Again(HostCase):
+    """start "workshop": what hears or drives an app runs without a call, so the workshop starts it again itself"""
+
+    def running(self, pid=None):
+        return until(lambda: self.host.get("fx")["state"] == "running" and self.host.get("fx")["pid"] != pid, 30)
+
+    def test_after_a_crash(self):
+        self.add(start="workshop", hears=[{"entry": "chat:guild"}])
+        self.assertTrue(self.running())
+        pid = self.host.get("fx")["pid"]
+        with mock.patch.object(H, "BACKOFF", (1.0,)):
+            with self.assertRaises(ApiError):
+                self.host.call_sync("fx.crash")
+            self.assertTrue(until(lambda: self.host.get("fx")["state"] == "exited"))
+            row = self.host.get("fx")
+            self.assertIn("the workshop starts it again in 1 s", row["why"])
+            self.assertEqual(self.host.hearing(), {})
+            self.assertTrue(self.running(pid))                                       # nobody called it
+        self.assertEqual(self.host.hearing(), {"fx": [{"entry": "chat:guild"}]})
+        self.assertIn("started again by the workshop after it crashed", self.host.get("fx")["why"])
+        self.assertEqual(self.host.runs["fx"]["crashes"], 1)                         # (a crash soon after: the 2nd)
+        self.assertTrue(gone(pid))
+
+    def test_after_a_hang(self):
+        self.add(start="workshop", extra="caps")
+        self.assertTrue(self.running())
+        self.assertEqual(self.host.call_sync("fx.hang"), {"deaf": True})
+        pid = self.host.get("fx")["pid"]
+        with mock.patch.object(R, "PING_TIMEOUT", 0.5), mock.patch.object(H, "BACKOFF", (1.0,)):
+            with self.assertRaises(ApiError):
+                self.host.call_sync("fx.echo", {"text": "a"}, timeout=0.3)
+            self.assertTrue(until(lambda: self.host.get("fx")["state"] == "hung", 5))
+            self.assertIn("the workshop ends its process tree and starts it again in 1 s", self.host.get("fx")["why"])
+            self.assertTrue(self.running(pid))
+        self.assertTrue(gone(pid))
+        self.assertIn("started again by the workshop after it hung", self.host.get("fx")["why"])
+
+    def test_after_a_failed_start_and_no_more(self):
+        _, folder = self.add(mode="die", start="workshop")
+        with mock.patch.object(H, "BACKOFF", (0.3,)), mock.patch.object(H, "RESTARTS", 2):
+            self.assertTrue(until(lambda: len(self.pids()) == 3, 30))                # autostart, then 2 by itself
+            self.assertTrue(until(lambda: self.host.runs["fx"]["crashes"] == 3, 10))
+            row = self.host.get("fx")
+            self.assertEqual(row["state"], "backoff")
+            self.assertIn("it ended 3 times in a row, so the workshop no longer starts it by itself", row["why"])
+            time.sleep(1.0)
+            self.assertEqual(len(self.pids()), 3)
+            self.assertEqual(self.host.restarts, {})
+            make_extension(folder, "fx", start="workshop")                           # mended: a call starts it
+            self.assertEqual(self.host.call_sync("fx.echo", {"text": "a"})["text"], "a")
+
+    def test_a_stop_calls_it_off(self):
+        self.add(start="workshop")
+        self.assertTrue(self.running())
+        with mock.patch.object(H, "BACKOFF", (1.0,)):
+            with self.assertRaises(ApiError):
+                self.host.call_sync("fx.crash")
+            self.assertTrue(until(lambda: self.host.get("fx")["state"] == "exited"))
+            self.assertIn("fx", self.host.restarts)
+            self.host.stop("fx")
+            self.assertEqual(self.host.restarts, {})
+            time.sleep(1.5)
+        self.assertEqual((self.host.get("fx")["state"], len(self.pids())), ("exited", 1))
+        # use: its next call starts it, the workshop does not
+        self.add("u", mode="")
+        self.host.call_sync("u.echo", {"text": "a"})
+        with self.assertRaises(ApiError):
+            self.host.call_sync("u.crash")
+        self.assertTrue(until(lambda: self.host.get("u")["state"] == "exited"))
+        self.assertIn("its next call starts it again", self.host.get("u")["why"])
+        self.assertEqual(self.host.restarts, {})
 
 
 class StartAndStop(HostCase):

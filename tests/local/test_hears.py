@@ -342,6 +342,29 @@ class Listeners(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(f.hears, [["bus:mail.arrived"]])
         self.assertEqual(f.r.refused(), {})
 
+    async def test_a_listener_the_game_refused_that_stops_and_starts_again(self):
+        refused = []
+        f = Fake({"hx": [{"entry": "bus:bad.x"}], "pd": [{"entry": "bus:good.y"}]})
+        f.r._refused_to = lambda eid, lost: refused.append((eid, [x["entry"] for x in lost]))
+
+        async def hear(entries):
+            if "bus:bad.x" in entries:
+                raise RuntimeError("no such source")
+            f.hears.append(entries)
+        f.r._hear = hear
+        await f.r.refresh()
+        self.assertEqual((list(f.r.refused()), [eid for eid, _ in f.told]), (["hx"], ["hx"]))
+        del f.listening["hx"]                                                # its process ended
+        await f.r.refresh()
+        self.assertEqual(f.r.refused(), {})
+        self.assertEqual(refused, [("hx", ["bus:bad.x"]), ("hx", [])])
+        f.listening["hx"] = [{"entry": "bus:bad.x"}]                         # a new process, the same hears
+        await f.r.refresh()
+        self.assertEqual(list(f.r.refused()), ["hx"])
+        self.assertEqual([eid for eid, _ in f.told], ["hx", "hx"])          # the new one is told too
+        self.assertEqual(refused[-1], ("hx", ["bus:bad.x"]))
+        self.assertEqual(f.hears[-1], ["bus:good.y"])
+
     async def test_hear_again_waits_for_a_change_in_flight(self):
         told, gate = [], asyncio.Event()
 

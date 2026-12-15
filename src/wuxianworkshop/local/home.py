@@ -4,7 +4,8 @@ keeps itself, one folder each.
     <home>\<name>\wuxian-extension.json     an extension: found there without being registered (found; host.py discover)
     <home>\.removed\<id>-<YYYYMMDD-HHMMSS>  the folders taken away (trash: an extension removed, or replaced by another
                                             version), the newest KEPT of them, EACH of one extension
-    <home>\.incoming\<id>-<YYYYMMDD-HHMMSS> where a package is unpacked before it takes its place (incoming)
+    <home>\.incoming\<id>-<YYYYMMDD-HHMMSS> where a package is unpacked, or a new extension's template written,
+                                            before it takes its place (incoming)
 
 A folder whose name starts with a dot is no extension (the two above are the workshop's own). An extension whose folder
 is right in the home folder is one the workshop keeps ("home": it finds, replaces and removes the folder); any other is
@@ -134,7 +135,8 @@ def tidy_removed(root):
 
 def incoming(root, eid):
     """a new, empty folder root/.incoming/<eid>-<YYYYMMDD-HHMMSS>[-n]: where a package is unpacked and checked before
-    its folder takes its place in root. Whoever asked for it removes it"""
+    its folder takes its place in root (or a new extension's template is written: new_extension). Whoever asked for
+    it removes it (drop_incoming)"""
     parent = Path(root) / INCOMING
     parent.mkdir(parents=True, exist_ok=True)
     while True:
@@ -144,3 +146,13 @@ def incoming(root, eid):
             return path
         except FileExistsError:                        # another thread took the name meanwhile
             continue
+
+
+def drop_incoming(path):
+    """a folder incoming() gave, gone (whatever is left in it), and .incoming too when nothing else is in it"""
+    path = Path(path)
+    shutil.rmtree(path, ignore_errors=True)
+    try:
+        os.rmdir(path.parent)
+    except OSError:
+        pass

@@ -79,14 +79,14 @@ class Driven(LocalDaemon, unittest.TestCase):
         self.kit.emit("kit.ready", {"version": "0.6.1"})                       # (a WuxianKit too old ends nothing)
         time.sleep(0.3)
         self.assertEqual((len(self.opened()), self.svc.drive.view()), (1, []))
-        self.kit.emit("kit.ready", {"version": "0.7.0"})                       # a login or a reload: opened again
-        self.assertTrue(until(lambda: len(self.opened()) == 2 and self.reasons() == ["open", "open"]), self.view())
-        self.kit.on.discard("cocreate")
-        self.kit.emit("kit.app", {"app": "cocreate", "on": False, "why": "player"})
-        self.assertTrue(until(lambda: self.svc.drive.view()[0]["state"] == "stopped"), self.view())
+        statuses = len(self.kit.asked("kit.app.status"))
+        self.kit.emit("kit.ready", {"version": "0.7.0"})                       # a login or a reload: still theirs
+        self.assertTrue(until(lambda: len(self.kit.asked("kit.app.status")) > statuses), self.view())
+        time.sleep(0.3)
+        self.assertEqual((len(self.opened()), self.svc.drive.view()[0]["state"]), (1, "stopped"))
         self.kit.on.add("cocreate")                                            # the card's 开始
         self.kit.emit("kit.app", {"app": "cocreate", "on": True})
-        self.assertTrue(until(lambda: self.reasons() == ["open", "open", "open"]), self.view())
+        self.assertTrue(until(lambda: len(self.opened()) == 2 and self.reasons() == ["open", "open"]), self.view())
 
     def test_the_program_stops_and_the_app_with_it(self):
         self.running()
