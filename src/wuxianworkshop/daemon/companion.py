@@ -48,7 +48,7 @@ from ..core.game import addons_dir, process_start, read_build_info
 from ..core.locate import locate
 from ..paths import logs_dir, state_dir
 from ..transport import capture
-from ..transport.capture import GdiReader, WgcSource, covered, grab_client
+from ..transport.capture import EmptyRegion, GdiReader, WgcSource, covered, grab_client
 from ..transport.link import IDLE, Companion
 
 if sys.stdout is not None:                                       # None in a detached process
@@ -573,6 +573,7 @@ class CompanionLoop:
         if self.misses >= MISSES_BEFORE_FULL and time.time() - self.last_search >= self._search_every():
             self._search(win)                       # the frame was moved (WoWBridge's /wb unlock), or is not up yet
         region = self.roi
+        self._keep_inside(win)
         if self.wgc is not None:
             try:
                 seq, img = self.wgc.read(*region, *self.roi_at)
@@ -596,6 +597,11 @@ class CompanionLoop:
         else:
             try:
                 img = grab_client(win, *region, *self.roi_at, reader=self.gdi)
+            except EmptyRegion:                     # nothing of the client area there: a read without a frame
+                self.misses += 1
+                comp.tick()
+                self._wait(self._rate())
+                return
             except OSError as e:                    # a UAC prompt, the lock screen or Ctrl+Alt+Del: no screen to read
                 self._once(f"screen capture failed ({e}); retrying (a UAC prompt or the lock screen hides the desktop)")
                 comp.tick()
@@ -617,6 +623,20 @@ class CompanionLoop:
         """seconds between searches of the whole window: FULL_SEARCH_EVERY, doubled for every failed one after the
         first (1, 1, 2, 4, 8, 8 ... s), at most FULL_SEARCH_MAX"""
         return min(FULL_SEARCH_MAX, FULL_SEARCH_EVERY * 2 ** max(0, self.search_fails - 1))
+
+    def _keep_inside(self, win):
+        """the region read starts inside the client area: a window made smaller may leave it past the right or bottom
+        edge, where nothing can be read (the reads failed, and no search of the whole window followed). It moves in to
+        the edge's last region, where the addon keeps the frame then (on the screen, ROOM from the edges)"""
+        x, y = self.roi_at
+        if x >= win.w:
+            x = max(0, win.w - self.roi[0])
+        if y >= win.h:
+            y = max(0, win.h - self.roi[1])
+        if (x, y) != self.roi_at:
+            self.log(f"the region read at ({self.roi_at[0]},{self.roi_at[1]}) is outside the {win.w}x{win.h} client "
+                     f"area: reading from ({x},{y})")
+            self.roi_at = (x, y)
 
     def _window_changed(self):
         """the window moved, was resized, restored or is a new one: the frame is searched for at the first interval

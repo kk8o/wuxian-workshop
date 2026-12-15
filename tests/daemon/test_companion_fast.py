@@ -13,6 +13,7 @@ from tests.support import render
 from wuxianworkshop.core import frame as F, mailbox as MB
 from wuxianworkshop.core.decode import Decoded
 from wuxianworkshop.daemon import companion as C
+from wuxianworkshop.transport import capture
 from wuxianworkshop.transport.capture import Window
 
 SIZE = (1280, 720)
@@ -237,6 +238,63 @@ class LostFrame(Base):
         self.rounds(1)                                          # searched again at once, the next one 1 s later
         self.assertLessEqual(self.loop.search_fails, 1)
         self.assertEqual(self.loop._search_every(), C.FULL_SEARCH_EVERY)
+
+
+class SmallerWindow(Base):
+    """the window made smaller than where the region read started: the addon keeps its frame on the screen (moves it
+    in); the region moves in too, and the frame is read again at once, not after the session is lost or never"""
+
+    def setUp(self):
+        super().setUp()
+        self.size = SIZE
+        self.gdi_failed = 0
+        self.screen.grab = self.grab
+        self.screen.at = (700, 400)                             # dragged to the right half
+        self.redraw()
+
+    def redraw(self):
+        self.screen.n += 1
+        n = self.screen.n
+        cells = render.sample_frame(64, 16, ftype=F.TYPE_CONTROL, payload=b"HB;n=%d;k=1;m=1;a=0;q=0" % n,
+                                    session=0x2222, msg=n, toggle=n % 2)
+        self.screen.img = render.draw(cells, 64, 16, 4, origin=self.screen.at, size=self.size, background=60)
+
+    def grab(self, win, max_w=None, max_h=None, x=0, y=0, reader=None):
+        """capture.grab_client's own sums, over a stand-in GDI that fails as the real one does where no pixels are"""
+        test = self
+
+        class Gdi:
+            @staticmethod
+            def grab(gx, gy, w, h):
+                if w <= 0 or h <= 0:
+                    test.gdi_failed += 1
+                    raise OSError("CreateCompatibleBitmap failed")
+                return test.screen.img[gy:gy + h, gx:gx + w]
+        return capture.grab_client(win, max_w, max_h, x, y, reader=Gdi)
+
+    def test_the_region_moves_in_with_the_frame(self):
+        for _ in range(3):
+            self.redraw()
+            self.rounds(20)
+        self.assertEqual(self.loop.roi_at, (700 - C.MARGIN, 400 - C.MARGIN))
+        before = self.loop.comp.stats["frames"]
+        self.win = Window(**{**self.win.__dict__, "w": 640})    # made smaller: the addon moves its frame in
+        self.size, self.screen.at = (640, SIZE[1]), (640 - C.ROOM[0], 400)
+        for _ in range(3):
+            self.redraw()
+            self.rounds(20)
+        self.assertGreaterEqual(self.loop.comp.stats["frames"] - before, 2)
+        self.assertLessEqual(self.loop.roi_at[0], 640 - C.ROOM[0])
+        self.assertEqual(self.gdi_failed, 0)
+        self.assertFalse([n for n in self.notes if "capture failed" in n], self.notes)
+
+    def test_nothing_of_the_client_area_there_is_a_miss(self):
+        """a read with no pixels to read (a window of no height) counts as one without a frame: the searches go on"""
+        self.win = Window(**{**self.win.__dict__, "h": 0})
+        self.rounds(C.MISSES_BEFORE_FULL)
+        self.assertEqual(self.loop.misses, C.MISSES_BEFORE_FULL)
+        self.assertEqual(self.gdi_failed, 0)
+        self.assertFalse([n for n in self.notes if "capture failed" in n], self.notes)
 
 
 class FakeWgc:
