@@ -265,7 +265,9 @@ class Versions(unittest.TestCase):
         self.assertEqual(len(reads), 2)
         self.assertFalse(Service(lambda on_debug, log: Worker(), journal=Journal(), sync_addons=True,
                                  read_catalog=False).read_catalog)
-        real = Service(lambda on_debug, log: Worker(), journal=Journal(), sync_addons=True)
+        with mock.patch.dict(os.environ):
+            os.environ.pop("WUXIAN_MUTEX", None)                                    # (a run that isolates itself)
+            real = Service(lambda on_debug, log: Worker(), journal=Journal(), sync_addons=True)
         self.assertTrue(real.read_catalog)
         with mock.patch.dict(os.environ, {"WUXIAN_MUTEX": "Local\\WuxianTestVersionsIsolated"}):
             isolated = Service(lambda on_debug, log: Worker(), journal=Journal(), sync_addons=True)
