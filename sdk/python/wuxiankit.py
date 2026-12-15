@@ -1846,6 +1846,16 @@ def _declared(problems: list) -> None:
         raise ValueError(f"{p['where']}: {p['message']}" + (f" ({p['hint']})" if p["hint"] else ""))
 
 
+def _writable(where: str, desc: dict) -> None:
+    """ValueError when a declaration cannot go to the workshop as JSON in UTF-8 (most often a lone surrogate, which only
+    an escape such as "\\ud800" makes, in a title or doc): said where it is declared, not at initialize"""
+    try:
+        _line(desc)
+    except Exception as e:                               # (UnicodeEncodeError is a ValueError, but says less)
+        raise ValueError(f"{where}: not JSON in UTF-8 ({type(e).__name__}: {e}); is there a lone surrogate such as "
+                         f"\\ud800 in its title or doc?") from None
+
+
 def _line(msg: dict) -> bytes:
     """a message as the line that goes: TypeError, ValueError (NaN; UnicodeEncodeError: a lone surrogate) or
     RecursionError when it is none"""
@@ -2021,6 +2031,7 @@ class Extension:
         out: list = []
         desc = check_option(o, len(self._options), set(self._options), out)
         _declared(out)
+        _writable(f"option {name}", desc)
         most = rules()["option.max"]
         if len(self._options) >= most:                   # (check_description: initialize would be refused)
             raise ValueError(f"option {name}: at most {most} options (WuxianKit's window keeps no more): fold some "
@@ -2036,6 +2047,7 @@ class Extension:
         desc = check_source(self.id or "?", {"name": name, "title": title, "doc": doc}, len(self._sources),
                             set(self._sources), out)
         _declared(out)
+        _writable(f"source {name}", desc)
         src = Source(self, name, desc)
         self._sources[name] = src
         return src
@@ -2105,6 +2117,7 @@ class Extension:
         desc = {"name": name, "kind": kind, "title": cap["title"], "doc": cap["doc"], "args": args}
         if timeout is not None:
             desc["timeout"] = timeout
+        _writable(f"capability {name}", desc)
         self._caps[name] = {"desc": desc, "specs": specs, "fn": fn}
 
     def on_options(self, fn: Callable[[dict], Any]) -> Callable[[dict], Any]:
@@ -2424,13 +2437,16 @@ class Extension:
             slot[0].set()
 
     def _send(self, msg: dict) -> None:
-        """one message to the workshop. One that is no JSON in UTF-8 is dropped and said in the log: the thread that
-        sends it (the reader too) goes on (what an extension hands over is checked where it hands it over)"""
+        """one message to the workshop. One that is no JSON in UTF-8 is not sent and said in the log: the thread that
+        sends it (the reader too) goes on (what an extension hands over is checked where it hands it over); an answer
+        goes as an error (code 1) in its place, so the request is not left waiting"""
         try:
             line = _line(msg)
         except Exception as e:                           # (TypeError, ValueError, a lone surrogate, RecursionError)
             print(f"wuxiankit: a message to the workshop ({msg.get('method') or 'an answer'}) is not JSON and was "
                   f"dropped: {type(e).__name__}: {e}", file=sys.stderr)
+            if "result" in msg and msg.get("id") is not None:
+                self._error(msg["id"], FAILED, f"the answer is not JSON in UTF-8: {type(e).__name__}: {e}")
             return
         self._put(line)
 
@@ -2533,7 +2549,13 @@ class Extension:
                 self._error(mid, FAILED, f"setup failed: {type(e).__name__}: {e}")
                 return "failed"
             self._set_up = True
-        self._send({"jsonrpc": "2.0", "id": mid, "result": self.describe()})
+        answer = {"jsonrpc": "2.0", "id": mid, "result": self.describe()}
+        try:
+            _line(answer)
+        except Exception as e:                           # (what is declared is checked then: this is a last net)
+            self._error(mid, FAILED, f"its description is not JSON in UTF-8: {type(e).__name__}: {e}")
+            return "failed"
+        self._send(answer)
         with self._lock:
             self._ready, held, self._held = True, self._held, []
         for m in held:

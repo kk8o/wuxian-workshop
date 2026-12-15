@@ -320,6 +320,42 @@ class InMemory(unittest.TestCase):
         self.assertEqual(self.t.call("hello")["text"], "hi you")
         self.assertIsNone(self.t.exited)
 
+    def test_a_description_utf8_cannot_write(self):
+        """a lone surrogate in a title or doc (only a "\\ud800" escape makes one) is refused where it is declared;
+        a description that cannot be written all the same is answered with an error at initialize, not dropped
+        (the workshop would wait out its time for initialize)"""
+        ext = wk.Extension("demo", folder=tempfile.gettempdir())
+        for declare in (lambda: ext.see("x", doc="Reads \ud800.")(lambda: 1),
+                        lambda: ext.keep("y", title="记", args={"n": "number?"}, doc="Keeps \udc80.")(
+                            lambda n=0: 1),
+                        lambda: ext.source("feed", doc="Items \ud800."),
+                        lambda: ext.option("on", title="开\ud800")):
+            with self.assertRaises(ValueError) as cm:
+                declare()
+            self.assertRegex(str(cm.exception), "UTF-8|bytes")                     # (a title: its length check)
+        self.assertEqual((ext.describe()["capabilities"], ext.describe()["sources"], ext.describe()["options"]),
+                         ([], [], []))
+        ext.see("ok", doc="Reads.")(lambda: 1)
+        t = wk.ExtensionTest(ext)
+        self.addCleanup(t.close)
+        real = ext.describe
+        with mock.patch.object(ext, "describe", lambda: dict(real(), odd="\ud800")), mock.patch("sys.stderr"):
+            done = []
+            th = threading.Thread(target=lambda: done.append(self._initialize(t)), daemon=True)
+            th.start()
+            th.join(10)
+        self.assertEqual(len(done), 1, "initialize got no answer")
+        self.assertIsInstance(done[0], wk.ExtensionError)
+        self.assertEqual(done[0].code, 1)
+        self.assertIn("not JSON in UTF-8", done[0].message)
+
+    @staticmethod
+    def _initialize(t):
+        try:
+            return t.initialize()
+        except Exception as e:
+            return e
+
     def test_an_event_or_report_utf8_cannot_write(self):
         """a lone surrogate passes json.dumps but not UTF-8: emit and report say so at once (ValueError), also before
         initialize, so no held line stops the extension when it is sent"""

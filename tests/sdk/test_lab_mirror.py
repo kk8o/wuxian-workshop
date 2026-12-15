@@ -1088,6 +1088,41 @@ class LongAnswers(unittest.TestCase):
         self.assertEqual((m.get("ui.big"), m.get("ui.small"), m.rereads), (self.BIG, 2, 1))
         self.assertEqual(game.asked("state.get")[-2:], [{"path": "ui.big"}, {"prefix": "ui.big"}])
 
+    def test_a_cell_the_game_cannot_give_whole_backs_off(self):
+        """state.get {prefix} of a cut cell fails as well (more than WoWBridge answers): that cell alone waits longer
+        each time (RETRY), and after the last step the mark is its value; the mirror itself is not stale for it"""
+        game = lab.FakeGame(cut_bytes=50)
+        m = lab.Mirror(["ui"], game.call, clock=game.clock)
+        game.add(m)
+        game.feed(m)
+        game.set("ui.small", 1)
+        m.tick()
+        real = game._cap_state_get
+
+        def get(a):
+            if a.get("prefix") == "ui.big":
+                raise lab.GameRefused("the answer is more than 256 KB", "failed")
+            return real(a)
+        game.answer("state.get", get)
+        game.lose(1)
+        game.set("ui.big", self.BIG)
+        game.set("ui.small", 2)
+        base = len(game.calls)
+        with contextlib.redirect_stderr(io.StringIO()):
+            game.advance(60, step=0.25)
+        calls = len(game.calls) - base
+        self.assertLessEqual(calls, 2 * len(lab.RETRY) + 4, calls)               # not 3 a second
+        self.assertFalse(m.stale)
+        with contextlib.redirect_stderr(io.StringIO()):
+            game.advance(sum(lab.RETRY), step=1)
+        self.assertTrue(lab.cut_mark(m.get("ui.big")))                            # the mark, as an older SDK left it
+        self.assertEqual(m.get("ui.small"), 2)
+        base = len(game.calls)
+        with contextlib.redirect_stderr(io.StringIO()):
+            game.advance(120, step=1)
+        self.assertEqual([a for n, a in game.calls[base:] if n.endswith("state.get")
+                          and "ui.big" in (a.get("path"), a.get("prefix"))], [])           # read no more
+
 
 class BusEvent(unittest.TestCase):
     """kit.state, for those who read the bus"""

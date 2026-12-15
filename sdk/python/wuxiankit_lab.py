@@ -1340,6 +1340,7 @@ class Mirror(Store):
         self.reread = max(0.0, float(reread))
         self._dirty: dict = {}                           # path -> the newest record of it that came cut (to read)
         self._read_at: dict = {}                         # path -> when the game was last asked for that cell
+        self._read_fails: dict = {}                      # path -> its reads that failed in a row (RETRY: its wait)
         self._closed = False
 
     def _known(self, cond: Cond) -> None:
@@ -1439,9 +1440,14 @@ class Mirror(Store):
     def _reread(self, rec: dict) -> Optional[dict]:
         """a write whose value may not be whole: the record with the cell's value as state.get reads it now (reread:
         True). A copy fed by hand takes it as it came (one that lost its value altogether is left out); None when
-        the game could not be asked: the cell stays marked, it is read after the retry's wait"""
+        the cell could not be read: it stays marked, and is read again after the RETRY step of its own failed reads
+        in a row (a whole read that works meanwhile does not shorten it). After the last step the record is taken as
+        it came (a value of more than the game answers: its mark {cut, bytes}), and the cell is read no more for it.
+        state.get {path} failing also makes the copy stale (the game may be away); state.get {prefix} failing after
+        it answered does not"""
         if self.game is None:
             return rec if "to" in rec or rec.get("gone") else None
+        whole = False                                    # state.get {path} answered: the game is there
         try:
             if self.usable is not None and not self.usable():
                 raise GameDown("the game cannot be asked now", "starting")
@@ -1450,15 +1456,29 @@ class Mirror(Store):
                 raise ValueError(f"{cap('state.get')} answered {answer!r:.80}, not {{value, seq}}")
             value = value_in(answer, MISSING)
             if cut_mark(value):                          # more than ANSWER_BYTES, cut for state.get {path} too: the
-                answer = self.game.get(prefix=rec["path"])   # branch read gives it whole
+                whole = True                             # branch read gives it whole
+                answer = self.game.get(prefix=rec["path"])
                 if not isinstance(answer, dict) or not ("tree" in answer or "seq" in answer):
                     raise ValueError(f"{cap('state.get')} answered {answer!r:.80}, not {{tree, seq}}")
                 value = self._branch(rec["path"], tree_in(answer))
         except Exception as e:
-            _say(f"mirror of {', '.join(self.prefixes)}: {rec['path']} came cut and could not be read "
+            path = rec["path"]
+            starting = getattr(e, "reason", None) == "starting"     # (not asked: no try counts)
+            fails = self._read_fails.get(path, 0) + (0 if starting else 1)
+            if fails > len(RETRY) and ("to" in rec or rec.get("gone")):
+                _say(f"mirror of {', '.join(self.prefixes)}: {path} came cut and could not be read {fails - 1} times "
+                     f"in a row ({type(e).__name__}: {e}): kept as it came, not read again for this record")
+                self._read_fails.pop(path, None)
+                return {k: v for k, v in rec.items() if k != "cut"}
+            _say(f"mirror of {', '.join(self.prefixes)}: {path} came cut and could not be read "
                  f"({type(e).__name__}: {e})")
-            self._failed(e)
+            self._read_fails[path] = fails
+            if fails:                                    # its own wait, from when it was asked (_read_marked)
+                self._read_at[path] = self.clock.now() + RETRY[min(fails, len(RETRY)) - 1] - self.reread
+            if not whole:
+                self._failed(e)
             return None
+        self._read_fails.pop(rec["path"], None)
         out = {k: v for k, v in rec.items() if k not in ("to", "gone", "cut")}
         if value is MISSING:
             out["gone"] = True
@@ -1535,6 +1555,7 @@ class Mirror(Store):
         marked = self._dirty.get(rec["path"])
         if marked is not None and "note" not in rec and rec["seq"] >= marked["seq"]:
             del self._dirty[rec["path"]]
+            self._read_fails.pop(rec["path"], None)
 
     def _read_marked(self, now: float) -> None:
         """(under _sync) the cells whose records came cut, each read once (and not again within `reread` seconds)"""

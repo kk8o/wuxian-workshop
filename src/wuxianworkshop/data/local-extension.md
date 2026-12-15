@@ -854,7 +854,7 @@ row's `error` and `extension_check` say which app is missing on which side.
   key takes the place of the one before), `state` is `"run"`, `"done"`, `"failed"` or `"retry"`, `step` the app's
   own name of the step (lowercase letters, digits and `_`, at most 24), `text` one line of plain text for the
   player (at most 200 bytes), `done` and `total` numbers, `retry` the Unix time of the next try (with `"retry"`),
-  `data` a small object (at most 2,048 bytes as JSON). The app's card shows the newest `text`, and the addon that
+  `data` a small object (at most 4,096 bytes as JSON). The app's card shows the newest `text`, and the addon that
   belongs to the extension hears every report (`ext:OnReport(app, fn)` in WuxianKit). While the game is away the
   workshop keeps the newest report of each key (16 keys of an app, through a restart) and gives them after the
   next login or UI reload, or when the link is back, marked `late`. A report that is none (`ValueError` in Python)
