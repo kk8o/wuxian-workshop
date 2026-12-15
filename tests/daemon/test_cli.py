@@ -162,8 +162,9 @@ class Parser(unittest.TestCase):
         self.assertEqual(out.getvalue().splitlines()[-2:], ["NEXT 3", "TIMEOUT"])
 
     def test_doctor_and_its_fix(self):
-        """doctor names `wuxian doctor --fix` for a failed check with a fix: the option is there; it runs each fix once
-        (one install for the addon ones, then a runtime's installer) and checks again"""
+        """doctor names `wuxian doctor --fix` for a failed addon check: --fix says what it is about to do, runs one
+        (clean) install for the addon ones and checks again; a runtime (WebView2, .NET) is never installed from the
+        command line: only the player, with 修复 on the App's 自检与修复 page"""
         ns, rest = self.parse("doctor", "--fix", "--game", r"C:\WoW")
         self.assertEqual((ns.fix, ns.game, rest), (True, r"C:\WoW", []))
         self.assertFalse(self.parse("doctor")[0].fix)
@@ -174,30 +175,47 @@ class Parser(unittest.TestCase):
         fine = [dict(c, ok=True) for c in broken[:2]] + [broken[2]]
 
         class Client:
-            def __init__(self):
-                self.asked, self.answers = [], [dict(checks=broken), dict(checks=fine)]
+            def __init__(self, *answers):
+                self.asked, self.answers, self.out = [], list(answers), None
 
             def doctor(self, game_dir=None):
                 self.asked.append(("doctor", game_dir))
                 return self.answers.pop(0)
 
             def fix(self, fix, game_dir=None):
-                self.asked.append((fix, game_dir))
-                return dict(fix=fix, started=True, title="WebView2", path="x") if fix == "install_webview2" else \
-                    dict(fix=fix, install={})
-        c, out = Client(), io.StringIO()
+                self.asked.append((fix, game_dir, self.out.getvalue()))     # what was printed before it ran
+                return dict(fix=fix, install={})
+        c = Client(dict(checks=broken), dict(checks=fine))
+        c.out = out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            self.assertEqual(cli.cmd_doctor(c, ns), 1)                              # WebView2 is still installing
-        self.assertEqual(c.asked, [("doctor", r"C:\WoW"), ("install_clean", r"C:\WoW"), ("install_webview2", r"C:\WoW"),
-                                   ("doctor", r"C:\WoW")])
-        self.assertIn("install_clean", out.getvalue())
-        self.assertIn("WebView2", out.getvalue())
-        self.assertEqual(out.getvalue().count("[ok]"), 2)
-        c, out = Client(), io.StringIO()
+            self.assertEqual(cli.cmd_doctor(c, ns), 1)                              # WebView2 is still missing
+        self.assertEqual([a[:2] for a in c.asked], [("doctor", r"C:\WoW"), ("install_clean", r"C:\WoW"), ("doctor", r"C:\WoW")])
+        self.assertIn("重装", c.asked[1][2])                                     # told before the install ran
+        self.assertIn("完整重启", out.getvalue())
+        self.assertNotIn("install_webview2", [a[0] for a in c.asked])            # never a runtime's installer
+        text = out.getvalue()
+        self.assertIn("自检与修复", text)                                         # the runtime: the App's page
+        self.assertEqual(text.count("[ok]"), 2)
+        webview = next(line for line in text.splitlines() if "install_webview2" in line)
+        self.assertNotIn("--fix", webview)
+        c = Client(dict(checks=broken))
+        c.out = out = io.StringIO()
         with contextlib.redirect_stdout(out):
             self.assertEqual(cli.cmd_doctor(c, self.parse("doctor")[0]), 1)       # without --fix: it says how
         self.assertEqual(c.asked, [("doctor", None)])
         self.assertIn("wuxian doctor --fix", out.getvalue())
+        c = Client(dict(checks=broken[2:]))                                       # only a runtime failed
+        c.out = out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(cli.cmd_doctor(c, self.parse("doctor")[0]), 1)
+        self.assertNotIn("--fix", out.getvalue())
+        self.assertIn("自检与修复", out.getvalue())
+        c = Client(dict(checks=broken[2:]))
+        c.out = out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(cli.cmd_doctor(c, ns), 1)                              # --fix with only a runtime: nothing runs
+        self.assertEqual([a[:2] for a in c.asked], [("doctor", r"C:\WoW")])
+        self.assertIn("自检与修复", out.getvalue())
 
     def test_programs_keep_their_own_arguments(self):
         ns, rest = self.parse("serve", "--mode", "player", "--capture", "gdi")

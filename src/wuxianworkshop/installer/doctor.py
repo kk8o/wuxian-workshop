@@ -4,8 +4,9 @@ r"""Check an installation and repair what can be repaired.
 
 run_checks() returns one dict per check: id, title, ok (True / False / None = could not tell), detail, and fix: the id of
 the action that repairs it ("install", "install_clean", "create_mail", "install_webview2", "install_dotnet") or None.
---fix runs those actions (apply_fixes) and checks again; the daemon serves the same list as GET /api/doctor and runs a
-fix with POST /api/fix.
+--fix runs the addon ones (apply_fixes) and checks again; a runtime's installer is never started from the command line:
+the player clicks 修复 (Fix) on the App's 自检与修复 (Check & Repair) page. The daemon serves the same list as
+GET /api/doctor and runs a fix with POST /api/fix (that page's button).
 Checked: the client folder and its Interface\AddOns; the client version (.build.info in the client folder or next to it,
 the row matched to .flavor.info) against the builds this release was verified with; each product addon installed and
 identical to the bundled copy, its .toc Interface against the client's and its Version against the program's (the
@@ -303,13 +304,10 @@ def run_checks(game_dir=None, source=None, mode="developer"):
 
 
 def apply_fixes(checks, game_dir=None, source=None, mode="developer"):
-    """run the fix actions the failed checks ask for; returns the action ids run. A (clean) install covers the addon
-    ones; a runtime's installer is started (it carries on in its own window)"""
+    """run the addon fix actions the failed checks ask for; returns the action ids run. A (clean) install covers them.
+    A runtime's installer (RUNTIME_FIXES) is not started here: only the player, from the App's 自检与修复 page"""
     wanted = {c["fix"] for c in checks if c["ok"] is False and c["fix"]}
     ran = []
-    for fix in sorted(wanted & set(RUNTIME_FIXES)):
-        runtimes.install(RUNTIME_FIXES[fix])
-        ran.append(fix)
     if wanted & {FIX_INSTALL, FIX_INSTALL_CLEAN}:
         inst.install(game_dir, clean=True, source=source, mode=mode)
         ran.append(FIX_INSTALL_CLEAN if FIX_INSTALL_CLEAN in wanted else FIX_INSTALL)
@@ -326,20 +324,25 @@ def report(checks, fixed=()):
              + (tr(f"（修复动作：{c['fix']}）", f" (fix: {c['fix']})") if c["ok"] is False and c["fix"] else "") for c in checks]
     failed = [c for c in checks if c["ok"] is False]
     unknown = sum(1 for c in checks if c["ok"] is None)
-    fixes = sorted({c["fix"] for c in failed if c["fix"]})
+    fixes = sorted({c["fix"] for c in failed if c["fix"] and c["fix"] not in RUNTIME_FIXES})
+    by_player = sorted({c["fix"] for c in failed if c["fix"] in RUNTIME_FIXES})
     summary = tr(f"共 {len(checks)} 项检查，{len(failed)} 项失败，{unknown} 项未知",
                  f"{len(checks)} checks, {len(failed)} failed, {unknown} unknown")
     if fixed:
         summary += tr(f"；已执行：{'、'.join(fixed)}", f"; done: {', '.join(fixed)}")
     if fixes:
         summary += tr(f"；`wuxian doctor --fix` 会执行：{'、'.join(fixes)}", f"; `wuxian doctor --fix` would run: {', '.join(fixes)}")
+    if by_player:
+        summary += tr(f"；{'、'.join(by_player)} 到 App 的「自检与修复」页点「修复」",
+                      f"; {', '.join(by_player)}: click 修复 (Fix) on the App's 自检与修复 (Check & Repair) page")
     return lines + [summary]
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="wuxian doctor", description=__doc__.split("\n")[0])
     ap.add_argument("--game", help="client folder that holds Interface\\AddOns (default: the running game's, else _forever_)")
-    ap.add_argument("--fix", action="store_true", help="run the repairs the failed checks ask for, then check again")
+    ap.add_argument("--fix", action="store_true",
+                    help="run the addon repairs the failed checks ask for, then check again (a runtime: the App's page)")
     ap.add_argument("--mode", choices=MODES, default="developer", help="what should be installed (default: developer)")
     ap.add_argument("--source", help="addon folder to compare with (default: the program's own copy)")
     ap.add_argument("--json", action="store_true", help="print the checks as JSON")

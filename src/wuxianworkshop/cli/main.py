@@ -24,7 +24,7 @@
     wuxian reload                             ask the player for a UI reload
     wuxian logs [--follow] [--since N] [--tail] [--kinds ERR,OUT]
     wuxian say <text>                         a line in the game's chat
-    wuxian doctor [--fix]                     the self-check; --fix runs the fixes it names, then checks again
+    wuxian doctor [--fix]                     the self-check; --fix reinstalls the addons when an addon check failed
     wuxian addons                             the installed addons, with the errors collected for each
     wuxian errors [addon] [--limit N]         the errors !WuxianWorkshop collected (as of the last logout or /reload)
     wuxian install [--no-clean] [--game DIR]  install the addon
@@ -220,7 +220,8 @@ def build_parser():
     p.add_argument("text", nargs="+")
     p = sub.add_parser("doctor", help="the self-check (exit 1 when a check fails)")
     p.add_argument("--game", help="client folder to check")
-    p.add_argument("--fix", action="store_true", help="run the fixes the failed checks name, then check again")
+    p.add_argument("--fix", action="store_true",
+                   help="reinstall the addons when an addon check failed, then check again (a runtime: the App's 自检与修复 page)")
     p = sub.add_parser("addons", help="the addons in the game's AddOns folder, with the errors collected for each")
     p.add_argument("--game", help="client folder that holds Interface\\AddOns")
     p = sub.add_parser("errors", help="the errors !WuxianWorkshop collected (as of the last logout or /reload)")
@@ -1685,33 +1686,38 @@ def cmd_say(client, args):
 
 
 def doctor_fixes(checks):
-    """the fixes to run for the failed checks, each once: one install covers the addon ones (the daemon's fix of any of
-    them is a clean install), then each runtime's installer"""
+    """the addon fix to run for the failed checks, at most one: one install covers them all (the daemon's fix of any of
+    them is a clean install). A runtime's installer (WebView2, .NET) is never run from here: only the player, with 修复
+    (Fix) on the App's 自检与修复 (Check & Repair) page, as the MCP tool doctor says"""
     from ..installer import doctor
     wanted = {c["fix"] for c in checks if c.get("ok") is False and c.get("fix")}
     addon = next((f for f in (doctor.FIX_INSTALL_CLEAN, doctor.FIX_INSTALL, doctor.FIX_CREATE_MAIL) if f in wanted), None)
-    return ([addon] if addon else []) + sorted(wanted & set(doctor.RUNTIME_FIXES))
+    return [addon] if addon else []
 
 
 def cmd_doctor(client, args):
+    from ..installer import doctor
     res = client.doctor(args.game)
     if getattr(args, "fix", False):
         fixes = doctor_fixes(res["checks"])
         for fix in fixes:
-            done = client.fix(fix, args.game)
-            print(tr(f"已执行修复：{fix}", f"fix done: {fix}") + (
-                tr(f"（已启动 {done.get('title') or done['path']} 的安装程序，装完后再运行 wuxian doctor）",
-                   f" (started the installer of {done.get('title') or done['path']}: run wuxian doctor when it is done)")
-                if isinstance(done, dict) and done.get("started") else ""))
+            print(tr("将重装工坊的插件（用本程序带的版本覆盖 WoWBridge 等，并删掉旧版本留下的插件文件夹）……",
+                     "reinstalling the workshop's addons (the program's own copies over WoWBridge and the others; "
+                     "the folders earlier versions left are removed)..."), flush=True)
+            client.fix(fix, args.game)
+            print(tr(f"已执行修复：{fix}；游戏需要完整重启（退出再启动，/reload 不够）",
+                     f"fix done: {fix}; the game needs a full restart (quit and start it, /reload is not enough)"))
         if fixes:
             res = client.doctor(args.game)
         else:
-            print(tr("没有可执行的修复", "no fix to run"))
+            print(tr("没有命令行能执行的修复", "no fix to run from the command line"))
     marks = {True: "ok", False: "!!", None: "??"}       # ok, failed, unknown (could not be checked here)
+    runtime = tr("到 App 的「自检与修复」页点「修复」", "click 修复 (Fix) on the App's 自检与修复 (Check & Repair) page")
     for c in res["checks"]:
+        fix = c.get("fix") if c.get("ok") is False else None
+        how = runtime if fix in doctor.RUNTIME_FIXES else "wuxian doctor --fix"
         print(f"[{marks.get(c.get('ok'), '!!')}] {c.get('title') or c.get('id')}{tr('：', ': ')}{c.get('detail') or ''}"
-              + (tr(f"\n     修复动作：{c['fix']}（wuxian doctor --fix）", f"\n     fix: {c['fix']} (wuxian doctor --fix)")
-                 if c.get("fix") and c.get("ok") is False else ""))
+              + (tr(f"\n     修复动作：{fix}（{how}）", f"\n     fix: {fix} ({how})") if fix else ""))
     if not res.get("available", True):
         print("(the self-check module is not available yet)", file=sys.stderr)
     return 1 if any(c.get("ok") is False for c in res["checks"]) else 0

@@ -285,5 +285,22 @@ class Helpers(unittest.TestCase):
             "；已执行：install；`wuxian doctor --fix` 会执行：install"))
 
 
+    def test_a_runtime_is_never_installed_from_the_command_line(self):
+        """--fix runs the addon fixes only: a runtime's installer (WebView2, .NET) is the player's, with 修复 on the
+        App's 自检与修复 page; the report points there instead of at --fix"""
+        checks = [dict(id="webview2", title="WebView2", ok=False, detail="missing", fix="install_webview2"),
+                  dict(id="dotnet", title=".NET", ok=False, detail="missing", fix="install_dotnet")]
+        started = []
+        with mock.patch.object(D.runtimes, "install", lambda name: started.append(name)):
+            self.assertEqual(D.apply_fixes(checks, None), [])
+        self.assertEqual(started, [])
+        lines = D.report(checks)
+        self.assertNotIn("--fix", "\n".join(lines))
+        self.assertIn("自检与修复", lines[-1])
+        lines = D.report(checks + [dict(id="b", title="乙", ok=False, detail="出错", fix="install")])
+        self.assertIn("`wuxian doctor --fix` 会执行：install", lines[-1])
+        self.assertNotIn("install_webview2", lines[-1].split("--fix")[1].split("；")[0])
+
+
 if __name__ == "__main__":
     unittest.main()
