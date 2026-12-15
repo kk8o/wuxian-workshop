@@ -521,16 +521,13 @@ def check_requires(requires, where, out):
 
 
 def addon_toc(folder):
-    """the .toc of an addon folder an extension brings: <Name>.toc, else <Name>_<flavour>.toc; None when there is none"""
-    folder = Path(folder)
-    exact = folder / f"{folder.name}.toc"
-    if exact.is_file():
-        return exact
+    """the .toc of an addon folder an extension brings, the one the client reads (agent.lint.find_toc: _Camelot,
+    _Mainline, then <Name>.toc); None when there is none or the folder cannot be read"""
+    from ..agent.lint import find_toc
     try:
-        found = sorted(p for p in folder.glob(f"{folder.name}_*.toc") if p.is_file())
+        return find_toc(Path(folder))
     except OSError:
         return None
-    return found[0] if found else None
 
 
 def check_addons(addons, folder, where, out):

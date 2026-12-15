@@ -2135,8 +2135,8 @@ class Extension:
         items; status: the app's status) each time the workshop opened the app, and "catchup" with the items that
         came while nothing read them (the workshop keeps where the wakes got: a wake fn did not return from before
         the process ended comes again at the next start). What fn raises goes to the log and the next wake comes
-        all the same. The player's stop holds until they start the app again on its card, or the next login or UI
-        reload; any other end (its lease, an extension it needs) and the workshop opens it again. Nothing to open,
+        all the same. The player's stop holds until they start the app again on its card, across UI reloads and
+        logins too; any other end (its lease, an extension it needs) and the workshop opens it again. Nothing to open,
         keep or stop here: an extension that drives an app starts with 无限工坊 (its manifest needs no start) and the
         app stops when its process does.
         ExtensionTest(ext).wake(app_id, ...) hands fn a wake in a test"""
