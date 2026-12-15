@@ -235,7 +235,8 @@ class Api(unittest.TestCase):
         with mock.patch.object(svc, "link_word", lambda: "standby"):
             out = request(self.handle, "GET", "/api/lab")                 # standing by: the kept answer, nothing asked
             self.assertEqual((out["state"], out["source"], len(out["modules"])), ("ok", "cache", 2))
-            self.assertNotIn("kit.lab.list", self.calls)                  # (the apps' own reconciling may ask kit.apps)
+            self.assertEqual([c for c in self.calls if not c.startswith(("kit.app", "kit.local"))], [])
+            #                                                               (the apps' own reconciling may ask kit.apps)
             request(self.handle, "GET", "/api/lab?refresh=1")
             self.assertIn("kit.lab.list", self.calls)
 

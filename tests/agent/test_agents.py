@@ -2,7 +2,9 @@
 and read back without touching the rest, Claude Code through a stand-in for its command line, the states the page shows."""
 import json
 import os
+import sys
 import tempfile
+import time
 import tomllib
 import unittest
 import unittest.mock
@@ -298,15 +300,19 @@ class FakeClaude:
 
     def __init__(self, healthy=True, add_fails=None):
         self.calls, self.healthy = [], healthy
-        self.add_fails = add_fails              # "rc": the add answers 1; "timeout": it does not finish (run_command's)
+        self.add_fails = add_fails              # "rc": the add answers 1; "timeout": it does not finish (run_command's);
+        #                                         "late": it was added, but said so too late (a .cmd shim's slow node)
 
     def __call__(self, argv, env, timeout=None):
         self.calls.append(list(argv[1:]))
-        if A.unsafe(argv):                                          # as run_command refuses it
-            raise A.AgentError(A.unsafe(argv))
+        if Path(argv[0]).suffix.lower() in (".cmd", ".bat") and any(c in a for a in argv[1:] for c in '%^&|<>"'):
+            raise A.AgentError("cmd.exe would read an argument itself")   # (as run_command refuses it: its own copy)
         if argv[2] == "add" and self.add_fails:
             fails, self.add_fails = self.add_fails, None             # once: putting the old entry back works
             if fails == "timeout":
+                raise A.AgentError("claude mcp add did not finish within 90 seconds")
+            if fails == "late":
+                self(argv, env, timeout)
                 raise A.AgentError("claude mcp add did not finish within 90 seconds")
             return 1, "Error: something went wrong\n"
         path = Path(env["CLAUDE_CONFIG_DIR"]) / ".claude.json"
@@ -434,6 +440,17 @@ class Claude(ClaudeHome):
             self.assertEqual([c[:2] for c in fake.calls], [["mcp", "remove"], ["mcp", "add"], ["mcp", "add"]])
             data = json.loads((self.cfg / ".claude.json").read_text(encoding="utf-8"))
             self.assertEqual(data["mcpServers"]["wuxian"], old)
+
+    def test_an_add_that_worked_but_said_so_late(self):
+        """npm's claude.cmd: the add ran past its time, but the entry is there as it should be: connected"""
+        self.put_cli()
+        old = {"type": "stdio", "command": r"D:\old\wuxian.exe", "args": ["mcp"], "env": {}}
+        (self.cfg / ".claude.json").write_text(json.dumps({"mcpServers": {"wuxian": old}}), encoding="utf-8")
+        fake = FakeClaude(add_fails="late")
+        st = A.connect("claude", home=self.home, env=self.env, run=fake, verify=False)
+        self.assertEqual(st["state"], "ok")
+        self.assertEqual([c[:2] for c in fake.calls], [["mcp", "remove"], ["mcp", "add"]]
+                         + [["mcp", "add"]])
 
     def test_an_old_entry_it_cannot_write_again_is_said_gone(self):
         self.put_cli()
@@ -650,6 +667,23 @@ class Web(ClaudeHome):
 
 
 class Commands(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "win32", "a .cmd shim")
+    def test_a_timeout_ends_the_whole_tree(self):
+        """a .cmd shim (npm's) runs node under cmd.exe: past the time, the tree is ended, not cmd.exe alone (whose
+        child would keep the pipes, and the call, going until it is done)"""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            flag, child = tmp / "written.txt", tmp / "child.py"
+            child.write_text(f"import time\ntime.sleep(8)\nopen(r'{flag}', 'w').write('added')\n", encoding="utf-8")
+            shim = tmp / "claude.cmd"
+            shim.write_text(f'@"{sys.executable}" "{child}" %*\r\n', encoding="utf-8")
+            t0 = time.monotonic()
+            with self.assertRaises(A.AgentError):
+                A.run_command([str(shim), "mcp", "add"], dict(os.environ), timeout=1)
+            self.assertLess(time.monotonic() - t0, 6)
+            time.sleep(8.5 - (time.monotonic() - t0))
+            self.assertFalse(flag.exists())                               # the child was ended with it
+
     def test_cmd_shims_get_no_special_characters(self):
         with self.assertRaises(A.AgentError):
             A.run_command([r"C:\npm\codex.cmd", "mcp", "add", "wuxian", "--", r"C:\a&b\wuxian.exe"], dict(os.environ))

@@ -1554,6 +1554,9 @@ def cmd_agents(args):
             except agents.AgentError as e:
                 say_error(f"{h['id']}: {e}")
                 failed += 1
+                by_hand = (out.get("manual") or {}).get(h["id"]) if args.action == "connect" else None
+                if by_hand:                                # (the error may point at "the command below")
+                    print(tr("手动接入：", "by hand:") + "\n" + by_hand, file=sys.stderr, flush=True)
         rows = done
     if args.json:
         print(json.dumps(dict(out, hosts=rows), ensure_ascii=False, indent=2))

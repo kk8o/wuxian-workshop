@@ -162,21 +162,46 @@ def unsafe(argv):
     return None
 
 
+def end_tree(proc):
+    """a command line that ran past its time ended with all it started: an npm shim's cmd.exe alone would leave node
+    running with the pipes open (taskkill /T on Windows)"""
+    if os.name == "nt":
+        taskkill = Path(os.environ.get("SystemRoot") or r"C:\Windows") / "System32" / "taskkill.exe"
+        try:
+            subprocess.run([str(taskkill), "/T", "/F", "/PID", str(proc.pid)], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except (OSError, subprocess.SubprocessError):
+            pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
 def run_command(argv, env, timeout=TIMEOUT):
-    """(exit code, what it printed) of an agent's command line, run without a console window"""
+    """(exit code, what it printed) of an agent's command line, run without a console window; past `timeout` seconds
+    it is ended with all it started (end_tree) and AgentError says so"""
     why = unsafe(argv)
     if why:
         raise AgentError(why)
     try:
-        r = subprocess.run(argv, env=env, capture_output=True, timeout=timeout, stdin=subprocess.DEVNULL,
-                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        proc = subprocess.Popen(argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except FileNotFoundError:
         raise AgentError(tr(f"运行不了 {argv[0]}", f"cannot run {argv[0]}")) from None
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
+        end_tree(proc)
+        try:
+            proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:                # (one that left the tree holds the pipes: not waited for)
+            pass
         raise AgentError(tr(f"{Path(argv[0]).stem} {' '.join(argv[1:3])} 超过 {timeout} 秒没有结束",
                             f"{Path(argv[0]).stem} {' '.join(argv[1:3])} did not finish within {timeout} seconds")) from None
-    out = (r.stdout or b"").decode("utf-8", "replace") + (r.stderr or b"").decode("utf-8", "replace")
-    return r.returncode, ANSI.sub("", out)
+    out = (stdout or b"").decode("utf-8", "replace") + (stderr or b"").decode("utf-8", "replace")
+    return proc.returncode, ANSI.sub("", out)
 
 
 def last_line(text):
@@ -378,6 +403,8 @@ class Claude(Host):
             failed = last_line(out) if rc != 0 else None
         except AgentError as e:                            # it did not finish in time, or could not run
             failed = str(e)
+        if failed is not None and matches(self.entry(name), t):
+            return                                         # (it was added all the same: said so too late)
         if failed is not None:
             raise AgentError(tr("claude mcp add 失败：", "claude mcp add failed: ") + failed + self.put_back(cli, name, old))
         if not matches(self.entry(name), t):

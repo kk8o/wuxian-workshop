@@ -217,6 +217,27 @@ class Parser(unittest.TestCase):
         self.assertEqual([a[:2] for a in c.asked], [("doctor", r"C:\WoW")])
         self.assertIn("自检与修复", out.getvalue())
 
+    def test_a_failed_connect_prints_the_way_by_hand(self):
+        """agents connect fails: what the error points at ("run the command below") is printed with it"""
+        from wuxianworkshop import agents
+        row = dict(id="claude", title="Claude Code", state="absent", detail="-", where="x")
+        out = dict(server="wuxian", program=dict(command="w.exe", args=["mcp"]), hosts=[row],
+                   manual={"claude": "claude mcp add --scope user wuxian -- w.exe mcp", "codex": "[codex]"})
+
+        def connect(host, server=None):
+            raise agents.AgentError("claude mcp add 失败：x（原来的 wuxian 条目已删除、没能恢复：请再点一次「接入」，"
+                                    "或在终端里运行下面的命令）")
+        for extra in ((), ("--json",)):
+            err, std = io.StringIO(), io.StringIO()
+            with mock.patch.object(agents, "status", lambda server=None: out), \
+                    mock.patch.object(agents, "connect", connect), \
+                    contextlib.redirect_stderr(err), contextlib.redirect_stdout(std):
+                self.assertEqual(cli.cmd_agents(self.parse("agents", "connect", "claude", *extra)[0]), 1)
+            self.assertIn("claude mcp add --scope user wuxian -- w.exe mcp", err.getvalue(), extra)
+            self.assertNotIn("[codex]", err.getvalue())
+            if extra:
+                json.loads(std.getvalue())                                      # stdout stays JSON
+
     def test_programs_keep_their_own_arguments(self):
         ns, rest = self.parse("serve", "--mode", "player", "--capture", "gdi")
         self.assertEqual((ns.command, rest), ("serve", ["--mode", "player", "--capture", "gdi"]))
