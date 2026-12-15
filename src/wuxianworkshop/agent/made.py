@@ -650,10 +650,13 @@ def _resume(m, entry, back=False):
             if _through_link(src, rel):
                 failed.append(f"{rel} (behind a link in AddOns now)")
                 continue
-            try:
+            part = (src / rel).with_name((src / rel).name + ".wuxian-part")
+            try:                                                  # (whole or not at all: a stop here leaves no half)
                 (src / rel).parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(p, src / rel)
+                shutil.copy2(p, part)
+                os.replace(part, src / rel)
             except OSError as e:
+                _forget(part)
                 failed.append(f"{rel} ({e})")
         failed += [f"{rel} (in neither)" for rel in m.get("copied") or []
                    if not os.path.lexists(src / rel) and rel not in lacking]

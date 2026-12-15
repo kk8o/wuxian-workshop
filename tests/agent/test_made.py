@@ -529,6 +529,23 @@ class Made(unittest.TestCase):
         self.assertEqual(self.tree(folder), whole)
         self.assertFalse(entry.exists())
 
+    def test_a_stop_while_putting_back_leaves_no_half_file(self):
+        """the process stops again while a file is copied back into AddOns: no half of it stands as the file, the next
+        restore puts it back whole"""
+        folder, whole, saved, entry = self.stopped("_unlink", 2)
+
+        def half(a, b, *k, **kw):
+            Path(b).write_bytes(Path(a).read_bytes()[:1])
+            raise KeyboardInterrupt("the process stops here")
+        with self.cross_volume(), mock.patch.object(M.shutil, "copy2", half):
+            with self.assertRaises(KeyboardInterrupt):
+                M.restore(entry.name)
+        with self.cross_volume():
+            res = M.restore(entry.name)
+        self.assertEqual(res["folder"], True)
+        self.assertEqual(self.tree(folder), whole)
+        self.assertFalse(entry.exists())
+
     def test_a_removal_stopped_while_copying_starts_again(self):
         folder, whole, saved, entry = self.stopped("copy2", 3)
         self.assertEqual(self.tree(folder), whole)                               # nothing removed yet
