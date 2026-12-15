@@ -267,7 +267,9 @@ class Polls(Folder):
 
     def test_kinds_of_waits_are_polls(self):
         for wait in ("time.sleep(0.3)", "sleep(QUICK)", "stop.wait(1)", "stop.wait(timeout=QUICK * 2 - 0.1)",
-                     "ext.sleep(0.2)"):
+                     "ext.sleep(0.2)", "q.get(timeout=0.1)", "q.get(True, 0.1)", "lock.acquire(timeout=0.1)",
+                     "lock.acquire(True, QUICK)", "fut.result(0.1)", "fut.result(timeout=0.1)", "t.join(0.1)",
+                     "t.join(timeout=QUICK)"):
             with self.subTest(wait=wait):
                 found = self.polls(f"def run():\n    for i in range(1000):\n        ext.call('mail.state')\n"
                                    f"        {wait}\n")
@@ -287,6 +289,10 @@ class Polls(Folder):
             "over what it reads": "def run(names):\n    for name in names:\n        ext.call('mail.state')\n",
             "a queue says when": "def run(q):\n    while True:\n        item = q.get()\n"
                                  "        ext.call('mail.take', item)\n",
+            "a queue that waits long": "def run(q):\n    while True:\n        item = q.get(timeout=5)\n"
+                                       "        ext.call('mail.take', item)\n",
+            "a default, not a time": "def run(d):\n    while True:\n        n = d.get('n', 0.1)\n"
+                                     "        ext.call('mail.take', n)\n        time.sleep(3)\n",
             "an event with no time": "def run():\n    while True:\n        stop.wait()\n        ext.call('mail.state')\n",
             "an await": "async def run(q):\n    while True:\n        await q.get()\n        ext.call('mail.state')\n",
             "a generator": "def run():\n    while True:\n        yield ext.call('mail.state')\n",

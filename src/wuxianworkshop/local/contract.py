@@ -507,15 +507,25 @@ def lexical(nodes):
 
 def sleep_of(node, src):
     """the seconds a call sleeps or waits, when it is time.sleep(x), sleep(x), <x>.sleep(x) or <event>.wait(x) with x
-    written out; else None"""
+    written out; else None. A wait with a time limit written out counts as that long (at most that long: a round of a
+    loop that waits so is that short when nothing comes): <queue>.get(timeout=x) or .get(<flag>, x),
+    <lock>.acquire(timeout=x) or .acquire(<flag>, x), <future>.result(x), <thread>.join(x), wait_for(aw, x); not
+    dict.get(key, default)"""
     if not isinstance(node, ast.Call):
         return None
     name = node.func.attr if isinstance(node.func, ast.Attribute) else node.func.id if isinstance(node.func, ast.Name) \
         else None
+    method = isinstance(node.func, ast.Attribute)
     if name == "sleep":
         x = arg_of(node, 0, "seconds") or arg_of(node, 0, "secs")
-    elif name == "wait" and isinstance(node.func, ast.Attribute):
+    elif name in ("wait", "result", "join") and method:
         x = arg_of(node, 0, "timeout")
+    elif name in ("get", "acquire") and method:
+        x = arg_of(node, 1, "timeout")
+        if len(node.args) > 1 and not (isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, bool)):
+            return None                                     # dict.get(key, default)
+    elif name == "wait_for":
+        x = arg_of(node, 1, "timeout")
     else:
         return None
     return None if x is None else number(x, src.numbers)
