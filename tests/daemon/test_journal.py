@@ -1,11 +1,12 @@
 """The daemon's log ring (daemon/journal.py) and the RUN result parser (daemon/api.py)."""
 import asyncio
+import json
 import tempfile
 import unittest
 from pathlib import Path
 
 from wuxianworkshop.daemon.api import parse_run
-from wuxianworkshop.daemon.journal import Journal
+from wuxianworkshop.daemon.journal import SHOWN, Journal
 
 
 class ParseRun(unittest.TestCase):
@@ -165,6 +166,25 @@ class JournalRing(unittest.TestCase):
         e = j.add("EVENT", '{"a":"X","t":"x.info","d":{"token":"t0k3n"}}')
         self.assertNotIn("t0k3n", e["text"])
         self.assertEqual(e["data"], {"token": "t0k3n"})            # what the agent listens for stays whole
+
+    def test_a_secret_where_the_line_is_cut(self):
+        """an event's line shows its data cut at SHOWN characters: redacted before the cut, a secret the cut falls in (or
+        one past it) is not in the ring or in debug.log"""
+        secret = "SECRET-abcdefghijklmnopqrstuvwxyz0123456789"
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "debug.log"
+            j = Journal(path, capacity=10)
+            try:
+                for pad in range(200, 320, 7):
+                    data = {"x": "a" * pad, "token": secret, "n": 1}
+                    e = j.add("EVENT", json.dumps({"a": "MyAddon", "t": "auth", "d": data}))
+                    self.assertLessEqual(len(e["text"]), len("auth ") + SHOWN + 1)
+                    self.assertNotIn(secret[:8], e["text"], pad)
+                    self.assertEqual(e["data"], data)
+                text = path.read_text(encoding="utf-8")
+            finally:
+                j.close()
+        self.assertNotIn(secret[:8], text)
 
     def test_entry_fields(self):
         j = Journal(capacity=10, clock=lambda: 5.0)

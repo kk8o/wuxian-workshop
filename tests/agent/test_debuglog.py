@@ -157,6 +157,16 @@ class Redact(unittest.TestCase):
         self.assertEqual(redact("plain text, nothing here"), "plain text, nothing here")
         self.assertIsNone(redact(None))
 
+    def test_a_value_cut_before_its_quote(self):
+        """a text cut short (a log line at its length, a chunk of output) ends in a secret's value: no closing quote, still
+        redacted; a bare key too, its length being unknown"""
+        self.assertEqual(redact('{"x":"a","token":"SECRET-abc…'), '{"x":"a","token":"' + REDACTED)
+        self.assertEqual(redact('out {"password": "hunter\nnext line'), 'out {"password": "' + REDACTED + '\nnext line')
+        self.assertEqual(redact('"{\\"api_key\\":\\"abc123'), '"{\\"api_key\\":\\"' + REDACTED)
+        self.assertEqual(redact('{"key":"abc'), '{"key":"' + REDACTED)
+        for kept in ('{"note":"abc', '{"token":"', '{"tok', '{"x":"a","n":"b', '{"token":"REDA…'):
+            self.assertEqual(redact(kept), kept)
+
 
 if __name__ == "__main__":
     unittest.main()

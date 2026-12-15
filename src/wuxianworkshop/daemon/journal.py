@@ -10,7 +10,8 @@ that sent it; a request also "request" and "wait". Its JSON comes from the game,
 Infinity, no lone surrogates, no nesting deeper than Python takes, numbers in their ranges; an event that is not such
 JSON stays an EVENT entry with its text only.
 A text is kept and written with the values of secret fields (token, password, *_key, ...) as REDACTED
-(agent/debuglog.py redact): the ring is the `logs` tool's and the page's. An event's data is not: it is what the
+(agent/debuglog.py redact; an event's data before it is cut to SHOWN characters): the ring is the `logs` tool's and the
+page's. An event's data is not: it is what the
 agent and the apps listen for.
 add() may be called from any thread; since() is what /api/logs returns.
 """
@@ -69,7 +70,7 @@ def event_fields(text):
     if not isinstance(env, dict) or not isinstance(env.get("t"), str) or not isinstance(env.get("a"), str):
         return None
     data = env.get("d")
-    shown = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+    shown = redact(json.dumps(data, ensure_ascii=False, separators=(",", ":")))    # before the cut, which can fall in a value
     shown = shown if len(shown) <= SHOWN else shown[:SHOWN] + "…"
     dropped = _whole(env.get("x"), 0, 2 ** 31) or 0
     addon, topic = env["a"][:NAME_MAX], env["t"][:NAME_MAX]
