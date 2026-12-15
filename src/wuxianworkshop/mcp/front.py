@@ -13,7 +13,10 @@ program's exe). Once it has changed and stayed so for one more look, and no requ
 does not count) and no request of the worker's waits for the client, the front starts a new worker and waits for it to
 say it is ready (READY on its stderr, after the server is built: a worker whose code does not import or build never
 gets there). The client's requests wait meanwhile (they stay in the pipe). The new worker gets the client's initialize
-(with an id of the front's own; its answer is not passed on) and initialized, and the open listen requests under their
+(with an id of the front's own; its answer is not passed on) and initialized — only a handshake that took: an
+initialize the worker answered with an error is forgotten, and so is any initialize once the client sends a request in
+the 2026-07-28 envelope (a client whose version probe timed out tries initialize, is refused and goes on in 2026-07-28;
+given that initialize again, the new worker would serve the handshake era and refuse every request after it), and the open listen requests under their
 own ids (their acknowledgements are not passed on); then the old worker's stdin is closed and the client hears that
 the tools, resources and prompts changed: on each listen stream that asked for them (2026-07-28), or as notifications
 (the handshake era). A new worker that fails leaves the old one in place: the failure is written to the front's state
@@ -52,6 +55,13 @@ CANCELLED = "notifications/cancelled"
 LEFT = re.compile(r"^wuxian-mcp-(\d+)-[a-z0-9_]+$")   # a front's folder in the temp folder: its pid, mkdtemp's letters
 LEFT_SLACK = 2.0             # seconds a process may seem to have started after its folder was made (two clocks' rounding)
 MODERN = "2026-07-28"        # the protocol versions from this one on carry their envelope on every request
+VERSION_META = "io.modelcontextprotocol/protocolVersion"   # the envelope's key in params._meta: only 2026-07-28 requests have it
+
+
+def modern_envelope(msg):
+    """whether a request carries the 2026-07-28 envelope (its protocol version in params._meta)"""
+    meta = (msg.get("params") or {}).get("_meta") if isinstance(msg.get("params"), dict) else None
+    return isinstance(meta, dict) and VERSION_META in meta
 
 
 def package_root():
@@ -223,6 +233,7 @@ class Front:
         self.listens = {}                            # key(id) -> the listen request (2026-07-28 streams that stay open)
         self.waits = set()                           # key(id): the worker's requests the client has not answered
         self.init = self.inited = None               # the client's initialize request, and its initialized notification
+        self.modern = False                          # the client sent a request in the 2026-07-28 envelope: no handshake to replay
         self.private = {}                            # key(id) -> [Event, answer]: the front's own requests to a worker
         self.acks = set()                            # key(subscription id): acknowledgements not to pass on
         self.n, self.swaps, self.failed = 0, 0, None
@@ -282,6 +293,8 @@ class Front:
                 with self.lock:
                     self.under_way.pop(k, None)
                     self.listens.pop(k, None)        # a listen stream the worker ended
+                    if "error" in msg and self.init is not None and key(self.init.get("id")) == k:
+                        self.init = self.inited = None   # a refused initialize: no handshake took
             elif is_request(msg):
                 with self.lock:
                     self.waits.add(key(msg["id"]))
@@ -347,7 +360,11 @@ class Front:
             if is_request(msg):
                 k = key(msg["id"])
                 if method == "initialize":
-                    self.init = msg
+                    if not self.modern:
+                        self.init = msg
+                elif modern_envelope(msg):           # the session is 2026-07-28: an initialize it tried before is no
+                    self.modern = True               # handshake a new worker should be given
+                    self.init = self.inited = None
                 if method == "subscriptions/listen":
                     self.listens[k] = msg
                 else:
@@ -355,7 +372,8 @@ class Front:
             elif is_answer(msg):
                 self.waits.discard(key(msg["id"]))
             elif method == "notifications/initialized":
-                self.inited = msg
+                if not self.modern:
+                    self.inited = msg
             elif method == CANCELLED:
                 # a cancelled request is answered no more (the MCP package 2.x drops its result), so it is not under
                 # way from here on: left there, one interrupted call would hold every later swap back

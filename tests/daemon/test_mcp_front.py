@@ -38,7 +38,9 @@ FAKE = textwrap.dedent(r'''
         method, i = m.get("method"), m.get("id")
         if i is None or method is None:
             continue
-        if method == "initialize":
+        if method == "initialize" and (m.get("params") or {}).get("refuse"):
+            out({"jsonrpc": "2.0", "id": i, "error": {"code": -32600, "message": "refused"}})
+        elif method == "initialize":
             out({"jsonrpc": "2.0", "id": i, "result": {"capabilities": {}, "worker": os.getpid()}})
             if os.environ.get("FAKE_DIE") and os.path.exists(os.environ["FAKE_DIE"]):
                 os._exit(0)                              # (ready, initialized, and over)
@@ -203,6 +205,34 @@ class Front(FrontCase):
         self.assertEqual(got[0]["params"], init["params"])
         self.out.none(lambda m: m.get("id") == got[0]["id"], 0.3)          # the replayed initialize's answer stays inside
         self.assertEqual(fronts.front_state(dict(dir=str(self.front.dir)))["swaps"], 1)
+
+    def test_a_refused_initialize_is_not_replayed(self):
+        """a 2026-07-28 client whose version probe timed out tries initialize, is refused and goes on in the new
+        envelope (Claude Code, 2026-12-15): the new worker is not given that initialize — given it, it served the
+        handshake era and refused every request after the swap"""
+        self.send({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "refuse": True}})
+        self.assertIn("error", self.out.until(lambda m: m.get("id") == 0)[0])
+        old, worker = self.ask(1)["result"]["worker"], self.front.worker
+        self.changed()
+        self.swapped(worker)
+        new = self.ask(2)["result"]["worker"]
+        self.assertNotEqual(new, old)
+        self.assertNotIn("initialize", [m.get("method") for m in self.received(new)])
+        self.out.none(lambda m: m.get("method", "").endswith("list_changed"), 0.5)   # no handshake: no bare notifications
+
+    def test_a_modern_request_ends_the_handshake(self):
+        """an initialize the worker took, then requests in the 2026-07-28 envelope: the session is 2026-07-28, so the
+        new worker is not given the initialize"""
+        self.send({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}})
+        self.out.until(lambda m: m.get("id") == 0)
+        self.send({"jsonrpc": "2.0", "id": 1, "method": "tools/list",
+                   "params": {"_meta": {fronts.VERSION_META: "2026-07-28"}}})
+        old, worker = self.out.until(lambda m: m.get("id") == 1)[0]["result"]["worker"], self.front.worker
+        self.changed()
+        self.swapped(worker)
+        new = self.ask(2)["result"]["worker"]
+        self.assertNotEqual(new, old)
+        self.assertNotIn("initialize", [m.get("method") for m in self.received(new)])
 
     def test_listen_streams_carried_over(self):
         """2026-07-28: an open listen stream is asked of the new worker under its own id; its second acknowledgement is not
