@@ -488,7 +488,8 @@ class Companion(AgentCommands):
         where): proc.ttf is kept and the writing goes on after them, as the addon does (one that reads elsewhere, an
         older app's process or another account's, says so in its login HELLO: floor 1, so the slots below are written
         again for it). Going on, the pool is taken as MB.POOL when LEGACY_POOL's last slot or one past it holds a packet (a program
-        that heard the addon say so wrote it), else LEGACY_POOL, until the addon's next HELLO says"""
+        that heard the addon say so wrote it), else LEGACY_POOL, until the addon's next HELLO says; going on past the
+        pool's last slot, the mailbox is full at once (the addon may show no HELLO for long)"""
         proc = MB.read_proc(self.addons)
         same = self.standby and proc == stamp
         top = MB.last_written(self.addons) if self.standby and proc is not None else 0
@@ -505,6 +506,8 @@ class Companion(AgentCommands):
             self.note(f"game process {stamp} goes on: writing from mailbox slot {self.slot}" if same else
                       f"game process {stamp} ran {age:.0f} s before this program saw it: proc.ttf kept ({proc}), "
                       f"writing from mailbox slot {self.slot}, after the last process's")
+            if self.slot > self.pool:
+                self._slots_check(self.clock())
             return
         n = MB.reset(self.addons)
         MB.write_proc(self.addons, stamp)
@@ -710,7 +713,8 @@ class Companion(AgentCommands):
     def can_open(self):
         """whether records for the game open a session by themselves: the addon stands by, the window is not minimized
         (nothing drawn: the request would run unseen, its result lost), and the mailbox takes them"""
-        return self.standing_by() and self.slot is not None and not self.full and not self.hidden
+        return (self.standing_by() and self.slot is not None and self.slot <= self.pool and not self.full
+                and not self.hidden)
 
     def takes_requests(self):
         """whether a request reaches the game now: an addon that stands by takes it in a session going on or one it
@@ -772,7 +776,9 @@ class Companion(AgentCommands):
         if slot is None:                            # no slot to write (full, or a file held open)
             self.outbox = [r for r in records[1:] if not self._quiet(r)] + self.outbox
             self.quiet_due = True
-            self._open_failed(now, "the mailbox could not be written")
+            self._open_failed(now, None, self._full_text() if self.full else
+                              f"the request could not be written into mailbox slot {self.slot} (the game may hold the "
+                              f"file open): nothing was sent, try again")
             return False
         self.session, self.opening, self.open_slot, self.stamped = True, now, slot, (slot, now)
         self._began(now)
@@ -947,7 +953,10 @@ class Companion(AgentCommands):
     def _direct(self, records, now):
         """a packet written now, whether frames come or not (standing by: the addon reads its mailbox all the same);
         the slot it went into, or None"""
-        if self.slot is None or self.slot > self.pool:
+        if self.slot is None:
+            return None
+        if self.slot > self.pool:
+            self._slots_check(now)                  # full: said once
             return None
         s = self.sessions.get(self.current)
         sid, ack = (s.sid, s.ack) if s is not None else (0, 0)
@@ -995,7 +1004,9 @@ class Companion(AgentCommands):
                 self._session_over(now, f"no frames for {SESSION_LOST:.0f} s")
             return
         if any(self._request(r) for r in self.outbox):
-            if self.hidden:                         # none opens: what waits fails now (it would run when one does)
+            if self.full:                           # none opens again in this game process: what waits fails now
+                self._open_failed(now, None, self._full_text())
+            elif self.hidden:                       # none opens: what waits fails now (it would run when one does)
                 self._open_failed(now, None, "the game window is minimized: nothing reaches it until the player brings "
                                              "it back")
             else:
@@ -1430,11 +1441,7 @@ class Companion(AgentCommands):
         if not due:
             return
         if self.slot > self.pool:
-            if not self.full:
-                self.full = True
-                self._tell("SLOTS", f"mailbox full: all {self.pool} slots of this game process are used, nothing "
-                                    f"reaches the addon any more; only a full restart of the game (not a /reload) makes "
-                                    f"them usable again")
+            self._slots_check(now, s)               # full: said once
             return
         if s.online_at is not None and (self.last_ping is None or now - self.last_ping >= self.ping_every):
             self.pings = {i: t for i, t in self.pings.items() if now - t < PING_FORGET}
@@ -1520,9 +1527,7 @@ class Companion(AgentCommands):
         if left <= 0:
             if not self.full:
                 self.full = True
-                self._tell("SLOTS", f"mailbox full: all {self.pool} slots of this game process are used, nothing "
-                                    f"reaches the addon any more; only a full restart of the game (not a /reload) makes "
-                                    f"them usable again")
+                self._tell("SLOTS", self._full_text())
             return
         rate = self.slot_rate(now, s)
         hours = left / rate / 3600
@@ -1537,6 +1542,10 @@ class Companion(AgentCommands):
             self._tell("SLOTS", f"mailbox: {left} slots left in this game process (about {hours:.1f} h at "
                                 f"{rate * 60:.1f} packets a minute, the last hour's rate); when they are gone, only a "
                                 f"full restart of the game brings them back (the addon says so in the chat too)")
+
+    def _full_text(self):
+        return (f"mailbox full: all {self.pool} slots of this game process are used, nothing reaches the addon any more; "
+                f"only a full restart of the game (not a /reload) makes them usable again")
 
     def _quiet_ack(self, s, now):
         """whether the session may end idle soon and the addon's own data have been quiet till ACK_BEFORE s before

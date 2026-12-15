@@ -594,11 +594,22 @@ class Meter(unittest.TestCase):
         self.assertEqual(tooltip(s)[1:3], ["已连接", " "])
 
     def test_the_tooltip_says_how_many_and_how_long(self):
+        s = self.s
+        s.comp_running = False                          # (the slots read are the test's from here: the pace counts them)
+        s.lua.execute(b"local ns = ... __read = nil local read = ns.Mailbox.Next "
+                      b"ns.Mailbox.Next = function() return __read or read() end", s.ns)
+        g = s.lua.globals()
+        g[b"__read"] = 1
         self.meter(POOL - 2784)
         self.assertEqual(self.tip(), "2,784 / 16,384 used")             # too early to say how fast they go
         self.s.run(130)
+        g[b"__read"] = 2785
         self.meter(POOL - 2784)
         self.assertRegex(self.tip(), r"^2,784 / 16,384 used · about \d+ min left at the last hour's pace$")
+        g[b"__read"] = 7
+        s.ns[b"Link"][b"SlotsPace"]()                   # (read fewer than before: taken as a new game process)
+        s.run(130)
+        g[b"__read"] = 13
         self.meter(POOL - 6)                                            # a slow pace: hours
         self.assertRegex(self.tip(), r"^6 / 16,384 used · about \d+ h left at the last hour's pace$")
         self.s.slash("lang zh")

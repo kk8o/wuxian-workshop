@@ -19,6 +19,16 @@ local C = S.C
 local K = {}
 ns.Console = K
 
+-- tostring that never raises, for what goes into words (a print's arguments, an error, an agent's values): a secret
+-- value (this client's restricted data: its length, methods and use as a table key raise) is "<secret>", one whose
+-- __tostring raises or gives no string says what it is
+function ns.Text(v)
+	if issecretvalue ~= nil and issecretvalue(v) then return "<secret>" end
+	local ok, s = pcall(tostring, v)
+	if ok and type(s) == "string" and not (issecretvalue ~= nil and issecretvalue(s)) then return s end
+	return ("<%s: tostring failed>"):format(type(v))
+end
+
 local MAX = 300
 local W0, H0, WMIN, HMIN = 560, 320, 420, 200
 local PANE_H = 120
@@ -94,7 +104,7 @@ end
 -- a line: kind ERR, WARN, BLOCKED, OUT, RUN, RELOAD or LINK; detail: the whole text behind [详情]; failed: the agent's
 -- code failed. An error, a warning or a blocked action seen before counts on its line, which moves to the bottom.
 function K.Add(kind, text, detail, failed)
-	text = tostring(text or "")
+	text = ns.Text(text or "")
 	local key = (kind == "ERR" or kind == "WARN" or kind == "BLOCKED") and (kind .. "\0" .. text) or nil
 	local e = key and merged[key]
 	if e then

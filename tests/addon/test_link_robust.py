@@ -5,6 +5,7 @@ asked for at once, a queue nobody acknowledges is capped without stalling the ac
 jobs: values that cannot be put into words, stale and repeated jobs, a reload asked long ago, the session id."""
 import unittest
 
+from tests.addon.test_addon_lua import console_lines
 from tests.support.wowmock import Session, lupa
 from wuxianworkshop.core import frame as F, mailbox
 from wuxianworkshop.transport import link
@@ -202,6 +203,42 @@ class Jobs(unittest.TestCase):
         text = self.result(s, job)
         self.assertRegex(text, rf'^{job} ok =run \(\d+ B, [\d.]+ ms, 4 values\): "<userdata: tostring failed>", '
                                r'"<secret>", "\{\n  \[1\] = <secret>,\n\}", "fine"$')
+
+    # a secret value as this client has it, as far as the mock goes: tostring gives a secret too (here the value itself),
+    # whose length, methods and joining raise
+    SECRET = (b"SECRET = setmetatable({}, { __tostring = function(v) return v end, "
+              b"__len = function() error('secret: length') end, __concat = function() error('secret: joined') end }) "
+              b"function issecretvalue(v) return rawequal(v, SECRET) end")
+
+    def test_a_secret_in_a_print_or_an_error(self):
+        """print() with a secret value among its arguments (UnitHealth in combat): the line still reaches the agent and
+        the debug window, the secret as "<secret>"; an error whose message is one is still reported (through
+        !WuxianWorkshop's capture, and WoWBridge's own handler without it)"""
+        self.secret_in_a_print_or_an_error(early=True)
+        self.got = []
+        self.secret_in_a_print_or_an_error(early=None)
+
+    def secret_in_a_print_or_an_error(self, early):
+        s = self.start(early=early)
+        s.lua.execute(self.SECRET)
+        job = s.comp.code(b'print(SECRET, "hp") return 1', "=run")
+        self.assertTrue(self.result(s, job).startswith(f"{job} ok"))
+        for _ in range(40):
+            if any(k == "OUT" and "<secret> hp" in t for k, t in self.got):
+                break
+            s.run(0.25)
+        self.assertIn("<secret> hp", "\n".join(t for k, t in self.got if k == "OUT"), self.got)
+        s.lua.globals()[b"__error"](s.lua.globals()[b"SECRET"])
+        for _ in range(40):
+            if any(k == "ERR" and t.startswith("<secret>") for k, t in self.got):
+                break
+            s.run(0.25)
+        self.assertTrue(any(k == "ERR" and t.startswith("<secret>") for k, t in self.got), self.got)
+        s.ns[b"Console"][b"Show"](b"all")
+        self.assertTrue(any("<secret> hp" in line for line in console_lines(s)), console_lines(s)[-4:])
+        if early:
+            errors = s.lua.globals()[b"WuxianWorkshopDB"][b"errors"]  # the player's collection has it too
+            self.assertIn("<secret>", [e[b"message"].decode() for e in errors.values()])
 
     def test_old_and_repeated_jobs_do_not_run(self):
         """a job older than 15 minutes by the PC's clock waited in the mailbox (a game restart): not run; one that ran

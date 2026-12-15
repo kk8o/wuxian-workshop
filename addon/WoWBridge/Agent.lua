@@ -41,13 +41,8 @@ local function Secret(v)
 	return issecretvalue ~= nil and issecretvalue(v)
 end
 
--- tostring that never raises: a secret value, or a __tostring that errors, says what it is
-local function Text(v)
-	if Secret(v) then return "<secret>" end
-	local ok, s = pcall(tostring, v)
-	if ok and type(s) == "string" then return s end
-	return ("<%s: tostring failed>"):format(type(v))
-end
+-- tostring that never raises: a secret value, or a __tostring that errors, says what it is (Console.lua)
+local Text = ns.Text
 
 -- a readable dump of a value: tables down to `depth` levels (50 entries each, keys sorted), widgets as <Type name>,
 -- at most `limit` bytes. RUN results use it; agent code can call WoWBridge.Dump(value, depth, limit)

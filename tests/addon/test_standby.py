@@ -210,6 +210,30 @@ class StandBy(unittest.TestCase):
         finally:
             s.close()
 
+    def test_the_players_hide_holds_while_the_app_writes(self):
+        """the player ended the session while an extension emits now and then: the app's next packets (the BYE's ack, a
+        "here"), which end the doorbell's backoff, do not bring the frame back; what waits rings RING_AGAIN s later"""
+        s, comp = self.start()
+        try:
+            self.call(s, comp, "return 1")
+            s.lua.execute(b"local h = WoWBridge.Bind('Ext') "
+                          b"C_Timer.NewTicker(5, function() h:Emit('ext.tick', { t = GetTime() }) end)")
+            s.run(3)
+            s.slash("hide")
+            t0 = s.now()
+            s.run(2)
+            comp.present()                                      # the app writes again
+            states = set()
+            while s.now() - t0 < 55:
+                s.run(0.5)
+                states.add(self.state(s))
+            self.assertEqual(states, {"standby"})
+            while s.now() - t0 < 80 and self.state(s) == "standby":
+                s.run(0.5)
+            self.assertIn(self.state(s), ("hello", "online"))   # then it rings
+        finally:
+            s.close()
+
     def test_the_apps_rest(self):
         s, comp = self.start()
         try:

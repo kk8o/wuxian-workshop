@@ -266,11 +266,17 @@ def covered(win, x, y):
         return False
 
 
+class EmptyRegion(OSError):
+    """grab_client: (x, y) is past the client area's right or bottom edge (a window made smaller), nothing to read"""
+
+
 def grab_client(win, max_w=None, max_h=None, x=0, y=0, reader=None):
     """a part of the window's client area: max_w x max_h from (x, y) of it (all of it from there without them); through
-    a GdiReader's kept objects when one is given"""
+    a GdiReader's kept objects when one is given. EmptyRegion when nothing of the client area is there"""
     w = win.w - x if max_w is None else min(win.w - x, max_w)
     h = win.h - y if max_h is None else min(win.h - y, max_h)
+    if w <= 0 or h <= 0:
+        raise EmptyRegion(f"({x},{y}) is outside the {win.w}x{win.h} client area")
     return (reader.grab if reader is not None else grab)(win.x + x, win.y + y, w, h)
 
 

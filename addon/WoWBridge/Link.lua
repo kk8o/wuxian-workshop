@@ -57,7 +57,10 @@
 --   (0: never; requests and the addon's own data count; the app's heartbeats, acks, prints and errors do not; a 0.9.14 app says a few seconds: a session is
 --   over when what passes is done), nor within a "hold <s>" the app sent (it listens s more seconds for prints and errors,
 --   which do not ring): a BYE control frame ("BYE;why=idle") up for LEAVE_SHOW s, then standing by. So do the player (L.Hide: /wb hide, the key binding: why=hide; /wb off:
---   why=off) and the app's "rest <ms>" (its 收起: why=rest).
+--   why=off) and the app's "rest <ms>" (its 收起: why=rest). After the player's hide the doorbell keeps still RING_AGAIN s
+--   (hiddenUntil: packets from the app do not cut that short, as they do the backoff); the app's requests open sessions
+--   as ever. With every slot of the game process read (the mailbox's phase "full") the doorbell keeps still for good:
+--   nothing from the app can come to answer it (the probe below still says, now and then, where the addon reads).
 -- The app also says "here <ms> <app>" (it runs: at its start and every few minutes) and "bye <ms>" (it quits: no
 -- doorbell until it is back). The addon stands by only after an app said "here" or stamped a packet (db.appNew): an
 -- older app does neither, and the addon shows its HELLO as ever; and entering the world in a new game process with no app
@@ -153,6 +156,7 @@ local appAway                -- the app said "bye" (the panel and the minimap sa
 local lastBusy               -- when something last passed in this session (a request, a message up): idle= counts
 local holdUntil = 0          -- the app listens until then ("hold <s>"): the session does not end idle before
 local ringAfter, ringBackoff = 0, RING_AGAIN      -- the doorbell rings again from then on; the wait after the next giveup
+local hiddenUntil = 0        -- the player ended the session (L.Hide): the doorbell keeps still until then
 local held                   -- the frame is unlocked (L.Hold): a session, that does not end idle
 local heardApp               -- an app that stands by said "here" or stamped a packet since this UI loaded
 local loginCheck             -- when to show the HELLO if no app was heard by then (LOGIN_QUIET)
@@ -160,7 +164,7 @@ local helloLimit             -- seconds this HELLO shows unanswered before stand
 local probeAt, probeWait     -- when the HELLO shows to say where the addon reads, with no packet till then; the next wait
 local kept                   -- who keeps the session, as the last WELCOME of an app that stands by said: { always, by =
                              -- { titles }, n = how many hold it }; nil: not heard since the UI loaded, or the app is gone
-local paceLog = {}           -- { at, left } a minute apart, the oldest the last one an hour old (L.SlotsPace)
+local paceLog = {}           -- { at, read } a minute apart, the oldest the last one an hour old (L.SlotsPace)
 local queue = {}             -- messages not acknowledged yet (see Send)
 local Squeeze                -- a block of a long message into its squeeze (defined with Shape)
 local Pouring                -- the next segments of the pours into the queue (defined with L.Pour)
@@ -726,17 +730,20 @@ end
 -- runs every 0.5 s
 function L.Tick()
 	local now = GetTime()
+	local full = Mailbox.Phase() == "full"   -- every slot read: no packet can come, the doorbell is not answered
 	if state == "online" and lastPacket and now - lastPacket > P.offline then
 		state, helloSince = "hello", now
 		ns.Console.Add("LINK", #queue > 0 and ns.L.OFFLINE:format(#queue) or ns.L.CON_LINK_DOWN)
-	elseif state == "hello" and db.appNew and now - math.max(helloSince or 0, lastPacket or 0) > (helloLimit or HELLO_GIVEUP) then
+	elseif state == "hello" and db.appNew and now - math.max(helloSince or 0, lastPacket or 0)
+			> (full and math.min(helloLimit or HELLO_GIVEUP, LOGIN_SHOW) or helloLimit or HELLO_GIVEUP) then
 		StandBy()                            -- nobody answers: stand by rather than show HELLO; ring again later
 		ringAfter, ringBackoff = now + ringBackoff, math.min(ringBackoff * 2, RING_MAX)
 	elseif state == "online" and db.appNew and P.idle > 0 and Quiet(now) then
 		Leave("standby", "idle")
-	elseif state == "standby" and db.appNew and not appAway and now >= ringAfter
-			and (held or (Wanted() and (heardApp or not loginCheck))) then
-		Open(false)                          -- the doorbell (after a login, not before LOGIN_QUIET unless an app was heard)
+	elseif state == "standby" and db.appNew and not appAway and not full and now >= ringAfter
+			and (held or (now >= hiddenUntil and Wanted() and (heardApp or not loginCheck))) then
+		Open(false)                          -- the doorbell (after a login, not before LOGIN_QUIET unless an app was heard;
+		                                     -- not after the player's hide, nor with every slot read: nobody can answer)
 	elseif state == "standby" and db.appNew and not appAway and not loginCheck and probeAt and now >= probeAt then
 		probeWait = math.min(probeWait * 2, PROBE_MAX)
 		probeAt = now + probeWait
@@ -1020,7 +1027,8 @@ function L.CanStandBy() return db ~= nil and db.appNew == true end
 function L.Hide()
 	if not (db and db.appNew) or not (state == "hello" or state == "online") then return false end
 	Leave("standby", "hide")
-	ringAfter = GetTime() + RING_AGAIN       -- what still waits rings later, not at once
+	hiddenUntil = GetTime() + RING_AGAIN     -- what still waits rings later, not at once (the app's next packet, which
+	                                         -- ends the doorbell's backoff, does not end this)
 	return true
 end
 
@@ -1062,18 +1070,22 @@ end
 
 -- the hours the app messages left last at the pace they went in the last hour (since the link started, when that is
 -- less), and the seconds that pace is over; nil while it says nothing: less than PACE_AFTER s, or fewer than PACE_SLOTS
--- gone. Since the link started was the pace before 0.10.3: a busy first hour said "a few hours left" all day after
+-- gone, or proc.ttf not read yet (the slots are the last process's then). Since the link started was the pace before
+-- 0.10.3: a busy first hour said "a few hours left" all day after. The pace counts the slots read, not the slots left:
+-- those also drop when fewer are usable (an older app's WELCOME: 4,096 of 16,384), and that is no slot used
 local PACE_AFTER, PACE_SLOTS = 120, 3
 local PACE_SPAN, PACE_EVERY = 3600, 60
 
 function L.SlotsPace()
-	local now, left = GetTime(), L.SlotsLeft()
-	if paceLog[1] and left > paceLog[1].left then paceLog = {} end   -- a new game process: every slot unread again
+	local phase = Mailbox.Phase()
+	if phase ~= "poll" and phase ~= "full" then return nil end
+	local now, read, left = GetTime(), Mailbox.Next(), L.SlotsLeft()
+	if paceLog[1] and read < paceLog[1].read then paceLog = {} end   -- a new game process: from slot 1 again
 	if not paceLog[1] or now - paceLog[#paceLog].at >= PACE_EVERY then
-		paceLog[#paceLog + 1] = { at = now, left = left }
+		paceLog[#paceLog + 1] = { at = now, read = read }
 	end
 	while paceLog[3] and now - paceLog[2].at >= PACE_SPAN do table.remove(paceLog, 1) end
-	local seconds, gone = now - paceLog[1].at, paceLog[1].left - left
+	local seconds, gone = now - paceLog[1].at, read - paceLog[1].read
 	if left <= 0 or seconds < PACE_AFTER or gone < PACE_SLOTS then return nil end
 	return left / (gone / seconds) / 3600, seconds
 end
@@ -1143,8 +1155,7 @@ function L.Start(savedDb, print, on, initial)
 		state, helloSince = "hello", GetTime()
 	end
 	probeAt, probeWait = GetTime() + PROBE_AFTER, PROBE_AFTER
-	Mailbox.Start(db, OnPacket)
-	L.SlotsPace()                        -- (its first sample)
+	Mailbox.Start(db, OnPacket)          -- (the pace's first sample once proc.ttf is read: L.SlotsPace)
 	tickers = { C_Timer.NewTicker(math.min(mailEvery, 0.05), MailTick), C_Timer.NewTicker(0.05, L.Step),
 		C_Timer.NewTicker(0.5, L.Tick) }
 	ns.Debug.Start()                     -- what came before the link started
