@@ -380,6 +380,74 @@ class Made(unittest.TestCase):
         self.assertEqual(M.settle(True), [])
         self.assertTrue((entry / "wtf").is_dir())                            # the kept files stay with it
 
+    def settle_logged(self):
+        """what the daemon's settle_made writes in its log, as lines"""
+        import types
+        from wuxianworkshop.daemon.service import Service
+        lines = []
+        journal = types.SimpleNamespace(add=lambda kind, text: lines.append(text))
+        Service.settle_made(types.SimpleNamespace(closed=False, game_runs=lambda: True, journal=journal))
+        return lines
+
+    def test_the_log_says_what_stayed(self):
+        """settle_made's line: a file changed since it was put back stays, and the line says so (not "removed"); an
+        older record (no left_stamps) keeps its files and does not call them changed"""
+        folder, whole = self.addon_of_five("Edited")
+        row = M.remove(self.addons, "Edited", False, "toc")
+        entry = Path(row["path"])
+        copy = entry / "addon" / "Edited"
+        with self.cross_volume():
+            with self.held(copy / "b.lua", seen=False), self.held(copy / "c.lua", seen=False):
+                M.restore(row["id"])
+            os.utime(copy / "b.lua", ns=(0, 10 ** 18))
+            [line] = self.settle_logged()
+        self.assertIn("b.lua", line)
+        self.assertIn("changed since it was put back", line)
+        self.assertIn("1 file(s) in use then are removed", line)
+        self.assertEqual(self.tree(copy), {"b.lua": whole["b.lua"]})
+        # an older record: left_in_entry without left_stamps
+        folder, whole = self.addon_of_five("Older")
+        row = M.remove(self.addons, "Older", False, "toc")
+        entry = Path(row["path"])
+        copy = entry / "addon" / "Older"
+        with self.cross_volume():
+            with self.held(copy / "c.lua", seen=False):
+                M.restore(row["id"])
+            m = json.loads((entry / "manifest.json").read_text(encoding="utf-8"))
+            del m["left_stamps"]
+            (entry / "manifest.json").write_text(json.dumps(m), encoding="utf-8")
+            [line] = self.settle_logged()
+        m = json.loads((entry / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(self.tree(copy), {"c.lua": whole["c.lua"]})             # kept: not known as it was
+        self.assertNotIn("changed_in_entry", m)
+        self.assertFalse(any("changed" in p for p in m.get("problems", [])), m.get("problems"))
+        self.assertIn("c.lua", line)
+        self.assertNotIn("removed from", line)
+        self.assertFalse(M.waiting())
+
+    def test_a_write_between_the_check_and_the_stamps_is_kept(self):
+        """a file in use that the copy's check found as it was copied, written by its holder before restore noted how
+        it was: it counts as changed (kept), not as the copy put back (which settle would remove)"""
+        folder, whole = self.addon_of_five("Racy")
+        row = M.remove(self.addons, "Racy", False, "toc")
+        entry = Path(row["path"])
+        copy = entry / "addon" / "Racy"
+        real, done = M._drop_dirs, []
+
+        def drop_dirs(p):                                                     # (in _move, after each file's check)
+            if Path(p) == copy and not done:
+                done.append(1)
+                with open(copy / "b.lua", "wb") as f:
+                    f.write(b"b = 2 -- the holder's newer text\n")
+            return real(p)
+        with self.cross_volume(), mock.patch.object(M, "_drop_dirs", drop_dirs):
+            with self.held(copy / "b.lua", seen=False):
+                res = M.restore(row["id"])
+        self.assertEqual((res["left"], res["changed"]), ([], ["b.lua"]))
+        M.settle(True)
+        self.assertEqual((copy / "b.lua").read_bytes(), b"b = 2 -- the holder's newer text\n")
+        self.assertEqual(self.tree(folder), whole)
+
     @unittest.skipUnless(os.name == "nt", "a file held open blocks its removal on Windows")
     def test_across_volumes_a_saved_variables_file_in_use_stays_whole(self):
         self.addon("SvBusy")

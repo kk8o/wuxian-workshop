@@ -2241,10 +2241,18 @@ class Service:
             return
         for row in done:
             if row.get("restored"):
-                self.journal.add("INFO", f"addon {row['addon']} put back: " + (
-                    f"{len(row['left'])} file(s) still in use stay in {row['path']}" if row["left"] else
-                    f"the files in use are removed from {row['path']}" if row["path"] else
-                    "what it left in removed\\ is removed"))
+                where = row["path"] or "removed\\"
+                said = [f"{len(row['removed'])} file(s) in use then are removed from {where}"] if row.get("removed") \
+                    else []
+                said += [f"{len(row['now_changed'])} file(s) changed since it was put back stay in {where}: "
+                         f"{', '.join(row['now_changed'][:10])}"] if row.get("now_changed") else []
+                said += [f"{len(row['unknown'])} file(s) stay in {where} (not known to be as they were put back): "
+                         f"{', '.join(row['unknown'][:10])}"] if row.get("unknown") else []
+                said += [f"{len(row['left'])} file(s) still in use stay in {where}"] if row["left"] else []
+                if not said:
+                    said = [f"the emptied record {where} is removed" if not row["path"] else
+                            f"the emptied record {where} stays (a program has its current folder in it)"]
+                self.journal.add("INFO", f"addon {row['addon']} put back: " + "; ".join(said))
                 continue
             self.journal.add("INFO", f"removed addon {row['addon']}: folder {row['folder']}, SavedVariables "
                                      f"{row['saved']} ({row['files']} files) in {row['path']}")

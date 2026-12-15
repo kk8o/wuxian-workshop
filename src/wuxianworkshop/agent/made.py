@@ -35,8 +35,9 @@ them when the caller says it has stopped (the daemon asks every SETTLE_EVERY sec
 restore() puts the folder and the files back; a file the game made again meanwhile stays where it is and ours stays
 in the entry (kept). A folder of the addon's name in AddOns that holds only empty folders (what a removal left) is
 removed first; one with anything else in it is named and stays. Put back across volumes, a file of the entry's copy
-that another program holds open stays in the entry ("left_in_entry", with its size and time then: "left_stamps") and
-settle() removes it once it can, only as it was then (one changed since stays, said in "problems"), the entry too once
+that another program holds open stays in the entry ("left_in_entry", with its size and time as it was copied:
+"left_stamps"; one already changed by then counts as changed) and settle() removes it once it can, only as it was then
+(one changed since stays, said in "problems"; one of an older record without left_stamps stays as well), the entry too once
 nothing else is in it ("entry_left" while a program has its current folder in the emptied entry); a file written into
 the copy while it was put back stays ("changed_in_entry").
 """
@@ -227,11 +228,11 @@ class Partly(OSError):
     """a folder moved across volumes whose source could not all be removed: the destination holds the whole copy,
     `left` the files still at the source that could not be removed (in use), `changed` those written or changed
     while it was copied, not removed (paths relative to it, posix); `stuck` the error of the emptied folder that
-    stayed (None when it went or files stayed)"""
+    stayed (None when it went or files stayed); `stamps` {path: _stamp} of the files in `left` as they were copied"""
 
-    def __init__(self, message, left, changed=(), stuck=None):
+    def __init__(self, message, left, changed=(), stuck=None, stamps=None):
         super().__init__(message)
-        self.left, self.changed, self.stuck = left, list(changed), stuck
+        self.left, self.changed, self.stuck, self.stamps = left, list(changed), stuck, dict(stamps or {})
 
 
 class Linked(PermissionError):
@@ -482,7 +483,8 @@ def _move(src, dst, phase=None):
         said = [f"{len(left)} file(s) in use stay in {src}: {', '.join(left[:10])} ({first})"] if left else []
         said += [f"{len(changed)} file(s) written while it was copied stay in {src}: {', '.join(changed[:10])}"
                  ] if changed else []
-        raise Partly(f"{src.name} is copied whole to {dst}, but {'; '.join(said)}", left, changed)
+        raise Partly(f"{src.name} is copied whole to {dst}, but {'; '.join(said)}", left, changed,
+                     stamps={rel: before.get(rel) for rel in left})
     if stuck is not None:
         raise Partly(f"{src.name} is copied whole to {dst} and its files are removed, but the folder {src} stays: "
                      f"{_stuck_why(stuck)}", [], stuck=stuck)
@@ -829,10 +831,11 @@ def settle(game_runs):
     with _lock:
         for entry, m in _put_back():
             before = (m.get("left_in_entry"), m.get("entry_left"))
-            gone = _tidy(m, entry)
+            gone, did = _tidy(m, entry)
             if gone or (m.get("left_in_entry"), m.get("entry_left")) != before:
                 done.append(dict(_row(m, None if gone else entry), restored=True,
-                                 left=list(m.get("left_in_entry") or []), changed=list(m.get("changed_in_entry") or [])))
+                                 left=list(m.get("left_in_entry") or []), changed=list(m.get("changed_in_entry") or []),
+                                 **did))
         for entry, m in entries():
             before = (m["folder"], m["saved"], m.get("left"), m.get("left_folder"), m.get("moving"))
             if m["folder"] == "waiting":
@@ -913,7 +916,7 @@ def restore(eid):
             if m.get("left"):
                 raise MadeError(f"{', '.join(m['left'][:10])} of {m['addon']} in {addons} still in use by another program: "
                                 "close it, then put the addon back", 409, "in_use")
-        left, changed = [], []
+        left, changed, stamps = [], [], {}
         if m["folder"] == "moved":
             _clear_same_name(m, entry, addons)
             if not addons.is_dir():
@@ -921,7 +924,7 @@ def restore(eid):
             try:
                 _move(entry / "addon" / m["addon"], back)
             except Partly as e:                       # back whole; the rest of the entry's copy stays in it
-                left, changed = e.left, e.changed
+                left, changed, stamps = e.left, e.changed, e.stamps
             except OSError as e:
                 raise MadeError(f"{m['addon']} could not be put back: {e}", 409, "in_use") from None
         folder_back = m["folder"] == "moved" or whole
@@ -944,9 +947,13 @@ def restore(eid):
                  saved="restored", kept=kept)
         m.pop("left", None)
         copy = entry / "addon" / m["addon"]
-        if left:                                      # removed by settle() once they can be, as they are now
+        if left:                                      # removed by settle() once they can be, as they were copied:
+            later = [rel for rel in left if _stamp(copy / rel) != stamps.get(rel)]   # one written since is changed
+            left = [rel for rel in left if rel not in later]
+            changed = sorted(set(changed) | set(later))
+        if left:
             m["left_in_entry"] = left
-            m["left_stamps"] = {rel: list(_stamp(copy / rel) or ()) for rel in left}
+            m["left_stamps"] = {rel: list(stamps[rel]) for rel in left}
         if changed:
             m["changed_in_entry"] = changed
         gone = _close_entry(m, entry)
@@ -977,30 +984,39 @@ def _close_entry(m, entry):
 def _tidy(m, entry):
     """(an addon put back across volumes) the files of the entry's copy that were in use then (left_in_entry) removed
     now when they can be: only one as it was then (left_stamps; one changed since stays, in changed_in_entry and
-    problems; one behind a link stays); then the entry when nothing else is in it (_close_entry). Whether it went"""
+    problems; one behind a link stays; one of an older record, which kept no left_stamps, stays); then the entry when
+    nothing else is in it (_close_entry). (Whether it went, {removed, now_changed, unknown: [rel]}: what this round did)"""
     copy = entry / "addon" / m["addon"]
-    stamps = m.get("left_stamps") or {}
-    still = []
+    stamps = m.get("left_stamps")
+    still, did = [], dict(removed=[], now_changed=[], unknown=[])
     for rel in m.get("left_in_entry") or []:
         p = copy / rel
         if _through_link(copy, rel):
             m.setdefault("problems", []).append(f"{rel}: behind a link in the removal record now, left there")
+            did["unknown"].append(rel)
             continue
         if not p.is_file():
             continue                                  # removed by hand meanwhile
+        if stamps is None:                            # (a record of an older version: how it was is not known)
+            m.setdefault("problems", []).append(f"{rel}: an older removal record keeps no note of how it was put "
+                                                f"back, so it is left there")
+            did["unknown"].append(rel)
+            continue
         if list(_stamp(p) or ()) != stamps.get(rel):
             m.setdefault("problems", []).append(f"{rel}: changed in the removal record since it was put back, left there")
             m["changed_in_entry"] = sorted(set(m.get("changed_in_entry") or []) | {rel})
+            did["now_changed"].append(rel)
             continue
         try:
             _unlink(p)
+            did["removed"].append(rel)
         except FileNotFoundError:
             pass
         except OSError:
             still.append(rel)
     if still:
         m["left_in_entry"] = still
-        m["left_stamps"] = {rel: stamps.get(rel) for rel in still}
+        m["left_stamps"] = {rel: (stamps or {}).get(rel) for rel in still}
     else:
         m.pop("left_in_entry", None)
         m.pop("left_stamps", None)
@@ -1008,5 +1024,5 @@ def _tidy(m, entry):
             _drop_dirs(entry / "addon")               # (one a program is in: entry_left, below)
     if still:
         _write(entry, m)
-        return False
-    return _close_entry(m, entry)
+        return False, did
+    return _close_entry(m, entry), did

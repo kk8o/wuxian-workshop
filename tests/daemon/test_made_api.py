@@ -147,7 +147,7 @@ class MadeApi(unittest.TestCase):
                 for p in Path(src).iterdir():
                     if p.name != keep:
                         p.unlink()
-                raise M.Partly(f"{keep} in use", [keep])
+                raise M.Partly(f"{keep} in use", [keep], stamps={keep: M._stamp(Path(src) / keep)})   # (as copied)
             return move
 
         with mock.patch.object(self.service, "game_runs", return_value=False), \
@@ -170,7 +170,7 @@ class MadeApi(unittest.TestCase):
         self.service.settle_made()                                     # let go: removed from the entry, the entry too
         self.assertFalse(Path(back["path"]).exists())
         logs = [e["text"] for e in request(self.handle, "GET", "/api/logs?limit=1000")["entries"]]
-        self.assertTrue(any("addon HeldOpen put back: what it left in removed" in t for t in logs))
+        self.assertTrue(any("addon HeldOpen put back: 1 file(s) in use then are removed" in t for t in logs))
         plain = self.addon("NothingHeld")
         with mock.patch.object(self.service, "game_runs", return_value=False):
             row = self.post({"action": "remove", "addon": "NothingHeld"})
