@@ -56,6 +56,7 @@ WINNER_EVERY = 0.25                              # seconds between looks at it
 CRASH_DAYS = 30                                  # days WebView2's crash dumps (Crashpad) are kept in its user data
 WINDOW_NAME = r"Local\WuxianWorkshopWindow"      # + the port: this program's window on a daemon that has none
 ERROR_ALREADY_EXISTS = 183
+ERROR_ACCESS_DENIED = 5
 log = logging.getLogger(__name__)
 
 ERROR_HTML = """<!doctype html><html lang="%s"><head><meta charset="utf-8"><meta name="color-scheme" content="light dark">
@@ -173,8 +174,15 @@ class WindowSignal:
         self.stop = k32.CreateEventW(None, 1, 0, None)                 # close() wakes the listener with it
 
     def take(self):
-        """True when this process has the window now; False when another one has it, or is opening it"""
+        """True when this process has the window now; False when another one has it, or is opening it. A mutex this
+        process may not open (made by a start run as administrator, this one not, or the other way round: no handle,
+        ERROR_ACCESS_DENIED) is another window too, as daemon/instance.py has it; its show event is not ours to set
+        either, so that window is not brought up (said in the log)"""
         h = self.k32.CreateMutexW(None, 0, self.name)
+        if not h and ctypes.get_last_error() == ERROR_ACCESS_DENIED:
+            log.warning("another start of this program, run as administrator or not as this one is, has the window: "
+                        "none is opened here, and that one cannot be brought up from here")
+            return False
         if h and ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
             self.k32.CloseHandle(h)
             return False

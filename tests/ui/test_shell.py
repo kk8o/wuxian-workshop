@@ -508,6 +508,27 @@ class OneAttachedWindow(unittest.TestCase):
             self.assertEqual(self.start(), 7)
         self.assertEqual((later, run.call_count), ([0], 1))
 
+    def test_a_window_mutex_it_may_not_open_is_another_window(self):
+        """the window's mutex made by a start run as administrator (this one not, or the other way round): CreateMutexW
+        gives no handle and ERROR_ACCESS_DENIED; that window is there, so this start opens none (as instance.py)"""
+        import subprocess
+        from tests.daemon.test_instance import HOLDER
+        name = rf"Local\WuxianWorkshopWindowDenied{os.getpid()}"
+        child = subprocess.Popen([sys.executable, "-I", "-c", HOLDER, name], stdin=subprocess.PIPE,
+                                 stdout=subprocess.PIPE, text=True)
+        try:
+            self.assertEqual(child.stdout.readline().strip(), "held")
+            signal = shell.WindowSignal(name)
+            try:
+                self.assertFalse(signal.take())
+                self.assertIsNone(signal.mutex)
+            finally:
+                signal.close()
+        finally:
+            child.stdin.close()
+            child.wait(10)
+            child.stdout.close()
+
     def test_on_a_daemon_without_a_window(self):
         """the whole way: POST /api/show answers shown=false, the first start attaches, the second shows its window"""
         start_daemon(self, window=False)
