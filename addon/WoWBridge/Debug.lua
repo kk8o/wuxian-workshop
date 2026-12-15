@@ -81,7 +81,7 @@ end
 -- an error, with the stack the one capture took (nil when nobody wanted it)
 local function OnError(msg, stack)
 	D.stats.errors = D.stats.errors + 1
-	msg = tostring(msg)
+	msg = ns.Text(msg)
 	local text = "ERR " .. msg
 	ns.Console.Add("ERR", msg, stack)
 	if not Enabled() then return end
@@ -120,9 +120,11 @@ function ns.Try(fn, ...)
 	return xpcall(function() return fn(unpack(args, 1, n)) end, Report)
 end
 
+-- a print's arguments as the chat shows them, a secret value as "<secret>" (as it is, the line could not be measured
+-- or cut, and went nowhere: an agent's code prints to the agent alone)
 local function OnPrint(...)
 	local parts = {}
-	for i = 1, select("#", ...) do parts[i] = tostring((select(i, ...))) end
+	for i = 1, select("#", ...) do parts[i] = ns.Text((select(i, ...))) end
 	local line = table.concat(parts, " "):sub(1, OUT_MAX)
 	ns.Console.Add("OUT", line)
 	if not Enabled() then return end
@@ -136,7 +138,7 @@ local function OnDebugEvent(_, event, ...)
 	local stats = D.stats
 	if event == "LUA_WARNING" then stats.warnings = stats.warnings + 1 else stats.blocked = stats.blocked + 1 end
 	local args = {}
-	for i = 1, select("#", ...) do args[i] = tostring((select(i, ...))) end
+	for i = 1, select("#", ...) do args[i] = ns.Text((select(i, ...))) end
 	if event == "LUA_WARNING" then
 		ns.Console.Add("WARN", table.concat(args, " "))
 	else
@@ -187,7 +189,7 @@ if not ns.debugHooked then
 		if seterrorhandler and geterrorhandler then
 			local previous = geterrorhandler()
 			seterrorhandler(function(msg, ...)
-				local text = tostring(msg)
+				local text = ns.Text(msg)
 				local ok, need = pcall(ns.Debug.hear.needs, text)
 				local stack
 				if need or not ok then stack = Trim(debugstack and debugstack(2) or "") end   -- (here: see Trim)

@@ -75,9 +75,18 @@ local function Print(msg)
 	DEFAULT_CHAT_FRAME:AddMessage(MARK .. "|cffd8a85a" .. W("NAME") .. "|r " .. tostring(msg):gsub("|", "||"))
 end
 
+-- tostring that never raises: a secret value (this client's restricted data: its length, methods and use as a table key
+-- raise) is "<secret>", one whose __tostring raises or gives no string says what it is
+local function Text(v)
+	if issecretvalue ~= nil and issecretvalue(v) then return "<secret>" end
+	local ok, s = pcall(tostring, v)
+	if ok and type(s) == "string" and not (issecretvalue ~= nil and issecretvalue(s)) then return s end
+	return ("<%s: tostring failed>"):format(type(v))
+end
+
 local function Joined(...)
 	local parts = {}
-	for i = 1, select("#", ...) do parts[i] = tostring((select(i, ...))) end
+	for i = 1, select("#", ...) do parts[i] = Text((select(i, ...))) end
 	return table.concat(parts, " ")
 end
 
@@ -277,7 +286,7 @@ end
 if seterrorhandler and geterrorhandler then
 	local previous = geterrorhandler()
 	seterrorhandler(function(msg, ...)
-		local text = tostring(msg)
+		local text = Text(msg)
 		local ok, need = pcall(NeedsStack, text)
 		need = need or not ok
 		for _, l in pairs(listeners) do
@@ -316,7 +325,7 @@ events:SetScript("OnEvent", function(_, event, ...)
 		pcall(Collect, "WARN", text, "")
 	else
 		local addon, func = ...
-		pcall(Collect, "BLOCKED", ("%s %s %s"):format(event, tostring(addon), tostring(func)), "", tostring(addon))
+		pcall(Collect, "BLOCKED", ("%s %s %s"):format(event, Text(addon), Text(func)), "", Text(addon))
 	end
 	if event ~= "ADDON_LOADED" then
 		for _, l in pairs(listeners) do
