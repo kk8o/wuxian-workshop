@@ -168,6 +168,123 @@ class History(unittest.TestCase):
         self.write("Core.lua", "v = 9\n")
         self.assertEqual(self.save()["id"], 6)
 
+    def test_restore_with_keep_versions_kept_never_drops_its_target(self):
+        """KEEP versions there: the "restore" version a restore keeps first prunes one, never the one it goes back to"""
+        with mock.patch.object(H, "KEEP", 3):
+            self.save("new")
+            self.write("Old.lua", "only in #2\n")
+            self.write("Core.lua", "unique to #2\n")
+            self.assertEqual(self.save("load")["id"], 2)
+            (self.folder / "Old.lua").unlink()
+            self.write("Core.lua", "v = 3\n")
+            self.write("Extra.lua", "x = 3\n")
+            self.save("save")
+            self.write("Core.lua", "edited, not loaded yet\n")
+            res = H.restore(self.addons, "Foo", 2)
+            ids = [v["id"] for v in reversed(H.versions(self.addons, "Foo")["versions"])]
+        self.assertEqual((res["restored"], res["saved"]), (2, 4))
+        self.assertEqual(ids, [1, 2, 4])                     # #3, the oldest automatic one beside the target, went
+        self.assertEqual(sorted(p.name for p in self.folder.iterdir()), ["Core.lua", "Foo.toc", "Old.lua"])
+        self.assertEqual((self.folder / "Core.lua").read_text(), "unique to #2\n")
+        self.assertEqual((self.folder / "Old.lua").read_text(), "only in #2\n")
+        self.assertTrue(H.versions(self.addons, "Foo")["now"]["same"] is False)   # the latest is #4, the files before
+        self.assertEqual(H.diff(self.addons, "Foo", 2)["files"], [])
+        H.restore(self.addons, "Foo", 4)                     # and #4 still undoes it
+        self.assertEqual((self.folder / "Core.lua").read_text(), "edited, not loaded yet\n")
+
+    def test_a_restore_that_cannot_finish_puts_the_files_back(self):
+        self.save()
+        self.write("Core.lua", "edited\n")
+        self.write("Extra.lua", "extra\n")
+        self.write("Old.lua", "old\n")
+        self.save()                                          # #2
+        H.restore(self.addons, "Foo", 1)
+        before = {p.name: p.read_bytes() for p in self.folder.iterdir()}
+        real = H._write_file
+
+        def write(dest, data):
+            if dest.name == "Old.lua":                       # in use
+                raise PermissionError(13, "in use", str(dest))
+            return real(dest, data)
+        with mock.patch.object(H, "_write_file", write):
+            with self.assertRaises(H.Stopped) as cm:
+                H.restore(self.addons, "Foo", 2)             # Core.lua and Extra.lua written, then Old.lua cannot be
+        self.assertEqual(cm.exception.code, "restore_stopped")
+        self.assertIn("Old.lua", str(cm.exception))
+        self.assertIn("as they were before it", str(cm.exception))
+        self.assertEqual({p.name: p.read_bytes() for p in self.folder.iterdir()}, before)
+
+    def test_a_restore_that_cannot_finish_nor_go_back_says_so(self):
+        self.write("Extra.lua", "extra\n")
+        self.write("Core.lua", "v1\n")
+        self.save()
+        (self.folder / "Extra.lua").unlink()
+        self.write("Core.lua", "v2\n")
+        self.write("Old.lua", "old\n")
+        self.save()                                          # #2
+        H.restore(self.addons, "Foo", 1)                     # Old.lua gone, Extra.lua back, Core.lua v1
+        real = H._write_file
+        calls = []
+
+        def stubborn(dest, data):
+            calls.append(dest.name)
+            if dest.name == "Old.lua" or (dest.name == "Extra.lua" and "Old.lua" in calls):
+                raise PermissionError(13, "in use", str(dest))
+            return real(dest, data)
+        with mock.patch.object(H, "_write_file", stubborn):
+            with self.assertRaises(H.Stopped) as cm:
+                H.restore(self.addons, "Foo", 2)             # Extra.lua removed, Core.lua written, Old.lua fails
+        self.assertIn("could not be put back", str(cm.exception))
+        self.assertIn("Extra.lua", str(cm.exception))
+        self.assertIn("restore #3", str(cm.exception))
+        self.assertEqual((self.folder / "Core.lua").read_text(), "v1\n")   # put back
+        H.restore(self.addons, "Foo", 3)
+        self.assertEqual((self.folder / "Extra.lua").read_text(), "extra\n")
+
+    @unittest.skipUnless(os.name == "nt", "a file held open blocks its replacement on Windows")
+    def test_a_file_held_open_stops_the_restore_with_nothing_changed(self):
+        self.save()
+        self.write("Core.lua", "edited\n")
+        self.write("Extra.lua", "extra\n")
+        before = {p.name: p.read_bytes() for p in self.folder.iterdir()}
+        with open(self.folder / "Core.lua", "rb"):         # an editor holding it (no FILE_SHARE_DELETE)
+            with self.assertRaises(H.Stopped) as cm:
+                H.restore(self.addons, "Foo", 1)             # Extra.lua removed first, then Core.lua cannot be replaced
+        self.assertIn("Core.lua", str(cm.exception))
+        self.assertEqual({p.name: p.read_bytes() for p in self.folder.iterdir()}, before)
+        self.assertEqual(H.restore(self.addons, "Foo", 1)["written"], ["Core.lua"])
+
+    def test_a_damaged_content_stops_a_restore_before_anything_is_touched(self):
+        self.save()
+        self.write("Core.lua", "edited\n")
+        home = Path(os.environ["WUXIAN_HOME"]) / "history" / "Foo"
+        for obj in (home / "objects").rglob("*"):
+            if obj.is_file():
+                obj.write_bytes(b"not zlib")
+        with self.assertRaises(H.HistoryError):
+            H.restore(self.addons, "Foo", 1)
+        self.assertEqual((self.folder / "Core.lua").read_text(), "edited\n")
+        self.assertEqual(len(H.versions(self.addons, "Foo")["versions"]), 1)   # no "restore" version either
+
+    def test_pruning_keeps_the_contents_of_a_version_file_it_could_not_remove(self):
+        real = Path.unlink
+
+        def unlink(path, *a, **k):
+            if path.name == "000002.json":
+                raise PermissionError(13, "in use", str(path))
+            return real(path, *a, **k)
+        with mock.patch.object(H, "KEEP", 2):
+            self.save("manual")
+            self.write("Core.lua", "only #2\n")
+            self.save("load")
+            self.write("Core.lua", "v3\n")
+            with mock.patch.object(Path, "unlink", unlink):
+                self.save("load")                            # #2 goes from the index, its file stays
+            ids = [v["id"] for v in reversed(H.versions(self.addons, "Foo")["versions"])]
+        self.assertEqual(ids, [1, 2, 3])                     # the index is made again from the files
+        H.restore(self.addons, "Foo", 2)
+        self.assertEqual((self.folder / "Core.lua").read_text(), "only #2\n")
+
     def test_names_summary_and_forget(self):
         for bad in ("", "../x", "a/b", ".hidden", "WoWBridge", "!WuxianWorkshop", None):
             with self.assertRaises(H.HistoryError):

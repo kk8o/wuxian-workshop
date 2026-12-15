@@ -17,9 +17,11 @@ of the latest one; a file whose size and time stamp are the latest version's is 
 A version holds the files of the addon's folder and its sub-folders, except folders whose name starts with "." (.git and
 the like) and files over MAX_FILE bytes (listed as skipped); an addon of more than MAX_FILES files or MAX_TOTAL bytes is
 refused (TooBig). restore() writes back the version's files that differ and removes the files the version does not have
-(only files a version could hold). KEEP versions stay per addon: beyond that the oldest automatic ones ("load", "save")
-go first and the addon's first version stays; contents no version uses any more go with them. WoWBridge's own addons
-are not kept (an install puts them back).
+(only files a version could hold): every content of the version is read first, and when a file cannot be written or
+removed the files done so far are put back as they were (Stopped). KEEP versions stay per addon: beyond that the oldest
+automatic ones ("load", "save") go first; the addon's first version, its latest one and the version a restore goes back
+to stay. Contents no version file uses any more go with them. WoWBridge's own addons are not kept (an install puts them
+back).
 """
 import difflib
 import hashlib
@@ -56,6 +58,11 @@ class NotFound(HistoryError):
 
 class TooBig(HistoryError):
     status, code = 413, "too_big"
+
+
+class Stopped(HistoryError):
+    """a restore that could not finish (a file in use): the files done so far were put back"""
+    status, code = 409, "restore_stopped"
 
 
 _guard = threading.Lock()
@@ -178,6 +185,17 @@ def _remove_file(path):
         path.unlink()
 
 
+def _drop_empty(folder, d):
+    """d and the folders above it up to (not) the addon's folder, while they are empty"""
+    root = Path(folder).resolve()
+    while d != root and root in d.parents:
+        try:
+            d.rmdir()                             # only when empty
+        except OSError:
+            break
+        d = d.parent
+
+
 # --- the store -----------------------------------------------------------------------------------------------------
 
 def _object(home, sha):
@@ -271,16 +289,18 @@ def _change_fields(added, changed, removed):
                 counts=dict(added=len(added), changed=len(changed), removed=len(removed)))
 
 
-def _prune(home, idx):
-    """beyond KEEP versions: the oldest automatic ones go, then the oldest of any kind (never the first one), and the
-    contents no version left uses"""
+def _prune(home, idx, keep=()):
+    """beyond KEEP versions: the oldest automatic ones go, then the oldest of any kind (never the first one, the latest
+    one nor those in keep), and the contents no version left uses"""
     versions = idx["versions"]
     extra = len(versions) - KEEP
     if extra <= 0:
         return
-    drop = [v["id"] for v in versions[1:] if v.get("reason") in AUTO][:extra]
+    hold = {versions[0]["id"], versions[-1]["id"], *keep}
+    can = [v for v in versions if v["id"] not in hold]
+    drop = [v["id"] for v in can if v.get("reason") in AUTO][:extra]
     if len(drop) < extra:
-        drop += [v["id"] for v in versions[1:] if v["id"] not in drop][:extra - len(drop)]
+        drop += [v["id"] for v in can if v["id"] not in drop][:extra - len(drop)]
     gone = set(drop)
     idx["versions"] = [v for v in versions if v["id"] not in gone]
     _write_json(home / "index.json", idx)        # first: the index never names a version that is gone
@@ -289,12 +309,17 @@ def _prune(home, idx):
             _manifest_path(home, vid).unlink()
         except OSError:
             pass
+    # the contents in use are those of every version file there is, also one whose removal failed just now (the index
+    # is made again from the files and names it again)
     used = set()
-    try:
-        for v in idx["versions"]:
-            used.update(f[0] for f in _manifest(home, v["id"])["files"].values())
-    except HistoryError:                         # a version unreadable: no content is known to be unused
-        return
+    folder = home / "versions"
+    for path in (folder.glob("*.json") if folder.is_dir() else ()):
+        if not path.stem.isdigit():
+            continue
+        m = _read_json(path)
+        if not isinstance(m, dict) or not isinstance(m.get("files"), dict):
+            return                               # a version unreadable: no content is known to be unused
+        used.update(f[0] for f in m["files"].values())
     objects = home / "objects"
     for sub in (objects.iterdir() if objects.is_dir() else ()):
         for obj in (sub.iterdir() if sub.is_dir() else ()):
@@ -320,7 +345,7 @@ def save(addons, addon, reason, note=""):
         return _save(folder, _home(addon), reason, note)
 
 
-def _save(folder, home, reason, note):
+def _save(folder, home, reason, note, keep=()):
     idx = _index(home)
     last = idx["versions"][-1] if idx["versions"] else None
     base = _manifest(home, last["id"])["files"] if last else {}
@@ -335,7 +360,7 @@ def _save(folder, home, reason, note):
     idx["versions"].append(_summary(m))
     idx["next"] = vid + 1
     _write_json(home / "index.json", idx)
-    _prune(home, idx)
+    _prune(home, idx, keep)
     return dict(_summary(m), new=True)
 
 
@@ -457,48 +482,84 @@ def diff(addons, addon, vid, against="now", context=3, max_lines=DIFF_LINES):
 
 
 def restore(addons, addon, vid):
-    """the addon's files back as version vid had them: the files as they are now are kept first (a version with reason
-    "restore", or the latest one when they are that one's), then the version's files that differ are written and the
-    files it does not have removed. {addon, restored, saved, written, removed, skipped}"""
+    """the addon's files back as version vid had them: every content of the version is read first, then the files as
+    they are now are kept (a version with reason "restore", or the latest one when they are that one's; the pruning it
+    may do never drops vid), then the files the version does not have are removed and its files that differ written.
+    When a file cannot be removed or written (in use), the files done so far are put back as they were and Stopped
+    says which file; its message also names any file that could not be put back. {addon, restored, saved, written,
+    removed, skipped}"""
     check_name(addon)
     home = _home(addon)
     folder = Path(addons) / addon
     with _lock(addon):
         target = _manifest(home, vid)
-        for sha, _, _ in target["files"].values():          # every content is there before anything is touched
-            if not _object(home, sha).is_file():
-                raise HistoryError(f"{addon} #{target['id']}: the kept content {sha[:10]} is missing")
-        if folder.is_dir():
-            before = _save(folder, home, "restore", f"#{target['id']}")
+        tid = target["id"]
+        for sha in sorted({f[0] for f in target["files"].values()}):
+            _get(home, sha)                                  # every content is there and whole before anything is touched
+        fresh = not folder.is_dir()
+        if not fresh:
+            before = _save(folder, home, "restore", f"#{tid}", keep=(tid,))
             now = _manifest(home, before["id"])["files"]
         else:
             before, now = None, {}
-            folder.mkdir(parents=True)
-        written, removed = [], []
         # the files it does not have go first: on NTFS a name that differs only in case (Core.lua now, core.lua then) is
         # the same file, and removing it after writing the version's would remove what was just written
-        for path in sorted(now):
-            if path not in target["files"]:
+        steps = [("remove", path) for path in sorted(now) if path not in target["files"]]
+        steps += [("write", path) for path, (sha, _, _) in sorted(target["files"].items())
+                  if now.get(path, [None])[0] != sha]
+        for _, path in steps:
+            _inside(folder, path)                            # every path checked first (resolved again when done:
+                                                             # on NTFS core.lua resolves to Core.lua while that is there)
+        if fresh:
+            folder.mkdir(parents=True)
+        done = []                                            # (kind, path, whether the file was there before)
+        try:
+            for kind, path in steps:
                 p = _inside(folder, path)
-                try:
-                    _remove_file(p)
-                except FileNotFoundError:
-                    continue
-                removed.append(path)
-                d = p.parent
-                while d != folder.resolve() and folder.resolve() in d.parents:
+                if kind == "remove":
                     try:
-                        d.rmdir()                         # only when empty
-                    except OSError:
-                        break
-                    d = d.parent
-        for path, (sha, _, _) in sorted(target["files"].items()):
-            if now.get(path, [None])[0] != sha:
-                _write_file(_inside(folder, path), _get(home, sha))
-                written.append(path)
-        return dict(addon=addon, restored=target["id"], saved=before["id"] if before else None,
-                    saved_new=bool(before and before["new"]), written=written, removed=removed,
+                        _remove_file(p)
+                    except FileNotFoundError:
+                        continue
+                    done.append((kind, path, True))
+                    _drop_empty(folder, p.parent)
+                else:
+                    there = p.exists()
+                    _write_file(p, _get(home, target["files"][path][0]))
+                    done.append((kind, path, there))
+        except (OSError, HistoryError) as e:
+            failed = _put_back(folder, home, now, done)
+            if fresh:
+                _drop_empty(folder.parent, folder.resolve())
+            what = f"{addon}: the restore of #{tid} stopped at {path} ({e})"
+            if not failed:
+                raise Stopped(f"{what}; the files are as they were before it") from None
+            again = f"; restore #{before['id']} puts back the files as they were" if before else ""
+            raise Stopped(f"{what}; {len(failed)} file(s) could not be put back as they were ({', '.join(failed[:10])}): "
+                          f"the folder is partly restored{again}") from None
+        return dict(addon=addon, restored=tid, saved=before["id"] if before else None,
+                    saved_new=bool(before and before["new"]), written=[p for k, p, _ in done if k == "write"],
+                    removed=[p for k, p, _ in done if k == "remove"],
                     skipped=[s["path"] for s in target.get("skipped", [])])
+
+
+def _put_back(folder, home, now, done):
+    """a stopped restore's steps undone, the last first: a file written gets its content of `now` again (or goes when
+    it was not there), a file removed is written again. The paths that could not be put back"""
+    failed = []
+    for kind, path, there in reversed(done):
+        p = _inside(folder, path)
+        try:
+            if path in now:
+                _write_file(p, _get(home, now[path][0]))
+            elif not there:
+                _remove_file(p)
+                _drop_empty(folder, p.parent)
+            else:                                            # written over a file that was not kept (unreadable then)
+                failed.append(path)
+        except (OSError, HistoryError):
+            failed.append(path)
+    return failed
 
 
 def forget(addon):
