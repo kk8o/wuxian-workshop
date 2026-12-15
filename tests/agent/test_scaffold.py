@@ -105,6 +105,26 @@ class Templates(unittest.TestCase):
         self.assertFalse(win[b"shown"])                           # the old one hidden by OnUnload
         self.assertFalse(same(s, ns[b"window"], win))                  # built again from the new code
 
+    def test_titles_and_notes_on_one_line(self):
+        """a title with a line break, a quote or a backslash: one line in the .toc, a Lua string as written"""
+        cases = {"TwoLines": ("第一行\n## SavedVariables: X\r\nprint('hi')\x00", "第一行 ## SavedVariables: X print('hi')"),
+                 "Slash": ('路径 C:\\', '路径 C:\\'), "Quoted": ('问候 "Hi" \\"', '问候 "Hi" \\"')}
+        for name, (title, line) in cases.items():
+            with self.subTest(name):
+                scaffold.create(self.addons, name, title=title, notes="a\nb", template="window")
+                toc = (self.addons / name / f"{name}.toc").read_text(encoding="utf-8").splitlines()
+                self.assertEqual([x for x in toc if x.startswith("## Title")], [f"## Title: {line}"])
+                self.assertEqual([x for x in toc if x.startswith("## Notes")], ["## Notes: a b"])
+                self.assertEqual([x for x in toc if x.startswith("## SavedVariables")], [f"## SavedVariables: {name}DB"])
+                self.assertEqual([x for x in toc if x and not x.startswith("#")], [f"{name}.lua"])
+                lua = (self.addons / name / f"{name}.lua").read_text(encoding="utf-8")
+                self.assertEqual(lua.splitlines()[0], f"-- {line}：a b")
+                s = Session(self, bridge=False)
+                self.run_addon(s, name, s.lua.table())                  # it loads: no syntax error
+                said = next(x for x in lua.splitlines() if "title:SetText(" in x).strip()[len("title:SetText("):-1]
+                self.assertEqual(s.lua.eval(said).decode("utf-8"), line)
+                self.assertIn(f"# {line}（{name}）", (self.addons / name / "AGENTS.md").read_text(encoding="utf-8"))
+
     def test_refusals(self):
         scaffold.create(self.addons, "Taken")
         for name, template, why in (("1abc", "basic", "插件名"), ("a", "basic", "插件名"), ("has space", "basic", "插件名"),

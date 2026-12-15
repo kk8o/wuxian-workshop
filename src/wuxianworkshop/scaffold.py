@@ -103,7 +103,7 @@ local function MakeWindow()
 \tw:SetClampedToScreen(true)
 \tlocal title = w.TitleText or w:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
 \ttitle:SetPoint("TOP", w, "TOP", 0, -6)
-\ttitle:SetText("{title}")
+\ttitle:SetText("{lua_title}")
 \tlocal text = w:CreateFontString(nil, "ARTWORK", "GameFontHighlight")
 \ttext:SetPoint("CENTER", w, "CENTER", 0, -8)
 \ttext:SetText("你好，艾泽拉斯！")
@@ -200,9 +200,10 @@ def _english(text):
 
 
 def lua_source(name, title, notes, template):
-    """the main Lua file of a template, in the program's language"""
+    """the main Lua file of a template, in the program's language; title is one line (create)"""
     en = language() == "en"
-    v = dict(name=name, title=title.replace('"', "'"), slash=name.lower(), upper=name.upper(),
+    v = dict(name=name, title=title, lua_title=title.replace("\\", "\\\\").replace('"', '\\"'), slash=name.lower(),
+             upper=name.upper(),
              notes_line=(f": {notes}" if en else f"：{notes}") if notes else "")
     pick = (lambda t: _english(t)) if en else (lambda t: t)
     parts = [pick(LUA_HEAD).format(**v), pick(LUA_EVENTS).format(**v)]
@@ -532,8 +533,15 @@ doubt, test in the game: `run` `return type(C_Foo.Bar)`.
 """
 
 
+def one_line(text):
+    """text on one line: what is not printable a space, runs of white space one space, none at the ends (the .toc's
+    fields and the Lua's comment and strings take no line break)"""
+    return " ".join("".join(c if c.isprintable() else " " for c in str(text or "")).split())
+
+
 def create(addons, name, title=None, notes="", template="basic", interface=INTERFACE, author="", client=None):
-    """makes the addon's folder; ScaffoldError for a bad name, an unknown template or a folder that exists"""
+    """makes the addon's folder (title and notes on one line: one_line); ScaffoldError for a bad name, an unknown
+    template or a folder that exists"""
     addons = Path(addons)
     if not NAME.match(name or ""):
         raise ScaffoldError(tr("插件名只能用英文字母、数字和下划线，字母开头，2–40 个字符（它也是文件夹名）",
@@ -547,11 +555,10 @@ def create(addons, name, title=None, notes="", template="basic", interface=INTER
     folder = addons / name
     if folder.exists() or any(p.name.lower() == name.lower() for p in addons.iterdir()):
         raise ScaffoldError(tr(f"已经有叫 {name} 的插件了", f"there is an addon called {name} already"), "addon_exists")
-    title = (title or name).strip() or name
-    notes = " ".join((notes or "").split())
+    title, notes = one_line(title) or name, one_line(notes)
     en = language() == "en"
     files = {
-        f"{name}.toc": TOC.format(interface=interface, title=title, notes=notes, author=author or "", name=name,
+        f"{name}.toc": TOC.format(interface=interface, title=title, notes=notes, author=one_line(author), name=name,
                                   made_with="Wuxian Workshop" if en else "无限工坊"),
         f"{name}.lua": lua_source(name, title, notes, template),
         "AGENTS.md": (AGENTS_EN if en else AGENTS).format(
