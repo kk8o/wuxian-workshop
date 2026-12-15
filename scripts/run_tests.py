@@ -14,7 +14,9 @@ the servers the tests start) to a file each; the run keeps the files when someth
 
 The order comes from the time each module took the last time (build\test-times.json, written after every run that ran
 the whole suite or part of it), the size of the module's file when it has no time yet. A module may take LIMIT seconds
-(--limit); past that its worker is stopped, the module fails and a new worker runs the rest. The exit status is 0 when
+(--limit); past that its worker is stopped with every process it started (Windows: taskkill /T while the tree is whole,
+then a job object for those whose parent has gone; elsewhere its process group), the module fails and a new worker runs
+the rest. The exit status is 0 when
 every test passed (unittest's wasSuccessful) and some test ran, 1 when one did not pass or none ran, 2 when a worker
 died: in a module, past the limit, or before it reported (its package does not import; it is not replaced, the modules
 left with no worker fail).
@@ -152,14 +154,84 @@ def write_times(times):
 
 # ---- parent side
 
+def _job(proc):
+    """(Windows) a job object holding the process and the processes it starts that stay in it (KILL_ON_JOB_CLOSE: they
+    end with this run too): its handle, None elsewhere or when Windows refuses"""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class Basic(ctypes.Structure):
+            _fields_ = [("PerProcessUserTimeLimit", ctypes.c_longlong), ("PerJobUserTimeLimit", ctypes.c_longlong),
+                        ("LimitFlags", wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+                        ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
+                        ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD),
+                        ("SchedulingClass", wintypes.DWORD)]
+
+        class Extended(ctypes.Structure):
+            _fields_ = [("BasicLimitInformation", Basic), ("IoInfo", ctypes.c_ulonglong * 6),
+                        ("ProcessMemoryLimit", ctypes.c_size_t), ("JobMemoryLimit", ctypes.c_size_t),
+                        ("PeakProcessMemoryUsed", ctypes.c_size_t), ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.CreateJobObjectW.restype, k.CreateJobObjectW.argtypes = wintypes.HANDLE, (ctypes.c_void_p, wintypes.LPCWSTR)
+        k.SetInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD)
+        k.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
+        k.CloseHandle.argtypes = (wintypes.HANDLE,)
+        job = k.CreateJobObjectW(None, None)
+        if not job:
+            return None
+        info = Extended()
+        info.BasicLimitInformation.LimitFlags = 0x2000                # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if k.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)) \
+                and k.AssignProcessToJobObject(job, int(proc._handle)):   # 9: JobObjectExtendedLimitInformation
+            return job
+        k.CloseHandle(job)
+    except Exception:                                 # no ctypes, no such function: taskkill instead
+        pass
+    return None
+
+
+def _kill_tree(proc, job):
+    """the process and every process it started ended. Windows: taskkill /T first, which follows the parents while the
+    tree is whole (a venv's python.exe is a launcher whose job lets the processes it starts leave any job silently),
+    then the job, which still holds a process whose parent has gone; elsewhere its process group"""
+    if os.name == "nt":
+        taskkill = Path(os.environ.get("SystemRoot") or r"C:\Windows") / "System32" / "taskkill.exe"
+        try:
+            subprocess.run([str(taskkill), "/T", "/F", "/PID", str(proc.pid)], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        if job:
+            import ctypes
+            from ctypes import wintypes
+            k = ctypes.WinDLL("kernel32", use_last_error=True)
+            k.TerminateJobObject.argtypes = (wintypes.HANDLE, wintypes.UINT)
+            k.TerminateJobObject(job, 1)
+    else:
+        import signal
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+    if proc.poll() is None:
+        proc.kill()
+
+
 class Worker:
-    """one worker process and the thread that reads its answers into the shared queue"""
+    """one worker process (in a job object of its own on Windows, a process group elsewhere: kill() ends the processes
+    the tests started too) and the thread that reads its answers into the shared queue"""
 
     def __init__(self, index, env, logs, answers):
         self.index, self.log = index, logs / f"worker-{index}.log"
         env = dict(env, WUXIAN_TEST_LOG=str(self.log))
         self.proc = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--worker"], cwd=ROOT, env=env,
-                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8")
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8",
+                                     start_new_session=os.name != "nt")
+        self.job = _job(self.proc)                    # before it is sent a name: it has started nothing yet
         self.name, self.since, self.ready, self.overdue = None, 0.0, False, False
         self.thread = threading.Thread(target=self._read, args=(answers,), daemon=True)
         self.thread.start()
@@ -187,8 +259,8 @@ class Worker:
             pass
 
     def kill(self):
-        if self.proc.poll() is None:
-            self.proc.kill()
+        """the worker and every process it started ended"""
+        _kill_tree(self.proc, self.job)
 
 
 def _failed(name, why):
@@ -217,14 +289,17 @@ def run(names, jobs, pixels=None, quiet=False, limit=LIMIT):
     try:
         while workers:
             try:
-                w, msg = answers.get(timeout=1)
+                item = answers.get(timeout=1)
             except queue.Empty:
-                now = time.monotonic()
-                for x in workers:                     # past the limit: stopped, it ends as a crash below
-                    if x.name is not None and not x.overdue and now - x.since > limit:
-                        x.overdue = True
-                        x.kill()
+                item = None
+            now = time.monotonic()                    # every turn: answers of other workers do not put it off
+            for x in workers:                         # past the limit: stopped, it ends as a crash below
+                if x.name is not None and not x.overdue and now - x.since > limit:
+                    x.overdue = True
+                    x.kill()
+            if item is None:
                 continue
+            w, msg = item
             if msg is None:                           # the worker ended: a crash if it still had a name
                 workers.remove(w)
                 if not w.ready:                       # before it reported: a new one would end the same way

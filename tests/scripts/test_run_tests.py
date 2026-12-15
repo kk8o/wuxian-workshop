@@ -1,13 +1,15 @@
 """scripts/run_tests.py over a made-up checkout (a copy of the script, a package and test modules written here): a run
 that tested nothing is no pass. A worker that ends before it reports (its package does not import) fails the run and
 names its log; modules no worker was left to run fail it too; a run that ran no test fails; a module past its time limit
-is stopped, fails the run, and the rest still run."""
+is stopped with the processes it started, fails the run, and the rest still run, also while other workers answer all the
+time."""
 import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -15,6 +17,22 @@ ROOT = Path(__file__).resolve().parents[2]
 PASSES = "import unittest\n\n\nclass T(unittest.TestCase):\n    def test_ok(self):\n        pass\n"
 FAILS = "import unittest\n\n\nclass T(unittest.TestCase):\n    def test_fail(self):\n        self.fail('seen')\n"
 HANGS = "import time\nimport unittest\n\n\nclass T(unittest.TestCase):\n    def test_hang(self):\n        time.sleep(120)\n"
+# a module that starts a process (as a test starts a daemon) and hangs: the process writes a byte to `beat` every 0.1 s
+HANGS_WITH_CHILD = """import subprocess
+import sys
+import time
+import unittest
+
+BEAT = "import sys, time\\nwith open(sys.argv[1], 'ab', buffering=0) as f:\\n    for _ in range(1200):\\n        f.write(b'x')\\n        time.sleep(0.1)\\n"
+
+
+class T(unittest.TestCase):
+    def test_hang(self):
+        subprocess.Popen([sys.executable, "-c", BEAT, {beat!r}], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL)
+        time.sleep(120)
+"""
+QUICK = "import time\nimport unittest\n\n\nclass T(unittest.TestCase):\n    def test_ok(self):\n        time.sleep(0.3)\n"
 
 
 class RunTests(unittest.TestCase):
@@ -66,6 +84,30 @@ class RunTests(unittest.TestCase):
         self.assertEqual(code, 2, out)
         self.assertIn("tests.test_hang took more than 3 s", out)
         self.assertIn("Ran 1 tests", out)                               # the other module still ran
+
+    def test_a_module_past_its_limit_is_stopped_with_the_processes_it_started(self):
+        beat = Path(tempfile.mkdtemp(prefix="wuxian-runtests-beat-")) / "beat"
+        self.addCleanup(shutil.rmtree, beat.parent, True)
+        root = self.checkout("", {"test_hang": HANGS_WITH_CHILD.format(beat=str(beat)), "test_a": PASSES})
+        code, out = self.run_in(root, "-j", "1", "--limit", "3")
+        self.assertEqual(code, 2, out)
+        self.assertTrue(beat.is_file(), out)                            # the process ran
+        size = beat.stat().st_size
+        time.sleep(1.5)
+        self.assertEqual(beat.stat().st_size, size, "the process the module started still runs")
+
+    def test_the_limit_holds_while_other_workers_answer(self):
+        """one worker hangs while another answers every 0.3 s for about 9 s: the hung one is stopped at its limit, and
+        a new worker (worker-3) takes over part of the rest"""
+        tests = {f"test_q{i:02d}": QUICK for i in range(30)}
+        tests["test_hang"] = HANGS
+        root = self.checkout("", tests)
+        code, out = self.run_in(root, "-j", "2", "--limit", "2")
+        self.assertEqual(code, 2, out)
+        self.assertIn("tests.test_hang took more than 2 s", out)
+        self.assertIn("Ran 30 tests", out)
+        logs = Path(re.search(r"^worker output: (.+)$", out, re.M)[1].strip())
+        self.assertTrue((logs / "worker-3.log").exists(), sorted(p.name for p in logs.iterdir()))
 
 
 if __name__ == "__main__":
