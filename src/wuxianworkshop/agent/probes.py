@@ -238,11 +238,30 @@ return "1/" .. #cuts .. "\n" .. s:sub(1, cuts[1])
 # metatable's __index): the client moves the commands registered in the front one to the one behind (seen in the game:
 # all of them, soon after login), where pairs does not look. So every table of the __index chain is searched, from the
 # front (a handler registered since, say by a hot-loaded file, before the one it replaced), then the chat's cache,
-# hash_SlashCmdList
+# hash_SlashCmdList.
+# Only an addon's command runs: the game's own (/roll, /invite, /readycheck: what they do other players see) are refused.
+# Theirs are the ones whose SLASH_ global the game's code set (issecurevariable: an addon's never is): a command named so,
+# also when an addon's key took the name, or when only the chat's cache knows the handler; and a key the game named a
+# command of, also under an addon's alias (SLASH_RANDOM3 = "/dice" runs the game's roll)
 SLASH_BODY = r"""
 local cmd, msg = LINE:match("^(/%S+)%s*(.-)%s*$")
 if not cmd then error("not a slash command: " .. LINE, 0) end
 local want, box = cmd:upper(), DEFAULT_CHAT_FRAME and DEFAULT_CHAT_FRAME.editBox
+local secure = issecurevariable
+if type(secure) ~= "function" then error("slash: no issecurevariable to tell the game's own commands from an addon's", 0) end
+local GAMES = "slash runs only a command an addon registered: " .. cmd .. " is the game's own (other players may see what it does)"
+for k, v in pairs(_G) do
+	if type(v) == "string" and type(k) == "string" and k:find("^SLASH_") and v:upper() == want and secure(_G, k) then
+		error(GAMES, 0)
+	end
+end
+local function games(key)
+	local i = 1
+	while type(_G["SLASH_" .. key .. i]) == "string" do
+		if secure(_G, "SLASH_" .. key .. i) then return true end
+		i = i + 1
+	end
+end
 local seen, list = {}, SlashCmdList
 while type(list) == "table" and not seen[list] do
 	seen[list] = true
@@ -252,6 +271,7 @@ while type(list) == "table" and not seen[list] do
 			local s = _G["SLASH_" .. key .. i]
 			if type(s) ~= "string" then break end
 			if s:upper() == want then
+				if games(key) then error(GAMES, 0) end
 				return handler(msg, box)
 			end
 			i = i + 1
@@ -267,7 +287,8 @@ error("no slash command " .. cmd .. " (an addon registers one with SLASH_NAME1 =
 
 
 def slash_call(line):
-    """the chunk that runs a slash command line ("/myaddon show") through its handler"""
+    """the chunk that runs a slash command line ("/myaddon show") through the handler an addon registered (the game's own
+    commands are refused)"""
     if not isinstance(line, str) or not line.strip().startswith("/") or len(line.strip()) < 2:
         raise ValueError('slash: a command line that starts with "/" ("/myaddon show")')
     return f"local LINE = {lua_str(line.strip())}\n" + SLASH_BODY

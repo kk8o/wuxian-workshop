@@ -679,7 +679,8 @@ def build_server(backend, name="wuxian"):
                    snap: bool = False, frame: str | None = None, events: str | None = None) -> list[Image | str]:
         """Test something in one call: do one action, then collect for `seconds` (default 2, at most 30) what the game
         reports. Give exactly one action:
-        - `slash`: a slash command line, e.g. {"slash": "/myaddon show"} (the handler the addon registered runs);
+        - `slash`: a slash command line, e.g. {"slash": "/myaddon show"} (the handler the addon registered runs; the
+          game's own commands, such as /roll or /invite, are refused);
         - `code`: Lua, e.g. {"code": "MyAddonFrame:Show()", "snap": true}.
         Options: `addon` (run `code` with that addon's namespace as `...`), `events` (event names or globs to record,
         e.g. "BAG_*, LOOT_OPENED", or "all"), `snap` (a screenshot at the end) or `frame` (a Lua expression of one frame

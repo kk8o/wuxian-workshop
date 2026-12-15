@@ -15,6 +15,8 @@ __now = 100
 function GetTime() return __now end
 function GetPhysicalScreenSize() return 1920, 1080 end
 KNOWN = nil                                    -- nil: every event name is known
+SECURE = {}                                    -- globals the game's own code set (issecurevariable)
+function issecurevariable(t, name) return t == _G and SECURE[name] == true end
 local Frame = {}
 Frame.__index = Frame
 function CreateFrame(kind, name)
@@ -401,6 +403,41 @@ class Probes(unittest.TestCase):
         with self.assertRaises(lupa.LuaError) as cm:
             self.lua.execute(P.slash_call("/bht"))
         self.assertIn("no slash command /bht", str(cm.exception))
+
+    def test_a_slash_command_of_the_game_is_not_run(self):
+        """try runs only a command an addon registered: one the game's own code named (SLASH_RANDOM2 = "/roll", secure:
+        what it does other players may see) is refused before anything runs, also under an addon's alias of the game's
+        key, under the game's name taken by an addon's key, and when only the chat's cache knows it; with no
+        issecurevariable nothing runs"""
+        self.lua.execute(r"""
+			DEFAULT_CHAT_FRAME = { editBox = "box" }
+			RAN = {}
+			local function roll(msg) RAN[#RAN + 1] = "roll " .. msg end
+			SlashCmdList = { RANDOM = roll, FOO = function(msg) RAN[#RAN + 1] = "foo " .. msg return "foo" end,
+				MYROLL = function(msg) RAN[#RAN + 1] = "myroll " .. msg end }
+			SLASH_RANDOM1, SLASH_RANDOM2, SLASH_FOO1 = "/random", "/roll", "/foo"
+			SECURE.SLASH_RANDOM1, SECURE.SLASH_RANDOM2 = true, true
+			SLASH_RANDOM3 = "/dice"                    -- an addon's alias of the game's command
+			SLASH_MYROLL1 = "/ROLL"                    -- an addon's key under the game's name
+			GAME_ROLL = roll
+		""")
+        for line in ("/roll 100", "/RANDOM", "/dice 6"):
+            with self.assertRaises(lupa.LuaError) as cm:
+                self.lua.execute(P.slash_call(line))
+            self.assertIn("slash runs only a command an addon registered", str(cm.exception))
+            self.assertIn(line.split()[0] + " is the game's own", str(cm.exception))
+        self.assertEqual(self.lua.execute(P.slash_call("/foo x")), "foo")
+        self.lua.execute('SlashCmdList = setmetatable({}, { __index = function() end }) '
+                         'hash_SlashCmdList = { ["/ROLL"] = GAME_ROLL, ["/FOO"] = function() return "foo" end }')
+        with self.assertRaises(lupa.LuaError) as cm:
+            self.lua.execute(P.slash_call("/roll"))
+        self.assertIn("is the game's own", str(cm.exception))
+        self.assertEqual(self.lua.execute(P.slash_call("/foo")), "foo")
+        self.assertEqual(list(self.lua.eval("RAN").values()), ["foo x"])
+        self.lua.execute("issecurevariable = nil")
+        with self.assertRaises(lupa.LuaError) as cm:
+            self.lua.execute(P.slash_call("/foo"))
+        self.assertIn("issecurevariable", str(cm.exception))
 
     def test_what_the_game_has(self):
         """api_scan, a part at a time: the C_ namespaces with their functions (and the loaded addons), the global
