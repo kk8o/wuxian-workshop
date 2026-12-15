@@ -635,11 +635,10 @@ class Hearing(unittest.IsolatedAsyncioTestCase):
         rows = self.f.r.list()
         self.assertEqual(rows[0]["error"], "not heard: game not running")
         self.assertIsNone(rows[1]["error"])                       # a local one is heard all the same
-        self.f.hear_fail = None
-        await self.f.r.refresh()                                  # refused as it is: not asked again (a slot each)
-        self.assertEqual(self.f.hears, [])
-        self.assertEqual(self.f.r.list()[0]["error"], "not heard: game not running")
         await self.f.r.hear_again()                               # a UI reload, kit.ready: asked again
+        self.assertEqual(self.f.r.list()[0]["error"], "not heard: game not running")
+        self.f.hear_fail = None
+        await self.f.r.refresh()                                  # it names no entry: asked again (no entry's)
         self.assertEqual(self.f.hears, [["game:combat"]])
         self.assertIsNone(self.f.r.list()[0]["error"])
 

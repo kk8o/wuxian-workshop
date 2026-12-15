@@ -359,6 +359,7 @@ class Reactions:
         self._rows = {}                          # id -> row, in the order they were set
         self._next = 0
         self._heard = []                         # the union hear() last took
+        self._hear_error = None                  # why the game refused the hears as a whole (no entry's), or None
         self._lock = asyncio.Lock()
         self._tasks = set()                      # the calls that run now
         self._declared = {}                      # app -> the specs of its manifest that are set (as JSON text)
@@ -587,7 +588,9 @@ class Reactions:
         told (refused(eid, [{entry, why}]) and a line). When the game refuses the union all the same (a source or a
         kind the catalog could not tell, or no catalog), the reactions' entries alone are told, then each listener's
         added in turn: one the game refuses is left out whole and told (one call more each, only then). A failure of
-        the reactions' own entries is kept on their rows"""
+        the reactions' own entries is kept on their rows. A refusal that is no entry's (each try refused alike, naming
+        none of the entries: the temporary apps all taken, the player not in the world yet) keeps nothing as
+        refused: the rows say why, and the next refresh asks again"""
         async with self._lock:
             local = self._locals()
             self._listening = self._read_listeners()
@@ -626,7 +629,7 @@ class Reactions:
             for eid in [e for e in self._left_out if e not in self._listening]:
                 del self._left_out[eid]          # its process ended: refused no more (a new one is told again)
             union = sorted(mine.union(*theirs.values()))
-            if union != self._wanted:
+            if union != self._wanted or self._hear_error is not None:
                 self._wanted, self._left_out = union, {}
                 await self._tell_game(union, sorted(mine), theirs, key)
                 for r in self._rows.values():    # (the reactions' entries it refused just now)
@@ -637,7 +640,7 @@ class Reactions:
                     refused.setdefault(eid, []).extend(lost)
             self._tell_refused(refused)
             for r in self._rows.values():
-                why = bad.get(r["id"])
+                why = bad.get(r["id"]) or (self._hear_error if self._is_game(r["hear"], local) else None)
                 if why:
                     r["error"] = f"not heard: {why}"
                 elif r["error"] and r["error"].startswith("not heard:"):
@@ -646,7 +649,8 @@ class Reactions:
     async def _tell_game(self, union, mine, theirs, key):
         """(under the lock) hear(union); refused: the reactions' own, then each of their entries in turn
         (_mine_refused: the reaction's row says not heard, the rest are heard), then each listener's in turn
-        (_left_out)"""
+        (_left_out). Refused alike each time, naming none of the entries asked: no entry's (_no_entrys)"""
+        self._hear_error = None
         try:
             await maybe(self._hear(list(union)))
         except Exception as e:                   # noqa: BLE001
@@ -655,6 +659,7 @@ class Reactions:
         else:
             self._heard = union
             return
+        fails = [(list(union), why)]             # (what was asked, why it was refused) of each try
         heard, last_failed = [], False
         if mine:
             if theirs:
@@ -662,6 +667,7 @@ class Reactions:
                     await maybe(self._hear(list(mine)))
                 except Exception as e:           # noqa: BLE001
                     why, last_failed = message_of(e), True
+                    fails.append((list(mine), why))
                     self._say(f"reactions: hear {mine} (the reactions' own) failed: {why}")
                 else:
                     heard, last_failed = list(mine), False
@@ -675,6 +681,7 @@ class Reactions:
                             await maybe(self._hear(more))
                         except Exception as e:   # noqa: BLE001
                             self._mine_refused[entry], last_failed = message_of(e), True
+                            fails.append((more, self._mine_refused[entry]))
                             self._say(f"reactions: the game refused {entry} (a reaction's): "
                                       f"{self._mine_refused[entry]}")
                         else:
@@ -687,6 +694,7 @@ class Reactions:
                 await maybe(self._hear(more))
             except Exception as e:               # noqa: BLE001
                 why, last_failed = message_of(e), True
+                fails.append((more, why))
                 self._left_out[eid] = [dict(entry=entry, why=f"the game refused {eid}'s hears: {why}")
                                        for entry in sorted(theirs[eid] - set(heard))]
                 self._game_refused[eid] = (key, set(theirs[eid]), copy.deepcopy(self._left_out[eid]))
@@ -699,9 +707,31 @@ class Reactions:
             except Exception as e:               # noqa: BLE001
                 self._say(f"reactions: hear {heard} failed: {message_of(e)}")
         self._heard = heard
+        if not heard and self._no_entrys(fails):
+            self._no_entry(fails[0][1], mine, theirs)
+            return
         kept = [v for k, v in theirs.items() if k not in self._left_out]
         ok = [e for e in mine if e not in self._mine_refused]
         self._wanted = sorted(set(ok).union(*kept))     # what the next round asks for: those refused are out of it
+
+    @staticmethod
+    def _no_entrys(fails):
+        """whether the tries were refused for no entry of theirs: each refused with the same words, which name none of
+        the entries asked (WuxianKit names the entry it refuses: "<entry>: no source ...")"""
+        return len({why for _, why in fails}) == 1 and not any(e in why for asked, why in fails for e in asked)
+
+    def _no_entry(self, why, mine, theirs):
+        """(under the lock) the game refused the hears as a whole: nothing is kept as refused (_mine_refused,
+        _game_refused), the rows and the listeners are told why, and the next refresh asks again (_wanted None)"""
+        for entry in mine:
+            self._mine_refused.pop(entry, None)
+        for eid in theirs:
+            self._game_refused.pop(eid, None)
+        self._left_out = {eid: [dict(entry=entry, why=f"the game refused the hears: {why}")
+                                for entry in sorted(entries)] for eid, entries in theirs.items()}
+        self._hear_error, self._wanted = why, None
+        self._say(f"reactions: the game refused the hears as a whole (no entry's), asked again at the next change: "
+                  f"{why}")
 
     def _tell_refused(self, refused):
         """refused(eid, [{entry, why}]) for each listener whose entries left out changed (also [] for one that has none
@@ -737,7 +767,7 @@ class Reactions:
         back after a change it missed), in turn with the changes: under the same lock. When the game refused a
         listener's hears, the whole union is asked again instead (a reload may bring a source it lacked)"""
         async with self._lock:
-            again = bool(self._game_refused or self._mine_refused)
+            again = bool(self._game_refused or self._mine_refused or self._hear_error is not None)
             if again:
                 self._game_refused.clear()
                 self._mine_refused.clear()

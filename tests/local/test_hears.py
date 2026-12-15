@@ -329,18 +329,39 @@ class Listeners(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_union_the_game_refuses_is_told(self):
         f = Fake({"hx": [{"entry": "bus:mail.arrived"}], "pd": [{"entry": "voice:said"}]})
-        f.refuse = "no source bus:mail"
+        f.refuse = "bus:mail.arrived: no source bus"                         # (WuxianKit names the entry)
         await f.r.refresh()
-        self.assertEqual(f.told, [("hx", "the game does not hear bus:mail.arrived (the game refused hx's hears: no "
-                                         "source bus:mail)")])
+        self.assertEqual(f.told, [("hx", "the game does not hear bus:mail.arrived (the game refused hx's hears: "
+                                         "bus:mail.arrived: no source bus)")])
         self.assertEqual(f.r.refused(), {"hx": [{"entry": "bus:mail.arrived",
-                                                 "why": "the game refused hx's hears: no source bus:mail"}]})
+                                                 "why": "the game refused hx's hears: bus:mail.arrived: no source "
+                                                        "bus"}]})
         f.refuse = None
         await f.r.refresh()                                                  # as it was: not asked again
         self.assertEqual(f.hears, [])
         await f.r.hear_again()                                               # a reload: asked again, heard now
         self.assertEqual(f.hears, [["bus:mail.arrived"]])
         self.assertEqual(f.r.refused(), {})
+
+    async def test_a_refusal_of_no_entry_is_asked_again(self):
+        """a refusal that names none of the entries (the temporary apps are all taken, the player is not in the world
+        yet) is no entry's: nothing is kept as refused, and the next refresh asks again"""
+        f = Fake({"hx": [{"entry": "bus:a.x"}], "pd": [{"entry": "bus:b.y"}]})
+        f.refuse = "at most 4 temporary apps run at once: stop one (kit.app.stop) or reuse its id"
+        await f.r.set({"hear": "game:combat", "call": "voice.play"})
+        await f.r.set({"hear": "game:quest", "call": "voice.play"})
+        self.assertEqual([r["error"] for r in f.r.list()], ["not heard: " + f.refuse] * 2)
+        self.assertEqual({eid: [x["entry"] for x in lost] for eid, lost in f.r.refused().items()},
+                         {"hx": ["bus:a.x"], "pd": ["bus:b.y"]})
+        self.assertEqual(f.r._mine_refused, {})
+        self.assertEqual(f.r._game_refused, {})
+        f.refuse = None                                                      # a temporary app stopped
+        await f.r.refresh()
+        self.assertEqual(f.hears, [["bus:a.x", "bus:b.y", "game:combat", "game:quest"]])
+        self.assertEqual([r["error"] for r in f.r.list()], [None, None])
+        self.assertEqual(f.r.refused(), {})
+        await f.r.refresh()                                                  # heard: not asked again
+        self.assertEqual(len(f.hears), 1)
 
     async def test_a_listener_the_game_refused_that_stops_and_starts_again(self):
         refused = []
