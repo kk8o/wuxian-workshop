@@ -5,6 +5,7 @@ import os
 import re
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -167,6 +168,58 @@ class Redact(unittest.TestCase):
         for kept in ('{"note":"abc', '{"token":"', '{"tok', '{"x":"a","n":"b', '{"token":"REDA…'):
             self.assertEqual(redact(kept), kept)
 
+
+    def test_an_escaped_quote_in_a_value(self):
+        """the value runs to its closing quote, past the quotes escaped in it (JSON \", and in a RUN result's value
+        \\\" for those, \" for the closing one); a backslash at the end of a value does not hide its quote"""
+        self.assertEqual(redact('{"token":"abc\\"SECRETTAIL","n":1}'), '{"token":"' + REDACTED + '","n":1}')
+        self.assertEqual(redact('{"token":"abc\\\\","x":"y"}'), '{"token":"' + REDACTED + '","x":"y"}')
+        self.assertEqual(redact('"{\\"token\\":\\"abc\\\\\\"TAIL\\",\\"x\\":\\"y\\"}"'),
+                         '"{\\"token\\":\\"' + REDACTED + '\\",\\"x\\":\\"y\\"}"')
+        self.assertEqual(redact('{"token":"abc\\"SEC'), '{"token":"' + REDACTED)              # cut short
+        self.assertEqual(redact('{"note":"a\\"b","n":"c"}'), '{"note":"a\\"b","n":"c"}')
+
+    def test_lua_tables(self):
+        """a table as `run` answers it (Agent.lua's Dump: name = "value", ["name"] = "value"), plain and inside a RUN
+        result's value (every quote escaped), also cut short"""
+        self.assertEqual(redact('token = "SECRET6"'), 'token = "' + REDACTED + '"')
+        self.assertEqual(redact('["api_key"] = "SECRET7",'), '["api_key"] = "' + REDACTED + '",')
+        self.assertEqual(redact('{ uploadToken="S8", name = "Bob" }'), '{ uploadToken="' + REDACTED + '", name = "Bob" }')
+        self.assertEqual(redact('cfg.password = "a\\"b"'), 'cfg.password = "' + REDACTED + '"')
+        run = ('RUN ok ["{\n  name = \\"Bob\\",\n  token = \\"SECRET-1\\",\n  [\\"api_key\\"] = \\"SECRET-2\\",\n'
+               '  [\\"x-api-key\\"] = \\"SECRET-3\\",\n  key = \\"F1\\"\n}"]')
+        out = redact(run)
+        self.assertNotIn("SECRET", out)
+        self.assertIn('token = \\"' + REDACTED + '\\",', out)
+        self.assertIn('[\\"api_key\\"] = \\"' + REDACTED + '\\",', out)
+        self.assertIn('name = \\"Bob\\"', out)
+        self.assertIn('key = \\"F1\\"', out)                                               # a key binding's key
+        self.assertEqual(redact('RUN ok ["{\n  token = \\"SECRET-4'), 'RUN ok ["{\n  token = \\"' + REDACTED)
+        for kept in ('key = "F1"', 'monkey = "x"', 'if token == "abc" then', 'tokens = "3"', 'token = 5'):
+            self.assertEqual(redact(kept), kept)
+
+    def test_query_names_as_fields(self):
+        """a URL's query: the names that are secrets as a JSON field's are"""
+        for name in ("token", "access_token", "refresh_token", "id_token", "client_secret", "api_key", "apikey",
+                     "password", "x-api-key", "uploadToken"):
+            self.assertEqual(redact(f"GET /up?{name}=SECRET1&x=1"), f"GET /up?{name}={REDACTED}&x=1", name)
+            self.assertEqual(redact(f"GET /up?a=1&{name}=SECRET2"), f"GET /up?a=1&{name}={REDACTED}", name)
+        self.assertEqual(redact("GET /up?key=" + "k" * 32), "GET /up?key=" + REDACTED)
+        self.assertEqual(redact("url=https://h/x?access_token=SECRET4 next=/cb?state=1&id_token=S5"),
+                         f"url=https://h/x?access_token={REDACTED} next=/cb?state=1&id_token={REDACTED}")
+        for kept in ("GET /up?key=F1", "GET /up?keyword=abc&monkey=1", "GET /up?tokens=3"):
+            self.assertEqual(redact(kept), kept)
+
+    def test_long_runs_of_backslashes_take_no_time(self):
+        """no regex goes back over a long run of backslashes from every place in it (it took seconds at 40,000)"""
+        n = 40000
+        texts = ["token " + "\\" * n + '"x', '{"token":"' + "\\" * n, '{"token":"' + "\\" * n + '"x',
+                 'token = "' + "\\" * n, "[" + "\\" * n + '"token', "\\" * n + '"token":' + "\\" * n + '"v',
+                 '"{\\"token\\":\\"' + "\\" * n + "x"]
+        for text in texts:
+            start = time.perf_counter()
+            redact(text)
+            self.assertLess(time.perf_counter() - start, 1.0, text[:20])
 
 if __name__ == "__main__":
     unittest.main()
