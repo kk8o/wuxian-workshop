@@ -24,14 +24,17 @@ link); when a file of the source still cannot be removed after the copy, the who
 counts as moved and the files left in AddOns are listed ("left") and removed by settle() once they can be, the folder
 too, also when only it stayed (a program has its current folder in it: "left_folder"; a read-only folder loses that
 attribute first); a file written or changed in the source while it was copied is not removed: it stays in AddOns
-("changed_left"), the copy holds it as it was. On one volume a link moves as a link. The SavedVariables files move
-only once the folder has moved (while it waits the game still loads the addon, which would lose its settings) and the
-game process has exited: the running game writes them again at logout (the addon stays loaded until the game starts
-again), so remove() leaves them "waiting" while the game runs and settle() moves them when the caller says it has
-stopped (the daemon asks every SETTLE_EVERY seconds and when the game process goes). restore() puts the
-folder and the files back; a file the game made again meanwhile stays where it is and ours stays in the entry (kept). A
-folder of the addon's name in AddOns that holds only empty folders (what a removal left) is removed first; one with
-anything else in it is named and stays.
+("changed_left"), the copy holds it as it was. Such a move says in the manifest where it is ("moving": copying,
+removing): one the process stopped in (the App closed, the daemon killed) is seen to by settle() (the copy whole: the
+removal goes on; else the folder in AddOns is made whole from the copy and moved again) and by restore() (the folder
+in AddOns made whole from the copy first); the one whole copy is never removed. On one volume a link moves as a link.
+The SavedVariables files move only once the folder has moved (while it waits the game still loads the addon, which
+would lose its settings) and the game process has exited: the running game writes them again at logout (the addon
+stays loaded until the game starts again), so remove() leaves them "waiting" while the game runs and settle() moves
+them when the caller says it has stopped (the daemon asks every SETTLE_EVERY seconds and when the game process goes).
+restore() puts the folder and the files back; a file the game made again meanwhile stays where it is and ours stays
+in the entry (kept). A folder of the addon's name in AddOns that holds only empty folders (what a removal left) is
+removed first; one with anything else in it is named and stays.
 """
 import errno
 import json
@@ -219,11 +222,12 @@ def _write(entry, data):
 class Partly(OSError):
     """a folder moved across volumes whose source could not all be removed: the destination holds the whole copy,
     `left` the files still at the source that could not be removed (in use), `changed` those written or changed
-    while it was copied, not removed (paths relative to it, posix)"""
+    while it was copied, not removed (paths relative to it, posix); `stuck` the error of the emptied folder that
+    stayed (None when it went or files stayed)"""
 
-    def __init__(self, message, left, changed=()):
+    def __init__(self, message, left, changed=(), stuck=None):
         super().__init__(message)
-        self.left, self.changed = left, list(changed)
+        self.left, self.changed, self.stuck = left, list(changed), stuck
 
 
 class Linked(PermissionError):
@@ -399,12 +403,15 @@ def _unlink(path):
         os.remove(path)
 
 
-def _move(src, dst):
+def _move(src, dst, phase=None):
     """src (a file or folder) to dst, whose parent is made: a rename on the same volume, else a copy and then the source
     removed. OSError when it cannot be moved: nothing moved (a folder with a file in use names that file; a copy that
     failed is taken back; a folder that is or holds a link, or a file that is one, names the link: across volumes a
     link is never copied nor removed through). Partly when the copy is whole but files of the source, or the emptied
-    folder itself, could not be removed: the copy stays, the error lists the files"""
+    folder itself, could not be removed: the copy stays, the error lists the files. phase(name, files) is told where a
+    folder's move across volumes is before each step (so that one the process stops in can be told, _resume):
+    "copying" (files None) before anything is copied, "removing" (files: [posix path] of the files copied) once the
+    copy is whole, before anything of the source is removed; an OSError of it stops the move there (nothing moved)"""
     src, dst = Path(src), Path(dst)
     dst.parent.mkdir(parents=True, exist_ok=True)
     if dst.exists():
@@ -437,12 +444,20 @@ def _move(src, dst):
         raise PermissionError(errno.EACCES, f"{held.relative_to(src).as_posix()} is in use by another program: "
                                             f"nothing moved", str(held))
     before = _stamps(src)                             # what is copied: a file written meanwhile is not removed
+    if phase:
+        phase("copying", None)
     try:
         shutil.copytree(src, dst, copy_function=shutil.copy2,                  # a link made since the look stays out
                         ignore=lambda here, names: [n for n in names if is_link(Path(here) / n)])
     except OSError:
         shutil.rmtree(dst, ignore_errors=True)        # a part of a copy: the source is whole
         raise
+    if phase:
+        try:
+            phase("removing", sorted(before))
+        except OSError:                               # not known to be whole after a stop: the source stays the one
+            _drop_copy(dst)
+            raise
     left, changed, first = [], [], None
     for p in _files(src):                             # the copy is whole: every file that can go goes
         rel = p.relative_to(src).as_posix()
@@ -466,7 +481,7 @@ def _move(src, dst):
         raise Partly(f"{src.name} is copied whole to {dst}, but {'; '.join(said)}", left, changed)
     if stuck is not None:
         raise Partly(f"{src.name} is copied whole to {dst} and its files are removed, but the folder {src} stays: "
-                     f"{_stuck_why(stuck)}", [])
+                     f"{_stuck_why(stuck)}", [], stuck=stuck)
 
 
 def _stamp(path):
@@ -490,14 +505,28 @@ def _forget(path):
         pass
 
 
+def _drop_copy(folder):
+    """a copy of a folder removed (a read-only file too, not through links); whether it is gone"""
+    for p in _files(folder):
+        try:
+            _unlink(p)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return False
+    return _drop_dirs(folder) is None
+
+
 def _row(m, entry=None):
     """a removed addon as the page lists it"""
     return dict(id=m["id"], addon=m["addon"], title=m.get("title") or m["addon"], version=m.get("version"),
                 time=m["time"], folder=m["folder"], saved=m["saved"], files=len(m.get("files") or []),
                 waiting=_waits(m), kept=list(m.get("kept") or []), left=list(m.get("left") or []),
                 changed=list(m.get("changed_left") or []),
-                left_folder=bool(m.get("left_folder")), link=m.get("folder_link") if m["folder"] == "waiting" else None,
-                error=m.get("folder_error"), path=str(entry) if entry else None)
+                left_folder=bool(m.get("left_folder")), stuck_folder=bool(m.get("stuck_folder")),
+                loads=m["folder"] == "moved" and m["saved"] == "waiting" and _loads(m),
+                link=m.get("folder_link") if m["folder"] == "waiting" else None, error=m.get("folder_error"),
+                path=str(entry) if entry else None)
 
 
 def _waits(m):
@@ -516,16 +545,43 @@ def _move_saved(m, entry, game):
             m.setdefault("problems", []).append(f"{rel}: {e}")
             continue
         m.setdefault("files", []).append(rel)
+    m["files"] = (m.get("files") or []) + [rel for rel in _wtf_files(entry) if rel not in (m.get("files") or [])]
     m["saved"] = "moved"
+
+
+def _loads(m):
+    """whether a .toc of the addon is in its folder in AddOns still (one left by a move: in use, or written while it was
+    copied): the game loads what is left of it, so its SavedVariables files stay (the folder counts as moved)"""
+    try:
+        return any(p.suffix.lower() == ".toc" and p.is_file() for p in (Path(m["addons_dir"]) / m["addon"]).iterdir())
+    except OSError:
+        return False
+
+
+def _wtf_files(entry):
+    """[posix path relative to the entry's wtf] of the SavedVariables files in it: also those a manifest that was not
+    written after their move does not name (the process stopped, the disk full)"""
+    base = entry / "wtf"
+    return sorted(p.relative_to(base).as_posix() for p in _files(base)) if base.is_dir() else []
 
 
 def _move_folder(m, entry, addons):
     """the addon's folder into the entry now; it stays "waiting" when it cannot be moved (in use, a link across
     volumes). Moved across volumes with files that could not be removed: "moved", those files in m's left; the emptied
-    folder that could not be removed: left_folder"""
+    folder that could not be removed: left_folder while a program has its current folder in it (tried again),
+    stuck_folder for another reason (not waited for: removed by hand)"""
     src = Path(addons) / m["addon"]
+    dst = entry / "addon" / m["addon"]
+    if os.path.lexists(dst) and not _resume(m, entry):
+        return                                    # a move the process stopped in: moved, or the copy still stays
+
+    def phase(name, copied):                      # on disk before each step: a stop is told by it (_resume)
+        m["moving"] = name
+        if copied is not None:
+            m["copied"] = copied
+        _write(entry, m)
     try:
-        _move(src, entry / "addon" / m["addon"])
+        _move(src, dst, phase)
     except FileNotFoundError:
         m["folder"] = "gone"                      # removed by hand meanwhile
         return
@@ -534,7 +590,7 @@ def _move_folder(m, entry, addons):
         if e.left:
             m["left"] = e.left                    # (the folder too: settle sees to it after them)
         elif os.path.lexists(src) and not e.changed:
-            m["left_folder"] = True
+            m["left_folder" if e.stuck is None or _busy(e.stuck) else "stuck_folder"] = True
         if e.changed:                             # not the removal's to wait for: named, and at restore
             m["changed_left"] = sorted(set(m.get("changed_left") or []) | set(e.changed))
             m.setdefault("problems", []).extend(f"{rel}: written in AddOns while it was moved, left there"
@@ -549,15 +605,78 @@ def _move_folder(m, entry, addons):
         else:
             m.pop("folder_link", None)
         return
+    finally:
+        m.pop("moving", None)                     # (on disk until the caller writes m)
+        m.pop("copied", None)
     m["folder"] = "moved"
     m.pop("folder_error", None)
     m.pop("folder_link", None)
 
 
+def _resume(m, entry, back=False):
+    """a folder move the process stopped in (the App closed, the daemon killed, the power: the manifest still says
+    "waiting" and the entry holds a copy, whole or a part; or a move done and the manifest not written after it)
+    brought to a state that holds together, never removing the one whole copy: the folder gone from AddOns (or only
+    empty folders of it left) → moved; the copy known whole (manifest "removing") and not putting back → the removal
+    goes on as for files left (only those that are still the copy's go; settle and restore see to the rest); else
+    (copying, not known, putting back) the folder in AddOns is made whole from the copy (a file it lacks is copied
+    back, none overwritten), then the copy goes. True when the folder is whole in AddOns and the copy gone (it waits
+    to be moved again); False when moved, or the copy stays (a file that could not be put back, the folder in AddOns a
+    link or a file now: folder_error says it)"""
+    addons = Path(m["addons_dir"])
+    src, copy = addons / m["addon"], entry / "addon" / m["addon"]
+    what = _content(src, 1) if os.path.lexists(src) else []
+    if not what:
+        m["folder"] = "moved"                                     # it went whole, its manifest not written then
+        _clear_left(m, entry)                                     # (empty folders of it: as a move leaves them)
+    elif what == [""]:
+        m["folder"] = "waiting"
+        m["folder_error"] = (f"{src} is not a folder now, and {copy} holds a copy of the addon from a move that "
+                             f"stopped midway: nothing is done with either")
+        return False
+    elif m.get("moving") == "removing" and not back:
+        m["folder"] = "moved"                                     # the copy is whole: the removal goes on
+        m["left"] = sorted(set(m.get("left") or []) | {p.relative_to(src).as_posix() for p in _files(src)})
+        _clear_left(m, entry)
+        if not (m.get("left") or m.get("left_folder") or m.get("stuck_folder")):
+            m.pop("folder_error", None)
+    else:
+        lacking, failed = set(), []
+        for p in _files(copy):
+            rel = p.relative_to(copy).as_posix()
+            if os.path.lexists(src / rel):
+                continue
+            lacking.add(rel)
+            if _through_link(src, rel):
+                failed.append(f"{rel} (behind a link in AddOns now)")
+                continue
+            try:
+                (src / rel).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(p, src / rel)
+            except OSError as e:
+                failed.append(f"{rel} ({e})")
+        failed += [f"{rel} (in neither)" for rel in m.get("copied") or []
+                   if not os.path.lexists(src / rel) and rel not in lacking]
+        if failed or not _drop_copy(copy):
+            m["folder"] = "waiting"
+            m["folder_error"] = (f"a move of {m['addon']} stopped midway; {src} is made whole from the copy in {copy} "
+                                 f"before anything else, and {len(failed)} file(s) could not be put back: "
+                                 f"{', '.join(failed[:10])}" if failed else
+                                 f"a move of {m['addon']} stopped midway; {src} is whole again, but the copy in {copy} "
+                                 f"could not be removed yet")
+            return False
+        m["folder"] = "waiting"
+        m.pop("folder_error", None)
+    m.pop("moving", None)
+    m.pop("copied", None)
+    return m["folder"] == "waiting"
+
+
 def _clear_left(m, entry):
     """the files a move across volumes left in AddOns (in use then) removed now when they can be: only those that are
     still the entry's copy (one changed since stays, in m's changed_left and problems; one behind a link stays); then
-    the folder when only empty folders are left in it (left_folder while it cannot be removed yet)"""
+    the folder when only empty folders are left in it (left_folder while a program has its current folder in it,
+    stuck_folder when it cannot be removed otherwise)"""
     src = Path(m["addons_dir"]) / m["addon"]
     copy = entry / "addon" / m["addon"]
     still = []
@@ -584,10 +703,15 @@ def _clear_left(m, entry):
     else:
         m.pop("left", None)
     if stuck is not None:
-        m["left_folder"] = True                       # emptied: tried again
+        if _busy(stuck):
+            m["left_folder"] = True                   # emptied, a program's current folder: tried again
+        else:
+            m.pop("left_folder", None)                # (denied: not waited for, removed by hand)
+            m["stuck_folder"] = True
         m["folder_error"] = f"the emptied folder {src} stays: {_stuck_why(stuck)}"
     else:
         m.pop("left_folder", None)                    # gone, or something else is in it: not the removal's to wait for
+        m.pop("stuck_folder", None)
         if not still:
             m.pop("folder_error", None)
 
@@ -618,11 +742,12 @@ def _content(folder, limit=10):
 def remove(addons, name, game_runs, how, title=None, version=None, clock=time.time):
     """moves an addon an agent made (how: made()'s answer for it, None refuses) out of the AddOns folder into removed\\:
     its folder now, its SavedVariables files now when the game does not run and the folder moved, else once it has
-    exited and the folder moved (settle: while the folder waits, in use or a link, they stay where they are). The
-    entry's row ({id, addon, title, version, time, folder: moved | waiting, saved: moved | waiting, files, waiting,
-    kept, left: files in use left in AddOns, changed: files written while it was copied, left in AddOns,
-    left_folder: the emptied folder stays (in use), link: the link a folder
-    that waits is or holds ("" itself, None), error: why the folder waits or stays, path})"""
+    exited and the folder moved (settle: while the folder waits, in use or a link, or a .toc of it stays in AddOns,
+    they stay where they are). The entry's row ({id, addon, title, version, time, folder: moved | waiting, saved:
+    moved | waiting, files, waiting, kept, left: files in use left in AddOns, changed: files written while it was
+    copied, left in AddOns, left_folder: the emptied folder stays (in use: removed later), stuck_folder: the emptied
+    folder stays for another reason (removed by hand), link: the link a folder that waits is or holds ("" itself,
+    None), error: why the folder waits or stays, path})"""
     if not isinstance(name, str) or not FOLDER.match(name):
         raise MadeError(f"{name!r}: the name of an addon folder in AddOns")
     addons = Path(addons)
@@ -646,7 +771,7 @@ def remove(addons, name, game_runs, how, title=None, version=None, clock=time.ti
                  folder="waiting", saved="waiting", files=[], kept=[], restored=None)
         _write(entry, m)
         _move_folder(m, entry, addons)
-        if not game_runs and m["folder"] != "waiting":
+        if not game_runs and m["folder"] != "waiting" and not _loads(m):
             _move_saved(m, entry, addons.parent.parent)
         _write(entry, m)
         return _row(m, entry)
@@ -682,14 +807,14 @@ def settle(game_runs):
     done = []
     with _lock:
         for entry, m in entries():
-            before = (m["folder"], m["saved"], m.get("left"), m.get("left_folder"))
+            before = (m["folder"], m["saved"], m.get("left"), m.get("left_folder"), m.get("moving"))
             if m["folder"] == "waiting":
                 _move_folder(m, entry, m["addons_dir"])
             elif m.get("left") or m.get("left_folder"):
                 _clear_left(m, entry)
-            if m["saved"] == "waiting" and not game_runs and m["folder"] != "waiting":
+            if m["saved"] == "waiting" and not game_runs and m["folder"] != "waiting" and not _loads(m):
                 _move_saved(m, entry, m["game_dir"])
-            if (m["folder"], m["saved"], m.get("left"), m.get("left_folder")) != before:
+            if (m["folder"], m["saved"], m.get("left"), m.get("left_folder"), m.get("moving")) != before:
                 _write(entry, m)
                 done.append(_row(m, entry))
     return done
@@ -735,7 +860,10 @@ def restore(eid):
     folder of its name that holds only empty folders (MadeError in_use while a program holds it, addon_exists when it
     cannot be removed otherwise); a folder of its name with anything else in it: MadeError addon_exists, which names
     what is in it. Moved back across volumes with files of the entry that could not be removed: those stay in the entry
-    (left). {id, addon, folder: bool (moved back), files: [rel], kept: [rel], left: [rel], restart: True}"""
+    (left). A folder whose move stopped midway (the entry holds a copy, the manifest says waiting): the folder in AddOns
+    is made whole from the copy first (_resume; MadeError while it cannot be, the copy stays); the entry never goes
+    while anything not put back is in it. {id, addon, folder: bool (moved back), files: [rel], kept: [rel], left: [rel],
+    restart: True}"""
     entry = _entry_dir(eid)
     with _lock:
         m = _read(entry / "manifest.json")
@@ -743,6 +871,13 @@ def restore(eid):
             raise MadeError(f"{eid}: no such removed addon", 404, "not_found")
         addons = Path(m["addons_dir"])
         back = addons / m["addon"]
+        whole = False
+        if m["folder"] == "waiting" and os.path.lexists(entry / "addon" / m["addon"]):
+            whole = _resume(m, entry, back=True)      # a move that stopped midway: the folder whole in AddOns first
+            _write(entry, m)
+            if m["folder"] == "waiting" and not whole:
+                raise MadeError(f"{m['addon']} could not be put back: {m.get('folder_error')}", 409,
+                                "addon_exists" if _content(back, 1) == [""] else "in_use")
         if m["folder"] == "moved" and (m.get("left") or m.get("left_folder")):
             _clear_left(m, entry)
             _write(entry, m)
@@ -760,10 +895,11 @@ def restore(eid):
                 left = e.left + e.changed
             except OSError as e:
                 raise MadeError(f"{m['addon']} could not be put back: {e}", 409, "in_use") from None
-        folder_back = m["folder"] == "moved"
+        folder_back = m["folder"] == "moved" or whole
         wtf = Path(m["game_dir"]) / "WTF"
         put, kept = [], []
-        for rel in m.get("files") or []:
+        named = list(m.get("files") or [])
+        for rel in named + [rel for rel in _wtf_files(entry) if rel not in named]:
             src, dst = entry / "wtf" / rel, wtf / rel
             if not src.is_file():
                 continue
@@ -780,9 +916,11 @@ def restore(eid):
         m.pop("left", None)
         if left:
             m["left_in_entry"] = left
-        if kept or left:
+        rest = [r for r in _content(entry, 20) if r not in ("manifest.json", "manifest.json.tmp")]
+        stays = bool(kept or left or rest)
+        if stays:                                     # (anything not put back: never removed with the entry)
             _write(entry, m)
         else:
             shutil.rmtree(entry, ignore_errors=True)
         return dict(id=eid, addon=m["addon"], folder=folder_back, files=put, kept=kept, left=left, restart=True,
-                    path=str(entry) if kept or left else None)
+                    path=str(entry) if stays else None)

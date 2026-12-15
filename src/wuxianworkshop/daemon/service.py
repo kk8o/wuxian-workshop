@@ -2322,6 +2322,9 @@ class Service:
         elif runs:
             hint = ("the game runs: the addon stays loaded until the game starts again; its SavedVariables files are "
                     "moved once the game has exited")
+        elif row["saved"] == "waiting":
+            hint = ("its .toc stays in AddOns (in use, or written while the folder was moved): the game still loads "
+                    "what is left of it, so its SavedVariables files stay where they are until that .toc is gone")
         else:
             hint = "the game does not load it any more"
         if row["left"]:
@@ -2330,6 +2333,9 @@ class Service:
         elif row.get("left_folder"):
             hint += ("; its files are moved, but its emptied folder stays in AddOns and is removed by itself once it "
                      f"can be (left_folder): {row.get('error')}")
+        elif row.get("stuck_folder"):
+            hint += ("; its files are moved, but its emptied folder cannot be removed and stays in AddOns: remove it by "
+                     f"hand (stuck_folder): {row.get('error')}")
         if row.get("changed"):
             hint += (f"; {len(row['changed'])} file(s) were written into its folder while it was being moved: they "
                      "stay in AddOns as they are, the removed copy holds the folder as it was (changed)")

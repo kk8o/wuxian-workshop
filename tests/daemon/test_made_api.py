@@ -141,7 +141,7 @@ class MadeApi(unittest.TestCase):
         self.addon("HeldOpen")
 
         def partly(keep):
-            def move(src, dst):                                    # the copy whole, `keep` still at the source
+            def move(src, dst, *a):                                    # the copy whole, `keep` still at the source
                 Path(dst).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copytree(src, dst)
                 for p in Path(src).iterdir():
@@ -182,7 +182,7 @@ class MadeApi(unittest.TestCase):
         self.addon("Linky")
         files = self.saved("Linky")
 
-        def linked(src, dst):
+        def linked(src, dst, *a):
             raise M.Linked("Libs is a link", str(Path(src) / "Libs"), "Libs")
         with mock.patch.object(self.service, "game_runs", return_value=False), mock.patch.object(M, "_move", linked):
             row = self.post({"action": "remove", "addon": "Linky"})
@@ -196,7 +196,7 @@ class MadeApi(unittest.TestCase):
         self.assertTrue(all(p.exists() for p in files))
         self.addon("Emptied")
 
-        def emptied(src, dst):                                     # the copy whole, the source emptied but there
+        def emptied(src, dst, *a):                                     # the copy whole, the source emptied but there
             Path(dst).parent.mkdir(parents=True, exist_ok=True)
             shutil.copytree(src, dst)
             for p in Path(src).iterdir():

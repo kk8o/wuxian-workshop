@@ -32,14 +32,17 @@
      GET  /api/made                    -> {addons:[{name, title, version, how: toc | history, changed, bytes, files,
                                           saved_variables, saved_files, loaded, errors:{kept, session}, removing}],
                                           removed:[{id, addon, title, time, folder, saved: moved | waiting, files,
-                                          left, changed, left_folder, link}], game_runs, removed_dir}: the addons an
+                                          left, changed, left_folder, stuck_folder, loads, link}], game_runs,
+                                          removed_dir}: the addons an
                                           agent made (agent/made.py; /api/addons marks them made); POST {action: remove,
                                           addon} ->
                                           the removed row with game_runs and hint, {action: restore, id} -> {addon,
                                           folder, files, kept, left, hint}; left: files in use that could not be removed
                                           yet, changed: files written while it was moved, left in AddOns,
-                                          left_folder: the emptied folder that stays, link: the link a waiting folder
-                                          is or holds ("" the folder itself)
+                                          left_folder: the emptied folder that stays (in use: removed later),
+                                          stuck_folder: one that cannot be removed (removed by hand), loads: a .toc of
+                                          it stays in AddOns (its saved variables wait), link: the link a waiting
+                                          folder is or holds ("" the folder itself)
      GET  /api/update, POST {action}   -> {supported, reason, state, current, latest, size, notes, progress, error,
                                           checked}; actions check / download / apply (apply restarts the program); the
                                           state also comes with every status as status.update
@@ -1681,10 +1684,12 @@ function appState() {
           text = t('{name} 含链接 {path}，跨盘不能移走，插件与存档变量都没动，游戏仍会加载它；去掉链接后自动移除，也可以手动移走。',
                    { name, path: r.link ? name + '/' + r.link : name });
         else if (r.folder === 'waiting') text = t('{name} 的文件夹被占用，插件与存档变量都没动，游戏仍会加载它；能移动时自动移除。', { name });
-        else text = r.game_runs ? t('已移除 {name}：重启游戏前仍会加载，存档变量在游戏退出后移走。', { name })
-                                : t('已移除 {name}：插件与存档变量已移到本机保存。', { name });
+        else if (r.game_runs) text = t('已移除 {name}：重启游戏前仍会加载，存档变量在游戏退出后移走。', { name });
+        else if (r.loads) text = t('已移除 {name}：AddOns 里还留着它的 .toc，游戏仍会加载；删掉后再移走存档变量。', { name });
+        else text = t('已移除 {name}：插件与存档变量已移到本机保存。', { name });
         if (r.left && r.left.length) text += t('{n} 个文件被占用，暂时删不掉；关掉占用它的程序（常见是游戏或编辑器）后自动清理。', { n: r.left.length });
         else if (r.left_folder) text += t('文件已移走，空文件夹暂时删不掉，之后自动删除。');
+        else if (r.stuck_folder) text += t('文件已移走，空文件夹删不掉，请手动删除。');
         if (r.changed && r.changed.length) text += t('{n} 个文件在移动期间被写入，留在 AddOns 原处；移走的是移动开始时的样子。', { n: r.changed.length });
         this.made.result = text;
         this.say(t('已移除 {name}', { name }));

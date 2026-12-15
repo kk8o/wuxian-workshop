@@ -145,11 +145,11 @@ class Made(unittest.TestCase):
         real = M._move
         calls = []
 
-        def move(src, dst):
+        def move(src, dst, *a):
             calls.append(Path(src).name)
             if Path(src).name == "Busy" and len(calls) == 1:
                 raise PermissionError(32, "in use")
-            return real(src, dst)
+            return real(src, dst, *a)
         with mock.patch.object(M, "_move", move):
             row = M.remove(self.addons, "Busy", False, "toc")
             self.assertEqual(row["folder"], "waiting")
@@ -347,11 +347,11 @@ class Made(unittest.TestCase):
         real = M._move
         calls = []
 
-        def move(src, dst):
+        def move(src, dst, *a):
             if Path(src).name == "Busy2" and not calls:
                 calls.append(src)
                 raise PermissionError(32, "in use")
-            return real(src, dst)
+            return real(src, dst, *a)
         with mock.patch.object(M, "_move", move):
             row = M.remove(self.addons, "Busy2", False, "toc")
             self.assertEqual((row["folder"], row["saved"]), ("waiting", "waiting"))
@@ -377,8 +377,9 @@ class Made(unittest.TestCase):
         self.assertEqual(self.tree(folder), whole)
 
     def test_an_empty_folder_that_cannot_be_removed_says_why(self):
-        """an emptied folder that stays for another reason than a program's current folder: the reason is said, and
-        restore does not ask to close a terminal"""
+        """an emptied folder that stays for another reason than a program's current folder: the reason is said, it is
+        not waited for (stuck_folder: removed by hand, not "later by itself"), and restore does not ask to close a
+        terminal"""
         folder, whole = self.addon_of_five("Stuck")
         real = os.rmdir
 
@@ -389,9 +390,12 @@ class Made(unittest.TestCase):
         with self.cross_volume(), mock.patch.object(M.os, "rmdir", rmdir), \
                 mock.patch.object(M.os, "chmod", lambda *a, **k: None):
             row = M.remove(self.addons, "Stuck", False, "toc")
-            self.assertEqual((row["folder"], row["left_folder"]), ("moved", True))
+            self.assertEqual((row["folder"], row["left_folder"], row["stuck_folder"], row["waiting"]),
+                             ("moved", False, True, False))
             self.assertIn("cannot be removed", row["error"])
             self.assertNotIn("current folder", row["error"])
+            self.assertFalse(M.waiting())
+            self.assertEqual(M.settle(False), [])
             with self.assertRaises(M.MadeError) as cm:
                 M.restore(row["id"])
         self.assertEqual(cm.exception.code, "addon_exists")
@@ -424,6 +428,159 @@ class Made(unittest.TestCase):
         self.assertEqual(cm.exception.code, "addon_exists")
         self.assertIn("New.lua", str(cm.exception))
         self.assertEqual(M.settle(False), [])
+
+    def test_across_volumes_a_toc_left_in_addons_keeps_the_saved_variables(self):
+        """the .toc written while the folder was copied (an agent still editing it) stays in AddOns: the game still
+        loads what is left of the addon, so its SavedVariables files stay too (waiting) until that .toc is gone"""
+        folder, whole = self.addon_of_five("Edited2")
+        files = self.saved("Edited2")
+        real = M.shutil.copytree
+
+        def copytree(src, dst, *a, **k):
+            out = real(src, dst, *a, **k)
+            if Path(src) == folder:
+                (folder / "Edited2.toc").write_text("## Interface: 16001\n## Version: 2\n", encoding="utf-8")
+            return out
+        with self.cross_volume(), mock.patch.object(M.shutil, "copytree", copytree):
+            row = M.remove(self.addons, "Edited2", False, "toc")
+        self.assertEqual((row["folder"], row["saved"], row["changed"], row["waiting"], row["loads"]),
+                         ("moved", "waiting", ["Edited2.toc"], True, True))
+        self.assertTrue(all(p.exists() for p in files))
+        self.assertEqual(M.settle(False), [])                                  # still loaded: they stay
+        self.assertTrue(all(p.exists() for p in files))
+        (folder / "Edited2.toc").unlink()                                       # the player takes it out
+        self.assertEqual([(r["saved"], r["files"], r["waiting"]) for r in M.settle(False)], [("moved", 3, False)])
+        self.assertFalse(any(p.exists() for p in files))
+
+    # --- a move the process stopped in ---------------------------------------------------------------------------------
+
+    @contextlib.contextmanager
+    def dies(self, name, at):
+        """the process stops (closed, killed: no OSError, nothing after it runs) at the at-th call of M.<name>
+        (M.shutil.<name> when M has none)"""
+        owner = M if hasattr(M, name) else M.shutil
+        real = getattr(owner, name)
+        n = []
+
+        def dying(*a, **k):
+            n.append(a)
+            if len(n) == at:
+                raise KeyboardInterrupt("the process stops here")
+            return real(*a, **k)
+        with mock.patch.object(owner, name, dying):
+            yield
+
+    def stopped(self, name, at):
+        """a removal across volumes of an addon with SavedVariables that stops at the at-th call of name: (its folder,
+        its files, its SavedVariables files, the entry)"""
+        folder, whole = self.addon_of_five("Mine")
+        saved = self.saved("Mine")
+        with self.cross_volume(), self.dies(name, at):
+            with self.assertRaises(KeyboardInterrupt):
+                M.remove(self.addons, "Mine", False, "toc")
+        entry = next(M.removed_dir().iterdir())
+        return folder, whole, saved, entry
+
+    def manifest(self, entry):
+        return json.loads((entry / "manifest.json").read_text(encoding="utf-8"))
+
+    def test_a_removal_stopped_while_removing_goes_on_at_settle(self):
+        folder, whole, saved, entry = self.stopped("_unlink", 2)
+        self.assertEqual(self.tree(entry / "addon" / "Mine"), whole)              # the copy is whole
+        self.assertNotEqual(self.tree(folder), whole)                             # AddOns lacks files
+        self.assertEqual((self.manifest(entry)["folder"], self.manifest(entry)["moving"]), ("waiting", "removing"))
+        with self.cross_volume():
+            done = M.settle(False)
+            self.assertEqual([(r["folder"], r["saved"], r["waiting"]) for r in done], [("moved", "moved", False)])
+            self.assertFalse(folder.exists())
+            self.assertEqual(self.tree(entry / "addon" / "Mine"), whole)
+            self.assertNotIn("moving", self.manifest(entry))
+            res = M.restore(entry.name)
+        self.assertEqual((res["folder"], len(res["files"]), res["path"]), (True, 3, None))
+        self.assertEqual(self.tree(folder), whole)
+        self.assertTrue(all(p.exists() for p in saved))
+        self.assertFalse(entry.exists())
+
+    def test_restore_after_a_removal_stopped_midway_puts_it_back_whole(self):
+        """put back before settle saw to it: the files AddOns lacks come from the copy, the copy is never removed
+        before the folder is whole"""
+        folder, whole, saved, entry = self.stopped("_unlink", 3)
+        with self.cross_volume():
+            res = M.restore(entry.name)
+        self.assertEqual((res["folder"], res["path"]), (True, None))
+        self.assertEqual(self.tree(folder), whole)
+        self.assertTrue(all(p.exists() for p in saved))                          # never moved: still there
+        self.assertFalse(entry.exists())
+        self.assertFalse(M.waiting())
+
+    def test_restore_keeps_the_copy_while_a_file_cannot_be_put_back(self):
+        folder, whole, saved, entry = self.stopped("_unlink", 2)
+
+        def copy2(a, b, *k, **kw):
+            raise OSError(errno.ENOSPC, "No space left on device", str(b))
+        with self.cross_volume(), mock.patch.object(M.shutil, "copy2", copy2):
+            with self.assertRaises(M.MadeError) as cm:
+                M.restore(entry.name)
+        self.assertEqual(cm.exception.code, "in_use")
+        self.assertIn("could not be put back", str(cm.exception))
+        self.assertEqual(self.tree(entry / "addon" / "Mine"), whole)              # the one whole copy stays
+        with self.cross_volume():
+            M.restore(entry.name)
+        self.assertEqual(self.tree(folder), whole)
+        self.assertFalse(entry.exists())
+
+    def test_a_removal_stopped_while_copying_starts_again(self):
+        folder, whole, saved, entry = self.stopped("copy2", 3)
+        self.assertEqual(self.tree(folder), whole)                               # nothing removed yet
+        self.assertTrue((entry / "addon" / "Mine").is_dir())                     # a part of a copy
+        self.assertEqual(self.manifest(entry)["moving"], "copying")
+        with self.cross_volume():
+            done = M.settle(False)
+        self.assertEqual([(r["folder"], r["saved"]) for r in done], [("moved", "moved")])
+        self.assertFalse(folder.exists())
+        self.assertEqual(self.tree(entry / "addon" / "Mine"), whole)
+
+    def test_a_removal_stopped_midway_before_its_stage_was_kept(self):
+        """an entry of a removal that stopped before its manifest said where it was (an older version's): the folder in
+        AddOns made whole from the copy, the copy dropped, the move done again"""
+        folder, whole, saved, entry = self.stopped("_unlink", 2)
+        m = self.manifest(entry)
+        del m["moving"], m["copied"]
+        (entry / "manifest.json").write_text(json.dumps(m), encoding="utf-8")
+        with self.cross_volume():
+            done = M.settle(False)
+        self.assertEqual([(r["folder"], r["saved"]) for r in done], [("moved", "moved")])
+        self.assertFalse(folder.exists())
+        self.assertEqual(self.tree(entry / "addon" / "Mine"), whole)
+
+    def test_a_manifest_not_written_after_the_move(self):
+        """the folder and the SavedVariables files moved, then the manifest could not be written (the disk full):
+        settle sees the folder gone and names the files; restore puts all of them back, before settle too"""
+        for settle_first in (True, False):
+            with self.subTest(settle_first=settle_first):
+                folder = self.addon(f"Gone{settle_first}")
+                whole = self.tree(folder)
+                saved = self.saved(folder.name)
+                real = M._write
+                n = []
+
+                def write(entry, data):
+                    n.append(1)
+                    if len(n) == 2:
+                        raise OSError(errno.ENOSPC, "No space left on device")
+                    return real(entry, data)
+                with mock.patch.object(M, "_write", write), self.assertRaises(OSError):
+                    M.remove(self.addons, folder.name, False, "toc")
+                entry = next(e for e in M.removed_dir().iterdir() if e.name.endswith(folder.name))
+                self.assertFalse(folder.exists())
+                if settle_first:
+                    done = M.settle(False)
+                    self.assertEqual([(r["folder"], r["saved"], r["files"]) for r in done], [("moved", "moved", 3)])
+                res = M.restore(entry.name)
+                self.assertEqual((res["folder"], len(res["files"])), (True, 3))
+                self.assertEqual(self.tree(folder), whole)
+                self.assertTrue(all(p.exists() for p in saved))
+                self.assertFalse(entry.exists())
 
     # --- links: a junction or symbolic link is never reached through -------------------------------------------------
 
