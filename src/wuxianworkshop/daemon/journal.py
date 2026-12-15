@@ -1,7 +1,8 @@
 """The daemon's log: the last CAPACITY entries in a ring with monotonic ids, each appended to logs/debug.log as it comes
-(the format of agent/debuglog.py, which keeps the file open and rotates it to debug.log.1 past 10 MB) and handed to the subscribers (the SSE connections) through their asyncio loop. The
-EVENT entries have a ring of their own (EVENT_CAPACITY): an addon that emits a lot must not push the errors and the run
-results out of the log.
+(the format of agent/debuglog.py, which keeps the file open and rotates it to debug.log.1 past 10 MB) and handed to
+the subscribers (the SSE connections) through their asyncio loop, in id order also when threads add at once. The EVENT
+entries have a ring of their own (EVENT_CAPACITY): an addon that emits a lot must not push the errors and the run results
+out of the log.
 
 An entry is {"id", "t", "kind", "text", "addon", "job"}: kind is one of api.LOG_KINDS (the addon's debug kinds, the
 companion's notes as INFO), addon the first "Interface/AddOns/<name>/" in the text, job the id of a RUN result. An EVENT
@@ -113,16 +114,17 @@ class Journal:
             if len(ring) == ring.maxlen:
                 self.lost[kind == "EVENT"] = ring[0]["id"]
             ring.append(entry)
-            subscribers = list(self.subscribers.values())
-        if self.write is not None:
+            # handed on under the lock, in id order: an entry another thread numbered later must not reach a subscriber
+            # first (the SSE stream and the page drop an id not above the last one). call_soon_threadsafe only queues
+            for loop, callback in self.subscribers.values():
+                try:
+                    loop.call_soon_threadsafe(callback, entry)
+                except RuntimeError:          # the loop is closed: the connection is gone anyway
+                    pass
+        if self.write is not None:            # (outside the lock: a write waits for the disk)
             try:
                 self.write(kind, text)
             except (OSError, ValueError):     # a full disk, or text the file cannot take
-                pass
-        for loop, callback in subscribers:
-            try:
-                loop.call_soon_threadsafe(callback, entry)
-            except RuntimeError:              # the loop is closed: the connection is gone anyway
                 pass
         return entry
 

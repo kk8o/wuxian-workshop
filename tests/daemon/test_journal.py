@@ -2,6 +2,8 @@
 import asyncio
 import json
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -222,6 +224,41 @@ class JournalRing(unittest.TestCase):
 
         asyncio.run(main())
         self.assertEqual([e["text"] for e in got], ["one"])
+
+    def test_subscribers_get_the_ids_in_order_from_any_thread(self):
+        """W2-2: an entry whose debug.log write is slow (the disk) must not reach a subscriber after one another thread
+        numbered later: the SSE stream and the page drop an id not above the last one, and the entry was never shown"""
+        with tempfile.TemporaryDirectory() as tmp:
+            j = Journal(Path(tmp) / "debug.log", capacity=10)
+            write, later_added = j.write, threading.Event()
+
+            def slow_write(kind, text):           # the first entry's write waits for the second entry to be added
+                if text == "first":
+                    later_added.wait(5)
+                write(kind, text)
+            j.write = slow_write
+            loop = asyncio.new_event_loop()
+            runner = threading.Thread(target=loop.run_forever, daemon=True)
+            runner.start()
+            got = []
+            try:
+                j.subscribe(loop, lambda e: got.append(e["id"]))
+                first = threading.Thread(target=j.add, args=("OUT", "first"))
+                first.start()
+                deadline = time.monotonic() + 5
+                while j.next_id < 2 and time.monotonic() < deadline:     # the first has its id, its write waits
+                    time.sleep(0.001)
+                j.add("INFO", "second")
+                later_added.set()
+                first.join(5)
+                asyncio.run_coroutine_threadsafe(asyncio.sleep(0.05), loop).result(5)
+            finally:
+                loop.call_soon_threadsafe(loop.stop)
+                runner.join(5)
+                loop.close()
+                j.write = write               # (the file's own close)
+                j.close()
+        self.assertEqual(got, [1, 2])
 
 
 if __name__ == "__main__":

@@ -1,7 +1,8 @@
 """The page's log list at volume: the fake daemon's ?tail=1 (the daemon's shape: the newest N, oldest first, next = the id after
 the last), and app.js's log handling run under Node (skipped without it): entries from the stream are queued and land once per
-animation frame (a timer while the window is hidden), duplicates go by id, the kept list is trimmed in blocks, the counts follow
-pushes and trims, and only the last LOG_ROWS of the filtered list are rendered, on 开发台 only."""
+animation frame (a timer while the window is hidden), duplicates go by id (one that came late is kept, in its place), the
+kept list is trimmed in blocks, the counts follow pushes and trims, and only the last LOG_ROWS of the filtered list are
+rendered, on 开发台 only."""
 import json
 import shutil
 import subprocess
@@ -145,6 +146,20 @@ out.hidden.total_after = st.logTotal;
 out.hidden.lastId = st.lastId;
 document.hidden = false;
 
+// an entry that came late (numbered before one that came first): shown in its place, not dropped as a duplicate; a
+// real duplicate and an id of what was cut long ago still are
+st.page = 'dev';
+const top0 = st.lastId, total0 = st.logTotal;
+st.pushLog({ id: top0 + 2, t: 0, kind: 'OUT', text: 'second' });
+st.pushLog({ id: top0 + 1, t: 0, kind: 'OUT', text: 'first' });
+st.pushLog({ id: top0 + 1, t: 0, kind: 'OUT', text: 'again' });
+st.pushLog({ id: 5, t: 0, kind: 'OUT', text: 'cut long ago' });
+frame();
+out.late = { last: st.visibleLogs.slice(-2).map(e => e.text), lastId: st.lastId - top0, added: st.logTotal - total0 };
+st.pushLog({ id: top0 + 1, t: 0, kind: 'OUT', text: 'once more' });
+frame();
+out.late.after = st.logTotal - total0;
+
 // clear keeps the last id (the stream's replay is not shown again); a new daemon starts over
 st.clearLogs();
 st.pushLog({ id: st.lastId, t: 0, kind: 'OUT', text: 'replayed' });
@@ -216,6 +231,9 @@ class PageLogs(unittest.TestCase):
         self.assertEqual(h["timers"], 1)
         self.assertEqual(h["total_after"], h["total_before"] + 2)
         self.assertEqual(h["lastId"], self.out["status"]["lastId"] + 2)
+
+    def test_an_entry_that_came_late(self):
+        self.assertEqual(self.out["late"], {"last": ["first", "second"], "lastId": 2, "added": 2, "after": 2})
 
     def test_clear_and_restart(self):
         self.assertEqual(self.out["cleared"], {"total": 0, "errs": 0})

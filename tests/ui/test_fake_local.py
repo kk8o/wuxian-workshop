@@ -29,7 +29,6 @@ class Local(unittest.TestCase):
     def setUp(self):
         self.fake = F.Fake(token="t0ken", seed=1, mode=self.mode, extension_approval=self.approval, rotate=12)
         self.addCleanup(self.fake.close)
-        self.addCleanup(F.shutil.rmtree, self.fake.new_addons, True)
         self.client = TestClient(F.create_app(self.fake, ticker=False), base_url="http://127.0.0.1")
         self.client.__enter__()
         self.addCleanup(self.client.__exit__, None, None, None)
@@ -218,7 +217,6 @@ class CommandLine(unittest.TestCase):
     def test_the_defaults(self):
         fake = F.Fake(token="t0ken", seed=1)
         self.addCleanup(fake.close)
-        self.addCleanup(F.shutil.rmtree, fake.new_addons, True)
         self.assertEqual((fake.mode, fake.extension_approval, fake.rotate), ("developer", "ask", 400))
         self.assertEqual(fake.settings["extension_approval"], "ask")
         text = Path(F.__file__).read_text(encoding="utf-8")
@@ -229,7 +227,6 @@ class CommandLine(unittest.TestCase):
     def test_a_value_it_does_not_know_is_ask(self):
         fake = F.Fake(token="t0ken", seed=1, extension_approval="developer")
         self.addCleanup(fake.close)
-        self.addCleanup(F.shutil.rmtree, fake.new_addons, True)
         self.assertEqual((fake.extension_approval, fake.settings["extension_approval"]), ("ask", "ask"))
 
 

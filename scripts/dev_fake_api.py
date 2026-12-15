@@ -112,6 +112,7 @@ import sys
 import tempfile
 import threading
 import time
+import weakref
 from pathlib import Path
 
 from starlette.applications import Starlette
@@ -188,6 +189,11 @@ def api_version():
         return None
 
 
+def _drop_folders(*folders):
+    for folder in folders:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
 class Fake:
     """the pretend daemon's state: logs (a ring of 5,000), subscribers, settings, the link that comes and goes"""
 
@@ -235,6 +241,9 @@ class Fake:
         self.n = 0
         self.snaps = Path(tempfile.mkdtemp(prefix="wuxian-fake-snaps-"))
         self.new_addons = Path(tempfile.mkdtemp(prefix="wuxian-fake-addons-"))     # 新建插件 makes them here
+        # both go with close(), else when this Fake is collected or the process ends (a test that never closes it):
+        # every one left them in %TEMP% (12-15: 6,446 of them)
+        self._folders = weakref.finalize(self, _drop_folders, self.snaps, self.new_addons)
         self.update = dict(supported=True, reason="", state="available", current=__version__, latest="9.9.9",
                            size=46_210_000, progress=0, error="", checked=self.started, feed="(fake)",
                            notes="## 9.9.9\n- （假数据）开发用的更新说明：一行一个改动\n- 第二个改动\n"
@@ -1717,7 +1726,8 @@ class Fake:
         return {"watched": list(self.watch)}
 
     def close(self):
-        shutil.rmtree(self.snaps, ignore_errors=True)
+        """its temporary folders (the snaps, the addons 新建插件 made) removed"""
+        self._folders()
 
 
 # ---- the ASGI app
@@ -2185,6 +2195,7 @@ class Handle:
     def stop(self):
         self.server.should_exit = True
         self.thread.join(timeout=5)
+        self.fake.close()
 
 
 def start_in_thread(port=0, token=None, quiet=True, ticker=True):

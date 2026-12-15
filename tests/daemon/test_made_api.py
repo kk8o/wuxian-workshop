@@ -137,7 +137,7 @@ class MadeApi(unittest.TestCase):
     def test_files_in_use_are_said_and_left_listed(self):
         """a move across volumes that could not remove a file in use: remove's row lists it (left) and its hint says
         it goes by itself once the program holding it closes it; a restore that leaves files of the entry's copy says
-        they stay in the entry"""
+        they stay in the entry until they are let go, and settle_made removes them then"""
         self.addon("HeldOpen")
 
         def partly(keep):
@@ -164,8 +164,13 @@ class MadeApi(unittest.TestCase):
             back = self.post({"action": "restore", "id": row["id"]})
         self.assertEqual(back["left"], ["HeldOpen.toc"])
         self.assertIn("1 file(s) of the removed copy are in use by another program", back["hint"])
+        self.assertIn("removed by themselves once it closes them", back["hint"])
         self.assertIn(back["path"], back["hint"])
         self.assertTrue((self.addons / "HeldOpen" / "HeldOpen.lua").is_file())
+        self.service.settle_made()                                     # let go: removed from the entry, the entry too
+        self.assertFalse(Path(back["path"]).exists())
+        logs = [e["text"] for e in request(self.handle, "GET", "/api/logs?limit=1000")["entries"]]
+        self.assertTrue(any("addon HeldOpen put back: what it left in removed" in t for t in logs))
         plain = self.addon("NothingHeld")
         with mock.patch.object(self.service, "game_runs", return_value=False):
             row = self.post({"action": "remove", "addon": "NothingHeld"})

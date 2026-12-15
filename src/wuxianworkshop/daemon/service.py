@@ -175,10 +175,12 @@ class Service:
         self.updater, self.update_checks = updater, None      # updater.Updater; made in start() unless given
         self.content, self.content_checks = None, None        # content.ContentUpdater: newer content packs
         # the extension catalog: the one kept on disk from start() on, read again in the background every CATALOG_AGE
-        # (read_catalog; None: the real daemon's, as sync_addons) and when the 扩展 page looks: status's versions know
-        # it without the page and never wait for the website
+        # (read_catalog) and when the 扩展 page looks: status's versions know it without the page and never wait for the
+        # website. read_catalog also lets the daemon check the website for content packs and the program's updates by
+        # itself; None: the real daemon's (as sync_addons), never an isolated test instance's (WUXIAN_MUTEX): a test's
+        # daemon does not reach wuxianwow.com by itself (W2: one that lived past 40 s asked for the content manifest)
         self.ext_catalog = extensions.Catalog(store=extensions.catalog_store())
-        self.read_catalog = sync_addons if read_catalog is None else bool(read_catalog)
+        self.read_catalog = (sync_addons and not isolated()) if read_catalog is None else bool(read_catalog)
         self.catalog_checks = None
         self.local_mcp = None        # the daemon's own /mcp server (set by the server): its connections, its WuxianKit tools
         self.mcp_lazy = None         # the server.LazyMcp that builds it after the daemon listens (None: no MCP)
@@ -279,10 +281,11 @@ class Service:
         self.thread.start()
         if self.updater is None:
             self.updater = Updater(note=lambda text: self.journal.add("INFO", text))
-        if self.updater.supported:
+        if self.updater.supported and self.read_catalog:
             self.update_checks = Scheduler(self.updater.check).start()
         self.content = content.ContentUpdater(content.PACKS, note=lambda text: self.journal.add("INFO", text))
-        self.content_checks = Scheduler(self.content.check, first=40, name="wuxian-content").start()
+        if self.read_catalog:
+            self.content_checks = Scheduler(self.content.check, first=40, name="wuxian-content").start()
         if self.sync_addons_on:
             self.addon_sync = Scheduler(self.sync_addons, first=8, every=30, name="wuxian-addons").start()
         self.made_checks = Scheduler(self.settle_made, first=made.SETTLE_EVERY, every=made.SETTLE_EVERY,
@@ -2226,7 +2229,7 @@ class Service:
 
     def settle_made(self):
         """(a background thread) what removals left waiting: a folder that was in use, the SavedVariables files once
-        the game has exited"""
+        the game has exited; what an addon put back left in its entry (files that were in use)"""
         if self.closed:
             return
         try:
@@ -2237,6 +2240,12 @@ class Service:
             self.journal.add("INFO", f"removed addons: {e}")
             return
         for row in done:
+            if row.get("restored"):
+                self.journal.add("INFO", f"addon {row['addon']} put back: " + (
+                    f"{len(row['left'])} file(s) still in use stay in {row['path']}" if row["left"] else
+                    f"the files in use are removed from {row['path']}" if row["path"] else
+                    "what it left in removed\\ is removed"))
+                continue
             self.journal.add("INFO", f"removed addon {row['addon']}: folder {row['folder']}, SavedVariables "
                                      f"{row['saved']} ({row['files']} files) in {row['path']}")
 
@@ -2343,7 +2352,7 @@ class Service:
 
     async def made_restore(self, eid):
         """(the App's 恢复) a removed addon back where it was (agent/made.py restore); files of the entry's copy that
-        were in use stay in the entry (left)"""
+        were in use stay in the entry (left) until settle_made removes them"""
         try:
             res = await asyncio.to_thread(made.restore, eid)
         except made.MadeError as e:
@@ -2351,11 +2360,16 @@ class Service:
         self.journal.add("INFO", f"removed addon {res['addon']} put back ({len(res['files'])} SavedVariables files"
                                  + (f"; {len(res['kept'])} kept in {res['path']}: the game made them again" if res["kept"] else "")
                                  + (f"; {len(res['left'])} files in use left in {res['path']}" if res["left"] else "")
+                                 + (f"; {len(res['changed'])} files written while it was put back left in {res['path']}"
+                                    if res["changed"] else "")
                                  + ")")
         hint = "the game finds it when it starts again"
         if res["left"]:
-            hint += (f"; {len(res['left'])} file(s) of the removed copy are in use by another program (often the game "
-                     f"or an editor) and stay in {res['path']} (left): delete them there once it closes them")
+            hint += (f"; {len(res['left'])} file(s) of the removed copy are in use by another program (often an editor) "
+                     f"and stay in {res['path']} for now (left): they are removed by themselves once it closes them")
+        if res["changed"]:
+            hint += (f"; {len(res['changed'])} file(s) of the removed copy were written while it was being put back: "
+                     f"they stay in {res['path']} as they are (changed)")
         return dict(res, hint=hint)
 
     async def errors(self, addon=None, limit=100, game_dir=None):

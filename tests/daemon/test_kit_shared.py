@@ -44,6 +44,14 @@ class SharedTableApi(unittest.TestCase):
         cls.handle.service.addon_api = cls.game.addon_api
         (addons / "WuxianKit").mkdir()
         (addons / "WuxianKit" / "WuxianKit.toc").write_text("## Interface: 16001\n## Version: 0.4.0\n", encoding="utf-8")
+        # the daemon's own round of reconciling the local apps once the link is up (owed at its start: kit.local.set,
+        # kit.apps) goes first: else it can fall between a test's count of what the game was asked and its look
+        apps, end = cls.handle.service.apps, time.monotonic() + 20
+        while (apps.reconcile_owed or apps.reconciled is None) and time.monotonic() < end:
+            time.sleep(0.02)
+        if apps.reconcile_owed or apps.reconciled is None:
+            cls.tearDownClass()
+            raise AssertionError("the daemon's first round of reconciling the local apps did not end within 20 s")
 
     @classmethod
     def tearDownClass(cls):

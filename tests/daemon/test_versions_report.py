@@ -249,7 +249,9 @@ class Versions(unittest.TestCase):
                 svc.thread.join(1)
             return {c.kwargs.get("name"): c for c in scheduler.call_args_list}
         self.assertFalse(self.svc.read_catalog)                                     # (not the real daemon)
-        self.assertNotIn("wuxian-catalog", start(self.svc))
+        made = start(self.svc)
+        self.assertNotIn("wuxian-catalog", made)
+        self.assertNotIn("wuxian-content", made)                                     # nor the content packs (W2)
         items = self.items()
         self.assertEqual((items["wuxiankit"]["state"], items["wuxiankit"]["latest"]), ("update", "0.10.1"))
         self.assertIn("update WuxianKit to 0.10.1", items["wuxiankit"]["text"])
@@ -263,9 +265,19 @@ class Versions(unittest.TestCase):
         self.assertEqual(len(reads), 2)
         self.assertFalse(Service(lambda on_debug, log: Worker(), journal=Journal(), sync_addons=True,
                                  read_catalog=False).read_catalog)
-        real = Service(lambda on_debug, log: Worker(), journal=Journal(), sync_addons=True)
+        with mock.patch.dict(os.environ):
+            os.environ.pop("WUXIAN_MUTEX", None)                                    # (a run that isolates itself)
+            real = Service(lambda on_debug, log: Worker(), journal=Journal(), sync_addons=True)
         self.assertTrue(real.read_catalog)
-        made = start(real)["wuxian-catalog"]
+        with mock.patch.dict(os.environ, {"WUXIAN_MUTEX": "Local\\WuxianTestVersionsIsolated"}):
+            isolated = Service(lambda on_debug, log: Worker(), journal=Journal(), sync_addons=True)
+        self.assertFalse(isolated.read_catalog)                                     # a test instance: never by itself
+        made = start(isolated)
+        self.assertNotIn("wuxian-catalog", made)
+        self.assertNotIn("wuxian-content", made)
+        made = start(real)
+        self.assertIn("wuxian-content", made)
+        made = made["wuxian-catalog"]
         self.assertEqual((made.args[0], made.kwargs["first"], made.kwargs["every"]),
                          (real.catalog.catalog_check, service.CATALOG_FIRST, real.catalog.CATALOG_AGE))
 

@@ -307,6 +307,79 @@ class Made(unittest.TestCase):
         self.assertEqual(m["left_in_entry"], ["c.lua"])
         self.assertEqual(M.removed(), [])
 
+    def test_what_a_put_back_left_in_the_entry_goes_once_it_can(self):
+        """files of the entry's copy in use when it was put back across volumes are removed by settle() once they are
+        let go, as with a removal's; then the entry goes, nothing else being in it"""
+        folder, whole = self.addon_of_five("Later")
+        row = M.remove(self.addons, "Later", False, "toc")
+        entry = Path(row["path"])
+        copy = entry / "addon" / "Later"
+        with self.cross_volume():
+            with self.held(copy / "c.lua", seen=False), self.held(copy / "ui" / "z_locked.lua", seen=False):
+                res = M.restore(row["id"])
+                self.assertEqual((res["left"], res["changed"], res["path"]), (["c.lua", "ui/z_locked.lua"], [], str(entry)))
+                self.assertTrue(M.waiting())                                 # the daemon keeps looking
+                self.assertEqual(M.settle(True), [])                         # still held: nothing to say
+            with self.held(copy / "ui" / "z_locked.lua", seen=False):
+                [done] = M.settle(True)                                      # one let go
+                self.assertEqual((done["restored"], done["left"], done["path"]), (True, ["ui/z_locked.lua"], str(entry)))
+                self.assertEqual(self.tree(copy), {"ui/z_locked.lua": whole["ui/z_locked.lua"]})
+            [done] = M.settle(True)                                          # the other: the entry goes with it
+        self.assertEqual((done["restored"], done["left"], done["path"]), (True, [], None))
+        self.assertFalse(entry.exists())
+        self.assertFalse(M.waiting())
+        self.assertEqual(self.tree(folder), whole)                           # what was put back is untouched
+
+    def test_an_emptied_entry_a_program_is_in_goes_later(self):
+        """put back across volumes, the copy's emptied folder stays while a program has its current folder in it: the
+        entry waits (entry_left) and settle() removes it once it can"""
+        folder, whole = self.addon_of_five("Cwd")
+        row = M.remove(self.addons, "Cwd", False, "toc")
+        entry = Path(row["path"])
+        copy = entry / "addon" / "Cwd"
+        real, busy = os.rmdir, [True]
+
+        def rmdir(p, *a, **k):
+            if busy[0] and Path(p) == copy:
+                raise PermissionError(errno.EBUSY, "in use", str(p), 32)
+            return real(p, *a, **k)
+        with self.cross_volume(), mock.patch.object(M.os, "rmdir", rmdir):
+            res = M.restore(row["id"])
+            self.assertEqual((res["folder"], res["left"], res["path"]), (True, [], str(entry)))
+            m = json.loads((entry / "manifest.json").read_text(encoding="utf-8"))
+            self.assertIs(m["entry_left"], True)
+            self.assertTrue(M.waiting())
+            self.assertEqual(M.settle(True), [])
+            busy[0] = False
+            [done] = M.settle(True)
+        self.assertEqual((done["restored"], done["path"]), (True, None))
+        self.assertFalse(entry.exists())
+        self.assertEqual(self.tree(folder), whole)
+
+    def test_a_file_left_in_the_entry_and_changed_since_stays(self):
+        """only a file as it was when it was put back goes: one changed in the entry since stays and is said; kept
+        SavedVariables files keep the entry"""
+        folder, whole = self.addon_of_five("Edited")
+        self.saved("Edited")
+        row = M.remove(self.addons, "Edited", False, "toc")
+        entry = Path(row["path"])
+        copy = entry / "addon" / "Edited"
+        self.saved("Edited")                                                 # the game made them again: ours kept in the entry
+        with self.cross_volume():
+            with self.held(copy / "b.lua", seen=False), self.held(copy / "c.lua", seen=False):
+                res = M.restore(row["id"])
+                self.assertEqual((res["left"], len(res["kept"])), (["b.lua", "c.lua"], 3))
+            os.utime(copy / "b.lua", ns=(0, 10 ** 18))                       # an editor saved it meanwhile
+            [done] = M.settle(True)
+        self.assertEqual((done["left"], done["changed"], done["path"]), ([], ["b.lua"], str(entry)))
+        self.assertEqual(self.tree(copy), {"b.lua": whole["b.lua"]})          # c.lua went, b.lua stays
+        m = json.loads((entry / "manifest.json").read_text(encoding="utf-8"))
+        self.assertNotIn("left_in_entry", m)
+        self.assertTrue(any("b.lua" in p and "changed" in p for p in m["problems"]))
+        self.assertFalse(M.waiting())                                        # not waited for: the player's to look at
+        self.assertEqual(M.settle(True), [])
+        self.assertTrue((entry / "wtf").is_dir())                            # the kept files stay with it
+
     @unittest.skipUnless(os.name == "nt", "a file held open blocks its removal on Windows")
     def test_across_volumes_a_saved_variables_file_in_use_stays_whole(self):
         self.addon("SvBusy")

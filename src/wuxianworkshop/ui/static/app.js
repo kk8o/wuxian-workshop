@@ -273,31 +273,42 @@ const CLI_HELP = [                             // `wuxian` and what each command
 ];
 
 // The log entries the page keeps, as plain frozen objects outside Alpine's reactivity (a proxy per entry and an update per
-// entry made a burst of 2,000 a half-minute freeze). add() queues one (ids only grow: an id at or below the last one is a
-// duplicate); flush() moves the queue into the list, cutting it back to MAX_LOGS in one block once it is LOG_SLACK over;
-// errs counts the ERR entries as they come and go.
+// entry made a burst of 2,000 a half-minute freeze). add() queues one: a new id, or one below the newest that is not had
+// yet (an entry that came late is shown, in its place, not lost; ids at or below `floor`, what was cleared or cut, are
+// not taken again); flush() moves the queue into the list in id order, cutting it back to MAX_LOGS in one block once it
+// is LOG_SLACK over; errs counts the ERR entries as they come and go.
 class LogBook {
-  constructor() { this.list = []; this.queue = []; this.top = 0; this.errs = 0; }
+  constructor() { this.list = []; this.queue = []; this.top = 0; this.floor = 0; this.late = false; this.errs = 0; }
   add(e) {                                     // false: not an entry, or one already had
-    if (!e || typeof e.id !== 'number' || e.id <= this.top) return false;
-    this.top = e.id;
+    if (!e || typeof e.id !== 'number') return false;
+    if (e.id > this.top) this.top = e.id;
+    else if (e.id <= this.floor || this.has(e.id)) return false;
+    else this.late = true;
     this.queue.push(Object.isFrozen(e) ? e : Object.freeze(e));
     return true;
+  }
+  has(id) {                                    // whether an id below the newest is kept or queued (the list is in id order)
+    const list = this.list;
+    let lo = 0, hi = list.length;
+    while (lo < hi) { const mid = (lo + hi) >> 1; if (list[mid].id < id) lo = mid + 1; else hi = mid; }
+    return (lo < list.length && list[lo].id === id) || this.queue.some(e => e.id === id);
   }
   flush() {                                    // the number of entries moved into the list
     const q = this.queue, list = this.list;
     if (!q.length) return 0;
     this.queue = [];
     for (const e of q) { list.push(e); if (e.kind === 'ERR') this.errs++; }
+    if (this.late) { this.late = false; list.sort((a, b) => a.id - b.id); }
     if (list.length > MAX_LOGS + LOG_SLACK) {
       const cut = list.length - MAX_LOGS;
       for (let i = 0; i < cut; i++) if (list[i].kind === 'ERR') this.errs--;
+      this.floor = Math.max(this.floor, list[cut - 1].id);
       list.splice(0, cut);
     }
     return q.length;
   }
-  clear() { this.list = []; this.queue = []; this.errs = 0; }   // top stays: the stream's replays are not shown again
-  reset() { this.clear(); this.top = 0; }                       // a new daemon numbers its entries from 1 again
+  clear() { this.list = []; this.queue = []; this.errs = 0; this.floor = this.top; }   // the stream's replays are not shown again
+  reset() { this.clear(); this.top = this.floor = 0; }                                // a new daemon numbers its entries from 1 again
   view(keep, n) {                              // {rows: the last n entries keep() lets through, oldest first; count: all of them}
     const rows = [], list = this.list;
     let count = 0;
@@ -1707,7 +1718,8 @@ function appState() {
         const r = await this.api('/api/made', { body: { action: 'restore', id } });
         this.made.result = t('已恢复 {name}：重启游戏后加载。', { name: r.addon })
           + (r.kept.length ? t('游戏已重新生成 {n} 个存档变量文件，原文件留在移除记录里。', { n: r.kept.length }) : '')
-          + (r.left && r.left.length ? t('{n} 个文件被占用，暂时删不掉，留在移除记录里；关掉占用它的程序后可以手动删除。', { n: r.left.length }) : '');
+          + (r.left && r.left.length ? t('{n} 个文件被占用，暂时删不掉，留在移除记录里；关掉占用它的程序后自动清理。', { n: r.left.length }) : '')
+          + (r.changed && r.changed.length ? t('{n} 个文件在恢复期间被写入，留在移除记录里。', { n: r.changed.length }) : '');
         await this.loadAddons();
       } catch (e) {
         this.say(t('恢复失败：') + e.message);
