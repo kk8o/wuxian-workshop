@@ -33,6 +33,10 @@ class T(unittest.TestCase):
         time.sleep(120)
 """
 QUICK = "import time\nimport unittest\n\n\nclass T(unittest.TestCase):\n    def test_ok(self):\n        time.sleep(0.3)\n"
+# a module that ends a little past a limit of 0.2 s, well before the run looks at the time again (it does every second):
+# its result is the first thing the run hears of it; large, so that it runs first
+LATE = ("import time\nimport unittest\n\n\nclass T(unittest.TestCase):\n    def test_late(self):\n        time.sleep(0.4)\n"
+        + "#" * 4000 + "\n")
 
 
 class RunTests(unittest.TestCase):
@@ -108,6 +112,18 @@ class RunTests(unittest.TestCase):
         self.assertIn("Ran 30 tests", out)
         logs = Path(re.search(r"^worker output: (.+)$", out, re.M)[1].strip())
         self.assertTrue((logs / "worker-3.log").exists(), sorted(p.name for p in logs.iterdir()))
+
+    def test_a_result_that_comes_in_past_the_limit_counts(self):
+        """a module whose result comes in when it is already past its limit is no timeout: the run goes on with the same
+        worker, no worker that was stopped is given a module, and the summary is printed (it crashed sending the next
+        module to the worker it had just stopped)"""
+        root = self.checkout("", {"test_late": LATE, "test_b": PASSES, "test_c": PASSES})
+        for _ in range(2):
+            code, out = self.run_in(root, "-j", "1", "--limit", "0.2")
+            self.assertEqual(code, 0, out)
+            self.assertIn("Ran 3 tests", out)
+            self.assertNotIn("Traceback", out)
+            self.assertRegex(out, r"(?m)^OK$")
 
 
 if __name__ == "__main__":

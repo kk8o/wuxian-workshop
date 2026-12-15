@@ -16,8 +16,10 @@ The order comes from the time each module took the last time (build\test-times.j
 the whole suite or part of it), the size of the module's file when it has no time yet. A module may take LIMIT seconds
 (--limit); past that its worker is stopped with every process it started (Windows: taskkill /T while the tree is whole,
 then a job object for those whose parent has gone; elsewhere its process group), the module fails and a new worker runs
-the rest. The exit status is 0 when
-every test passed (unittest's wasSuccessful) and some test ran, 1 when one did not pass or none ran, 2 when a worker
+the rest; a module whose result came in is never past it (its worker may already be stopping: it is given no other
+module, a new worker runs the rest). Whatever goes wrong in the run itself (a worker that cannot be started or
+written to) fails the run with exit status 2 and the summary is still printed. The exit status is 0 when every test
+passed (unittest's wasSuccessful) and some test ran, 1 when one did not pass or none ran, 2 when a worker
 died: in a module, past the limit, or before it reported (its package does not import; it is not replaced, the modules
 left with no worker fail).
 
@@ -232,7 +234,7 @@ class Worker:
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8",
                                      start_new_session=os.name != "nt")
         self.job = _job(self.proc)                    # before it is sent a name: it has started nothing yet
-        self.name, self.since, self.ready, self.overdue = None, 0.0, False, False
+        self.name, self.since, self.ready, self.overdue, self.answered = None, 0.0, False, False, False
         self.thread = threading.Thread(target=self._read, args=(answers,), daemon=True)
         self.thread.start()
 
@@ -240,22 +242,33 @@ class Worker:
         try:
             for line in self.proc.stdout:
                 try:
-                    answers.put((self, json.loads(line)))
+                    msg = json.loads(line)
                 except ValueError:                    # not the protocol (a line written before the worker took stdout)
-                    pass
+                    continue
+                if isinstance(msg, dict) and "name" in msg:
+                    self.answered = True              # before it is queued: the limit no longer holds for that name
+                answers.put((self, msg))
         finally:
             answers.put((self, None))                 # it ended
 
     def send(self, name):
-        self.name, self.since = name, time.monotonic()
-        self.proc.stdin.write(name + "\n")
-        self.proc.stdin.flush()
+        """the name to run next; False when the worker cannot take it (it has ended or been stopped: it is still its
+        name, so its end below counts it as a crash)"""
+        self.name, self.since, self.answered = name, time.monotonic(), False
+        if self.overdue:
+            return False
+        try:
+            self.proc.stdin.write(name + "\n")
+            self.proc.stdin.flush()
+        except (OSError, ValueError):                 # (ValueError: its stdin is closed)
+            return False
+        return True
 
     def stop(self):
         try:
             self.proc.stdin.write("\n")
             self.proc.stdin.close()
-        except OSError:
+        except (OSError, ValueError):
             pass
 
     def kill(self):
@@ -284,62 +297,75 @@ def run(names, jobs, pixels=None, quiet=False, limit=LIMIT):
     answers = queue.Queue()
     jobs = max(1, min(jobs, len(todo)))
     numbers = itertools.count(1)
-    workers = [Worker(next(numbers), env, logs, answers) for _ in range(jobs)]
-    results, broken, done, start = [], [], 0, time.perf_counter()
+    workers, results, broken, done, start = [], [], [], 0, time.perf_counter()
     try:
+        for _ in range(jobs):
+            workers.append(Worker(next(numbers), env, logs, answers))
         while workers:
             try:
                 item = answers.get(timeout=1)
             except queue.Empty:
                 item = None
-            now = time.monotonic()                    # every turn: answers of other workers do not put it off
-            for x in workers:                         # past the limit: stopped, it ends as a crash below
-                if x.name is not None and not x.overdue and now - x.since > limit:
-                    x.overdue = True
-                    x.kill()
-            if item is None:
-                continue
-            w, msg = item
-            if msg is None:                           # the worker ended: a crash if it still had a name
-                workers.remove(w)
-                if not w.ready:                       # before it reported: a new one would end the same way
-                    broken.append((f"worker {w.index}", w.log))
-                    results.append(_failed(f"worker {w.index}", f"the worker ended before it started (exit "
-                                                                f"{w.proc.wait()}); its output: {w.log}"))
-                elif w.name is not None:
-                    broken.append((w.name, w.log))
-                    why = (f"{w.name} took more than {limit:g} s: its worker was stopped" if w.overdue
-                           else f"the worker died (exit {w.proc.wait()})")
-                    results.append(_failed(w.name, f"{why}; its output: {w.log}"))
-                    done += 1
+            if item is not None:
+                w, msg = item
+                if msg is None:                       # the worker ended: a crash if it still had a name
+                    workers.remove(w)
+                    if not w.ready:                   # before it reported: a new one would end the same way
+                        broken.append((f"worker {w.index}", w.log))
+                        results.append(_failed(f"worker {w.index}", f"the worker ended before it started (exit "
+                                                                    f"{w.proc.wait()}); its output: {w.log}"))
+                        continue
+                    if w.name is not None:
+                        broken.append((w.name, w.log))
+                        why = (f"{w.name} took more than {limit:g} s: its worker was stopped" if w.overdue
+                               else f"the worker died (exit {w.proc.wait()})")
+                        results.append(_failed(w.name, f"{why}; its output: {w.log}"))
+                        done += 1
                     if todo:                          # carry on with a new worker
                         workers.append(Worker(next(numbers), env, logs, answers))
-                continue
-            if "package" in msg:
-                w.ready = True
-                src = (ROOT / "src").resolve()
-                if not Path(msg["package"]).resolve().is_relative_to(src):
-                    for x in workers:
-                        x.kill()
-                    raise SystemExit(f"the workers import wuxianworkshop from {msg['package']}, not from {src}")
-            else:
-                results.append(msg)
-                if msg["name"] in known:              # a class or a single test says nothing of its module
-                    times[msg["name"]] = round(msg["seconds"], 2)
-                done += 1
-                if not quiet:
-                    bad = len(msg["failures"]) + len(msg["errors"]) + len(msg["unexpected_successes"])
-                    print(f"[{done}/{len(names)}] {msg['name']}: {msg['run']} tests, {msg['seconds']:.1f} s"
-                          + (f", {bad} FAILED" if bad else ""), flush=True)
-            w.name = None
-            if todo:
-                w.send(todo.pop(0))
-            else:
-                w.stop()
+                    continue
+                if "package" in msg:
+                    w.ready = True
+                    src = (ROOT / "src").resolve()
+                    if not Path(msg["package"]).resolve().is_relative_to(src):
+                        for x in workers:
+                            x.kill()
+                        raise SystemExit(f"the workers import wuxianworkshop from {msg['package']}, not from {src}")
+                else:
+                    results.append(msg)
+                    if msg["name"] in known:          # a class or a single test says nothing of its module
+                        times[msg["name"]] = round(msg["seconds"], 2)
+                    done += 1
+                    if not quiet:
+                        bad = len(msg["failures"]) + len(msg["errors"]) + len(msg["unexpected_successes"])
+                        print(f"[{done}/{len(names)}] {msg['name']}: {msg['run']} tests, {msg['seconds']:.1f} s"
+                              + (f", {bad} FAILED" if bad else ""), flush=True)
+                w.name = None
+                if w.overdue:                         # answered as it was being stopped: its end brings a new one
+                    continue
+                if todo:
+                    w.send(todo.pop(0))               # (one it cannot take: its end counts it as a crash)
+                else:
+                    w.stop()
+            now = time.monotonic()                    # every turn: answers of other workers do not put it off
+            for x in workers:                         # past the limit: stopped, it ends as a crash above
+                if x.name is not None and not x.answered and not x.overdue and now - x.since > limit:
+                    x.overdue = True
+                    x.kill()
     except KeyboardInterrupt:
         for x in workers:
             x.kill()
         raise
+    except Exception:                                 # the run itself went wrong: still a summary, and a failed run
+        for x in workers:
+            try:
+                x.kill()
+            except Exception:
+                pass
+            if x.name is not None:
+                results.append(_failed(x.name, f"not finished: the run stopped (see the workers' output in {logs})"))
+        broken.append(("run_tests", logs))
+        results.append(_failed("run_tests", f"the run stopped: {traceback.format_exc()}"))
     for name in todo:                                 # no worker was left to run them
         broken.append((name, logs))
         results.append(_failed(name, f"not run: no worker was left (see the workers' output in {logs})"))
