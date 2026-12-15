@@ -65,6 +65,50 @@ class Pool(unittest.TestCase):
         self.assertTrue(any(t.startswith(f"mailbox full: all {mailbox.LEGACY_POOL} slots") for k, t in self.got
                             if k == "SLOTS"), self.got)
 
+    def test_a_new_process_after_one_that_read_its_whole_pool(self):
+        """the last game process read its whole pool and the player restarted the game fully, as told: at the login the
+        slots are the last process's until proc.ttf is read (Mailbox.Next / Usable), which is no "none left" (no chat
+        line, no dialog); the new process's pool is whole"""
+        s = Session(self, db=b'{ mail = { next = 16385, pool = 16384, app = 16384, proc = "P0-50" }, appNew = true }')
+        self.addCleanup(s.close)
+        s.comp = link.Companion(s.addons, clock=s.now, log=lambda text: None, ping_every=4, hb_every=5, hb_lazy=5)
+        s.comp.standby = True
+        s.comp.new_process("P1-100")
+        s.login()
+        s.run(3)
+        gone = self.lua(s, "ns.L.SLOTS_GONE_CHAT").decode()
+        self.assertNotIn(gone[:30], s.chat())
+        dialog = s.lua.globals()[b"WoWBridgeSlotsDialog"]
+        self.assertTrue(dialog is None or not dialog.IsShown(dialog))
+        self.assertEqual(self.lua(s, "ns.Mailbox.Phase()"), b"poll")
+        self.assertEqual(self.lua(s, "ns.Link.SlotsLeft()"), mailbox.POOL - self.lua(s, "ns.Mailbox.Next()") + 1)
+
+    def test_read_to_the_end_the_doorbell_keeps_still(self):
+        """every slot of the game process read: nothing from the app can answer the doorbell any more, so data that waits
+        does not ring it (it rang every few minutes for good, a HELLO up 30 s each time). The probe still says, now and
+        then, where the addon reads: LOGIN_SHOW s, not before PROBE_AFTER s, then twice that"""
+        s = Session(self, db=b'{ appNew = true, link = "standby", heardAt = 0, '
+                             b'mail = { proc = "P1-100", next = 16385, pool = 16384, app = 16384 } }')
+        self.addCleanup(s.close)
+        s.comp = link.Companion(s.addons, clock=s.now, log=lambda text: None, ping_every=4, hb_every=5, hb_lazy=5)
+        s.comp.standby = True
+        s.comp.new_process("P1-100", age=60.0)
+        s.login(initial=False)
+        s.run(5)
+        self.assertEqual(self.lua(s, "ns.Mailbox.Phase()"), b"full")
+        s.lua.execute(b"WoWBridge.Bind('Kit'):Emit('kit.ready', { n = 1 })")
+        t0, hellos, since = s.now(), [], None
+        for _ in range(3600):
+            s.run(1.0, dt=0.5)
+            state = self.lua(s, "ns.Link.State()").decode()
+            if state == "hello" and since is None:
+                since = s.now()
+            elif state != "hello" and since is not None:
+                hellos.append((round(since - t0), round(s.now() - since)))
+                since = None
+        self.assertLessEqual(len(hellos), 1, hellos)            # the probe's, once in the hour
+        self.assertTrue(all(t >= 1200 and shown <= 11 for t, shown in hellos), hellos)
+
     def test_an_older_app_writes_the_old_pool(self):
         """an app before 0.10.4 says no pool= in its WELCOME: the addon counts the 4,096 slots it writes at most"""
         s = self.start()

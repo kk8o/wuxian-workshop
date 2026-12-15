@@ -5,7 +5,7 @@ import unittest
 
 from tests.addon import test_standby as TS
 from tests.support.wowmock import Session, lupa
-from wuxianworkshop.core import frame as F
+from wuxianworkshop.core import frame as F, mailbox
 from wuxianworkshop.transport import link
 
 
@@ -66,13 +66,16 @@ class Pace(unittest.TestCase):
         s.comp.new_process("P1-100")
         s.login()
         s.run(8)
-        s.comp_running = False                          # (the slots left are the test's from here)
-        s.lua.execute(b"local ns = ... __left = 4000 local real = ns.Link.SlotsLeft "
-                      b"ns.Link.SlotsLeft = function() return __left or real() end", s.ns)
+        s.comp_running = False                          # (the slots left and read are the test's from here)
+        s.lua.execute(b"local ns = ... __left, __read = 4000, 1000 local real, read = ns.Link.SlotsLeft, ns.Mailbox.Next "
+                      b"ns.Link.SlotsLeft = function() return __left or real() end "
+                      b"ns.Mailbox.Next = function() return __read or read() end", s.ns)
         self.pace = s.ns[b"Link"][b"SlotsPace"]
 
     def left(self, n):
-        self.s.lua.globals()[b"__left"] = n
+        """n slots left: as many fewer read (the pace counts the slots read)"""
+        g = self.s.lua.globals()
+        g[b"__left"], g[b"__read"] = n, 5000 - n
 
     def warnings(self):
         return [line for line in self.s.chat().splitlines() if "app messages left" in line]
@@ -102,6 +105,36 @@ class Pace(unittest.TestCase):
         self.assertGreater(hours, 200)                  # (since the link started: about 5 h)
         self.assertLessEqual(over, 3600 + 61)
         self.assertEqual(len(self.warnings()), 1)       # the busy start's, only
+
+
+class OlderApp(link.Companion):
+    """an app before 0.10.4: its WELCOME says no pool= (it writes 4,096 slots at most)"""
+
+    def _welcome(self, *a, **kw):
+        r = super()._welcome(*a, **kw)
+        self.outbox = [(k, d.replace(b";pool=%d" % mailbox.POOL, b"") if k == mailbox.WELCOME else d)
+                       for k, d in self.outbox]
+        return r
+
+
+@unittest.skipIf(lupa is None, "lupa not installed")
+class PaceWithAnOlderApp(unittest.TestCase):
+    def test_fewer_usable_slots_are_no_slots_used(self):
+        """this addon with an app before 0.10.4: the slots left drop from 16,384 to 4,096 at its first WELCOME, which
+        is no 12,288 slots used in a minute: no "about 0.1 h left" in the chat, and the meter stays sky"""
+        s = Session(self)
+        self.addCleanup(s.close)
+        s.comp = OlderApp(s.addons, clock=s.now, log=lambda *_: None, ping_every=60, hb_every=15, hb_lazy=15)
+        s.comp.new_process("P1-100")
+        s.login()
+        s.run(12)
+        lua = lambda e: s.lua.eval(f"function(ns) return {e} end")(s.ns)
+        self.assertEqual(lua("ns.Mailbox.Usable()"), mailbox.LEGACY_POOL)
+        s.run(15 * 60, dt=0.5)
+        self.assertEqual([line for line in s.chat().splitlines() if "last hour's pace" in line], [])
+        self.assertEqual(lua("select(4, ns.Panel.Usage())"), b"sky")
+        hours = lua("(ns.Link.SlotsPace())")
+        self.assertTrue(hours is None or hours > 4, hours)   # (0.012 h when the drop counted as used)
 
 
 if __name__ == "__main__":

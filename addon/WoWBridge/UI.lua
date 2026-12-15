@@ -92,7 +92,9 @@ end
 -- runs every 0.5 s (Link.Tick)
 function U.CheckSlots()
 	local Mailbox, Link = ns.Mailbox, ns.Link
-	if Mailbox.Phase() == "full" or Link.SlotsLeft() == 0 then
+	local phase = Mailbox.Phase()
+	if phase ~= "poll" and phase ~= "full" then return end   -- proc.ttf not read yet: the slots are the last process's
+	if phase == "full" or Link.SlotsLeft() == 0 then
 		if not slotsGone then
 			ns.Print(L.SLOTS_GONE_CHAT)
 			slotsGone = Dialog("WoWBridgeSlotsDialog", L.SLOTS_GONE_DIALOG, { { L.GOT_IT, 100, function(d) d:Hide() end, "primary" } })
@@ -100,7 +102,6 @@ function U.CheckSlots()
 		end
 		return
 	end
-	if Mailbox.Phase() ~= "poll" then return end
 	local left = Link.SlotsLeft()
 	local hours, over = Link.SlotsPace()
 	if hours and over < PACE_TRUST then hours = nil end
