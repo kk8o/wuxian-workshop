@@ -161,7 +161,7 @@ class LocalExtensions(unittest.TestCase):
         tools = self.tools(backend)
         asyncio.run(tools.list())
         out = asyncio.run(tools.call("wk_voice_say", {"text": "你好"}))
-        self.assertEqual(out.structured_content, {"result": {"seconds": 1.5, "cap": "voice.say"}})
+        self.assertEqual(out.structured_content, {"seconds": 1.5, "cap": "voice.say"})    # the capability's answer
         asyncio.run(tools.call("wk_voice_status", {}))
         self.assertEqual(backend.local_calls, [("voice.say", {"text": "你好"}, 60000), ("voice.status", {}, 30000)])
         self.assertEqual(backend.calls, [("kit.revision", None), ("kit.manifest", None)])    # not the game
@@ -181,7 +181,7 @@ class LocalExtensions(unittest.TestCase):
         tools = self.tools(backend)
         self.assertEqual(sorted(self.names(tools)), ["wk_docs", "wk_voice_gone", "wk_voice_prepare", "wk_voice_say",
                                                      "wk_voice_status", "wk_voice_stop"])
-        self.assertEqual(asyncio.run(tools.call("wk_voice_status", {})).structured_content["result"]["cap"],
+        self.assertEqual(asyncio.run(tools.call("wk_voice_status", {})).structured_content["cap"],
                          "voice.status")
         overview = asyncio.run(tools.call("wk_docs", {})).content[0].text
         self.assertTrue(overview.startswith("# WuxianKit\n\nNo WuxianKit in the game right now"))
@@ -263,6 +263,24 @@ class LocalExtensions(unittest.TestCase):
         self.assertEqual(self.names(tools), ["wk_docs"])
         with self.assertRaisesRegex(ToolError, "there: voice"):
             asyncio.run(tools.extension_doc("nope"))
+
+    def test_a_bom_in_front_of_its_docs(self):
+        """AGENT.md and a skill saved with a UTF-8 BOM (and CRLF, as Windows editors and PowerShell's Out-File write
+        them): read as without one, the front matter too"""
+        tools = self.tools(Backend(kit_manifest(), self.voice()))
+        folder = self.root / "extensions" / "voice"
+        (folder / "AGENT.md").write_bytes("\ufeff# Voice\r\n\r\nSpeaks for the player.\r\n".encode("utf-8"))
+        (folder / "skills" / "companion.md").write_bytes(
+            "\ufeff---\r\nname: companion\r\ndescription: 盯频道\r\narguments: hours\r\n---\r\n等 {{hours}} 小时\r\n"
+            .encode("utf-8"))
+        doc = asyncio.run(tools.extension_doc("voice"))
+        self.assertTrue(doc.startswith("# Voice\n\nLocal extension `voice`"))
+        self.assertEqual(doc.count("# Voice"), 1)
+        [skill] = [s for s in asyncio.run(tools.skills()) if s["local"]]
+        self.assertEqual((skill["description"], skill["arguments"]), ("盯频道", [("hours", True)]))
+        text = asyncio.run(tools.call("wk_docs", {"skill": "companion", "arguments": {"hours": 2}})).content[0].text
+        self.assertTrue(text.endswith("等 2 小时"))
+        self.assertNotIn("---", text)
 
     def test_skills_and_apps(self):
         """a local extension's skills: after the game's apps' and the game's extensions' (a name taken gets the

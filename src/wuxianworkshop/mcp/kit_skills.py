@@ -29,13 +29,14 @@ def inside(addons, rel, *names):
 
 
 def read_doc(path):
-    """a text file of an addon (at most MAX_DOC bytes), or None"""
+    """a text file of an addon (at most MAX_DOC bytes), or None; a UTF-8 BOM in front is dropped (an editor's, Windows
+    PowerShell's Out-File)"""
     try:
         with open(path, "rb") as fh:
             data = fh.read(MAX_DOC)
     except (OSError, TypeError):
         return None
-    return data.decode("utf-8", "replace").replace("\r\n", "\n")
+    return data.decode("utf-8-sig", "replace").replace("\r\n", "\n")
 
 
 def front_matter(text):
