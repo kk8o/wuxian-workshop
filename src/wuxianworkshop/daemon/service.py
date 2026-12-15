@@ -175,10 +175,12 @@ class Service:
         self.updater, self.update_checks = updater, None      # updater.Updater; made in start() unless given
         self.content, self.content_checks = None, None        # content.ContentUpdater: newer content packs
         # the extension catalog: the one kept on disk from start() on, read again in the background every CATALOG_AGE
-        # (read_catalog; None: the real daemon's, as sync_addons) and when the 扩展 page looks: status's versions know
-        # it without the page and never wait for the website
+        # (read_catalog) and when the 扩展 page looks: status's versions know it without the page and never wait for the
+        # website. read_catalog also lets the daemon check the website for content packs and the program's updates by
+        # itself; None: the real daemon's (as sync_addons), never an isolated test instance's (WUXIAN_MUTEX): a test's
+        # daemon does not reach wuxianwow.com by itself (W2: one that lived past 40 s asked for the content manifest)
         self.ext_catalog = extensions.Catalog(store=extensions.catalog_store())
-        self.read_catalog = sync_addons if read_catalog is None else bool(read_catalog)
+        self.read_catalog = (sync_addons and not isolated()) if read_catalog is None else bool(read_catalog)
         self.catalog_checks = None
         self.local_mcp = None        # the daemon's own /mcp server (set by the server): its connections, its WuxianKit tools
         self.mcp_lazy = None         # the server.LazyMcp that builds it after the daemon listens (None: no MCP)
@@ -279,10 +281,11 @@ class Service:
         self.thread.start()
         if self.updater is None:
             self.updater = Updater(note=lambda text: self.journal.add("INFO", text))
-        if self.updater.supported:
+        if self.updater.supported and self.read_catalog:
             self.update_checks = Scheduler(self.updater.check).start()
         self.content = content.ContentUpdater(content.PACKS, note=lambda text: self.journal.add("INFO", text))
-        self.content_checks = Scheduler(self.content.check, first=40, name="wuxian-content").start()
+        if self.read_catalog:
+            self.content_checks = Scheduler(self.content.check, first=40, name="wuxian-content").start()
         if self.sync_addons_on:
             self.addon_sync = Scheduler(self.sync_addons, first=8, every=30, name="wuxian-addons").start()
         self.made_checks = Scheduler(self.settle_made, first=made.SETTLE_EVERY, every=made.SETTLE_EVERY,
