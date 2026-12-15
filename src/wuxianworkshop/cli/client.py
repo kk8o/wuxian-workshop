@@ -181,6 +181,9 @@ class DaemonClient:
     def doctor(self, game_dir=None):
         return self.get("/api/doctor", game_dir=game_dir)
 
+    def fix(self, fix, game_dir=None):
+        return self.post("/api/fix", fix=fix, game_dir=game_dir, timeout=200)
+
     def addons(self, game_dir=None):
         return self.get("/api/addons", game_dir=game_dir)
 

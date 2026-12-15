@@ -161,6 +161,44 @@ class Parser(unittest.TestCase):
             self.assertEqual(cli.cmd_events(Client([]), ns), 0)
         self.assertEqual(out.getvalue().splitlines()[-2:], ["NEXT 3", "TIMEOUT"])
 
+    def test_doctor_and_its_fix(self):
+        """doctor names `wuxian doctor --fix` for a failed check with a fix: the option is there; it runs each fix once
+        (one install for the addon ones, then a runtime's installer) and checks again"""
+        ns, rest = self.parse("doctor", "--fix", "--game", r"C:\WoW")
+        self.assertEqual((ns.fix, ns.game, rest), (True, r"C:\WoW", []))
+        self.assertFalse(self.parse("doctor")[0].fix)
+        broken = [dict(id="addon:WoWBridge:installed", title="WoWBridge", ok=False, detail="missing", fix="install_clean"),
+                  dict(id="mailbox", title="字体信箱", ok=False, detail="missing", fix="create_mail"),
+                  dict(id="webview2", title="WebView2", ok=False, detail="missing", fix="install_webview2"),
+                  dict(id="dotnet", title=".NET", ok=None, detail="?", fix="install_dotnet")]
+        fine = [dict(c, ok=True) for c in broken[:2]] + [broken[2]]
+
+        class Client:
+            def __init__(self):
+                self.asked, self.answers = [], [dict(checks=broken), dict(checks=fine)]
+
+            def doctor(self, game_dir=None):
+                self.asked.append(("doctor", game_dir))
+                return self.answers.pop(0)
+
+            def fix(self, fix, game_dir=None):
+                self.asked.append((fix, game_dir))
+                return dict(fix=fix, started=True, title="WebView2", path="x") if fix == "install_webview2" else \
+                    dict(fix=fix, install={})
+        c, out = Client(), io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(cli.cmd_doctor(c, ns), 1)                              # WebView2 is still installing
+        self.assertEqual(c.asked, [("doctor", r"C:\WoW"), ("install_clean", r"C:\WoW"), ("install_webview2", r"C:\WoW"),
+                                   ("doctor", r"C:\WoW")])
+        self.assertIn("install_clean", out.getvalue())
+        self.assertIn("WebView2", out.getvalue())
+        self.assertEqual(out.getvalue().count("[ok]"), 2)
+        c, out = Client(), io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(cli.cmd_doctor(c, self.parse("doctor")[0]), 1)       # without --fix: it says how
+        self.assertEqual(c.asked, [("doctor", None)])
+        self.assertIn("wuxian doctor --fix", out.getvalue())
+
     def test_programs_keep_their_own_arguments(self):
         ns, rest = self.parse("serve", "--mode", "player", "--capture", "gdi")
         self.assertEqual((ns.command, rest), ("serve", ["--mode", "player", "--capture", "gdi"]))
