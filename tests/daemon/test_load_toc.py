@@ -33,5 +33,19 @@ class TocAfterStart(unittest.TestCase):
             self.assertIsNone(check(service(now - 50), addons, "Nope"))
 
 
+class TheTocLoadReads(unittest.TestCase):
+    def test_the_one_the_client_reads(self):
+        """load sends the files of the .toc the client reads: <folder>_Mainline.toc before <folder>.toc"""
+        with tempfile.TemporaryDirectory() as tmp:
+            addons = Path(tmp)
+            (addons / "Foo").mkdir()
+            for name, text in {"Foo.toc": "## Interface: 16001\nPlain.lua\n",
+                               "Foo_Mainline.toc": "## Interface: 16001\nMain.lua\n",
+                               "Plain.lua": "-- plain\n", "Main.lua": "-- main\n"}.items():
+                (addons / "Foo" / name).write_text(text, encoding="utf-8")
+            path, files, addon, size = Service.load_files(addons, "Foo", None)
+            self.assertEqual(([f.name for f in files], addon), (["Main.lua"], "Foo"))
+
+
 if __name__ == "__main__":
     unittest.main()

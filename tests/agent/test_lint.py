@@ -567,21 +567,45 @@ class Addons(unittest.TestCase):
                          [("toc-placeholder", 4)])
         self.assertIn("Camelot/Flavor.lua", next(n["message"] for n in r["notes"] if n["code"] == "not-loaded"))
 
-    def test_the_toc_with_a_suffix_the_installer_takes(self):
-        """without <folder>.toc: _Camelot, then _Mainline, before the others (not _Classic because it comes first by
-        name); the installer takes the same one"""
+    def test_the_toc_the_client_reads(self):
+        """_Camelot (the game type), then _Mainline (the family), then <folder>.toc, then another suffix by name (only
+        when there is nothing else: not _Classic because it comes first by name); the installer takes the same one"""
         from wuxianworkshop.installer.addons import find_toc
+
+        def both():
+            return lint.find_toc(self.folder).name, find_toc(self.folder).name
         self.write("Foo_Classic.toc", "## Interface: 11507\nclassic.lua\n")
-        self.write("Foo_Mainline.toc", "## Interface: 16001\nmain.lua\n")
         self.write("classic.lua", "local t = table.unpack({})\n")
         self.write("main.lua", "local x = 1\n")
-        self.assertEqual((lint.find_toc(self.folder).name, find_toc(self.folder).name), ("Foo_Mainline.toc",) * 2)
+        self.assertEqual(both(), ("Foo_Classic.toc",) * 2)                   # nothing else
+        self.write("Foo_Wrath.toc", "## Interface: 30403\nclassic.lua\n")
+        self.write("Foo.toc", "## Interface: 16001\nmain.lua\n")
+        self.assertEqual(both(), ("Foo.toc",) * 2)                           # before another suffix
+        self.write("Foo_Mainline.toc", "## Interface: 16001\nmain.lua\n")
+        self.assertEqual(both(), ("Foo_Mainline.toc",) * 2)                  # the family before the plain one
         r = lint.check(self.folder)
         self.assertEqual((r["errors"], r["warnings"], r["files"]), ([], [], 1))
         self.write("Foo_Camelot.toc", "## Interface: 16001\nmain.lua\n")
-        self.assertEqual((lint.find_toc(self.folder).name, find_toc(self.folder).name), ("Foo_Camelot.toc",) * 2)
-        self.write("Foo.toc", "## Interface: 16001\nmain.lua\n")
-        self.assertEqual(lint.find_toc(self.folder).name, "Foo.toc")
+        self.assertEqual(both(), ("Foo_Camelot.toc",) * 2)                   # the game type first
+        self.write("Foobar.toc", "## Interface: 16001\n")                     # another addon's name: never
+        (self.folder / "Foo_Camelot.toc").unlink()
+        (self.folder / "Foo_Mainline.toc").unlink()
+        self.assertEqual(both(), ("Foo.toc",) * 2)
+
+    def test_mainline_conditions_count_here(self):
+        """the client reads the lines for its family too: [AllowLoadGameType mainline] loads, [ExcludeLoadGameType
+        mainline] does not; ## AllowLoadGameType: mainline is an addon it loads"""
+        self.write("Foo.toc", "## Interface: 16001\n## Title: Foo Retail [AllowLoadGameType mainline]\n"
+                              "Retail.lua [AllowLoadGameType mainline]\nOld.lua [ExcludeLoadGameType mainline]\n"
+                              "Std.lua [AllowLoadGameType standard]\n")
+        for name in ("Retail.lua", "Old.lua", "Std.lua"):
+            self.write(name, "local x = = 1\n")
+        r = lint.check(self.folder)
+        self.assertEqual(self.codes(r, "errors"), {("syntax", "Retail.lua", 1)})
+        self.assertEqual(lint.read_toc(self.folder / "Foo.toc")["title"], "Foo Retail")
+        other = self.addon("Retail", {"Retail.toc": "## Interface: 16001\n## AllowLoadGameType: mainline\nMain.lua\n",
+                                      "Main.lua": "local x = = 1\n"})
+        self.assertEqual([f["code"] for f in lint.check(other)["errors"]], ["syntax"])
 
     def test_a_bom_in_front_is_dropped_as_the_client_does(self):
         self.write("Foo.toc", "## Interface: 16001\nData.lua\nUse.lua\n")

@@ -12,8 +12,8 @@ The files are the ones the client loads: the .toc's lines for this client's game
 [AllowLoadGameType ...] and [ExcludeLoadGameType ...] conditions are met; a ## line's too; [Family] in a path is
 Mainline, [Game] Camelot, another placeholder a note: "toc-placeholder"), and what their XML files load (<Script file>
 and <Include file>, comments skipped). A file nothing loads here (another game version's) is not checked: a note
-("not-loaded") lists them. The .toc is <folder>.toc, else <folder>_Camelot.toc, _Mainline, another (find_toc, as the
-installer takes it).
+("not-loaded") lists them. A condition takes camelot and its family, mainline (GAME_TYPES). The .toc is the one the
+client reads: <folder>_Camelot.toc, else _Mainline, else <folder>.toc, else another (find_toc; the installer's too).
 Lua files are compiled by Lua 5.1 (lupa's lua51; the client runs "Lua 5.1.4"; a UTF-8 BOM in front is dropped first, as
 the client does): a syntax error is an error ("syntax"), with a hint where newer Lua allows what 5.1 does not (//, goto
 and ::labels::, the bitwise operators). The compiled chunk's bytecode (string.dump) gives every global it reads and
@@ -167,6 +167,9 @@ ALLOWED_WRITES = re.compile(r"^(SLASH_\w+|BINDING_(HEADER|NAME|CATEGORY)_\w+|WoW
 PLATFORM_WRITES = {"WoWBridge": {"WuxianPalette"}, "WuxianKit": {"WuxianPalette"}}
 LIBRARY_DIRS = {"libs", "lib", "libraries", "library"}
 GAME_TYPE = "camelot"           # this client's game type in the .toc's load conditions (the API manual's toc topic)
+# the names a load condition takes for this client: its game type and its family (retail's), as the client reads them
+# (scripts/build_ui_pack.py, checked in the game: [AllowLoadGameType mainline] lines are loaded here)
+GAME_TYPES = {GAME_TYPE, "mainline"}
 CONDITIONS = re.compile(r"\s*((?:\[\s*(?:Allow|Exclude)Load\w*[^\[\]]*\]\s*)+)$", re.I)   # at the end of a .toc line
 CONDITION = re.compile(r"\[\s*((?:Allow|Exclude)Load\w*)\s*([^\[\]]*)\]", re.I)
 # a .toc path's placeholders as this client fills them in (the folders mainline\ and camelot\: scripts/build_ui_pack.py,
@@ -1305,9 +1308,9 @@ def toc_line(text):
     here = True
     for name, values in CONDITION.findall(m[1]):
         types = {v.lower() for v in re.split(r"[\s,]+", values) if v}
-        if name.lower() == "allowloadgametype" and GAME_TYPE not in types:
+        if name.lower() == "allowloadgametype" and not GAME_TYPES & types:
             here = False
-        elif name.lower() == "excludeloadgametype" and GAME_TYPE in types:
+        elif name.lower() == "excludeloadgametype" and GAME_TYPES & types:
             here = False
     return text[:m.start()].strip(), here
 
@@ -1339,7 +1342,7 @@ def read_toc(toc):
             elif key == "x-ouf":
                 info["ouf"] = value or None
             elif key == "allowloadgametype":
-                info["loads"] = GAME_TYPE in {v.lower() for v in re.split(r"[\s,]+", value) if v}
+                info["loads"] = bool(GAME_TYPES & {v.lower() for v in re.split(r"[\s,]+", value) if v})
             continue
         if s.startswith("#"):
             continue
@@ -1421,18 +1424,17 @@ def loaded_files(folder, info):
 
 
 def find_toc(folder):
-    """the .toc of an addon folder, as the installer takes it too (installer.addons.find_toc): <folder>.toc, else one
-    with a flavour suffix (<folder>_Camelot.toc, then _Mainline, then the others by name); None when there is none"""
+    """the .toc of an addon folder as the client reads it (scripts/build_ui_pack.py, checked in the game):
+    <folder>_Camelot.toc (its game type), else <folder>_Mainline.toc (its family), else <folder>.toc; else one with
+    another suffix, by name (the client loads none of those: check still has a list to read). The installer and load
+    take the same one (installer.addons.find_toc). None when there is none"""
     folder = Path(folder)
-    exact = folder / f"{folder.name}.toc"
-    if exact.is_file():
-        return exact
     n = len(folder.name)
-    others = sorted(p for p in folder.glob("*.toc")
-                    if p.is_file() and p.stem.lower().startswith(folder.name.lower()) and p.stem[n:n + 1] in "_-")
-    rank = {"camelot": 0, "mainline": 1}
-    others.sort(key=lambda p: rank.get(p.stem[n + 1:].lower(), 2))
-    return others[0] if others else None
+    tocs = sorted(p for p in folder.glob("*.toc") if p.is_file() and p.stem.lower().startswith(folder.name.lower())
+                  and p.stem[n:n + 1] in ("", "_", "-"))
+    rank = {"_camelot": 0, "_mainline": 1, "": 2}
+    tocs.sort(key=lambda p: rank.get(p.stem[n:].lower(), 3))
+    return tocs[0] if tocs else None
 
 
 def _in_library(rel):

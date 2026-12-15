@@ -62,8 +62,9 @@ def plain(text):
 
 
 def find_toc(folder):
-    """the .toc of an addon folder: <folder>.toc, else one with a flavour suffix (<folder>_Camelot.toc, then
-    _Mainline, then the others); None when there is none. check (agent/lint.py) takes the same one"""
+    """the .toc of an addon folder as the client reads it: <folder>_Camelot.toc, else <folder>_Mainline.toc, else
+    <folder>.toc, else one with another suffix; None when there is none (agent/lint.py find_toc: check and load take
+    the same one)"""
     return lint_find_toc(folder)
 
 
