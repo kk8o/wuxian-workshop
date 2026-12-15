@@ -7,7 +7,9 @@ What a capability, a source and an option may be, and how a call's arguments are
 between the two marker lines ("# ---- shared: begin" and "# ---- shared: end") of src\wuxianworkshop\local\validate.py.
 The SDK is a single file that works without the workshop, so it carries a copy between the same two marker lines. Change
 the checks in validate.py, run this, commit both; tests\sdk\test_validate_sync.py fails while the two differ. The block
-uses json, math and re only, which both files import.
+uses json, math and re only, which both files import. One check lies outside it: whether the apps a program drives are
+those of its manifest (local\manifest.py driven_problem); the SDK has its own copy (wuxiankit.driven_problem), and
+test_validate_sync holds the two to the same verdicts.
 """
 import argparse
 import sys

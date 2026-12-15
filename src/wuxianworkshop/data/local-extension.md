@@ -691,15 +691,17 @@ The library:
   arguments by name; optional ones that were not given are left out, so give them defaults (a mismatch between `args`
   and the function is a `TypeError` at import). `doc` defaults to the docstring's first paragraph. `timeout`: seconds
   the workshop waits, default 30, at most 600. A declaration the workshop would refuse (a bad name, spec, timeout or
-  option) is a `ValueError` at import: the library checks with the workshop's own rules.
+  option, more than 16 options) is a `ValueError` at import: the library checks with the workshop's own rules.
 - `raise ExtensionError("message")` fails the call (code 1) with a message for the agent: what went wrong and what to
-  do. Any other exception fails it too and its traceback goes to the log.
+  do. Any other exception fails it too (`sys.exit` as well) and its traceback goes to the log; so does a result that
+  is no JSON.
 - `ext.option(name, kind=, default=, title=, hint=, choices=, min=, max=, step=, unit=)` -> `opt.get()`;
   `@ext.on_options` runs `fn(values)` after the player changed them; `ext.options` is all values.
 - `@ext.on_link` runs `fn(info)` when the workshop says the game can be told things again (`{state: "up", session}`:
   a login, a UI reload, the window is back, a session opened while the link stood by). It comes often: ask the game
   on it only for what you gave up asking.
-- `ext.source(name, title=, doc=)` -> `src.emit(data)`, from any thread.
+- `ext.source(name, title=, doc=)` -> `src.emit(data)`, from any thread; data that is no JSON in UTF-8 (`NaN`, a
+  set, a lone surrogate) raises there.
 - `ext.data`: a `Path`, the folder for what the extension keeps (`WUXIAN_EXTENSION_DATA`; see Packages), made when
   it is first asked for. `extension_load` and `extension_check` run `tests/` with an empty temporary folder
   there; when you run the tests yourself, point `WUXIAN_EXTENSION_DATA` at a temporary folder first.
@@ -722,7 +724,8 @@ The library:
 - `ExtensionTest(ext, setup=, options=, answers=)` runs it in memory for unit tests: `t.call(name, args, caller=,
   deadline_ms=)`, `t.next_event(source)`, `t.events`, `t.calls` (what it called), `t.set_options(values)`,
   `t.start(name, args)` / `t.cancel(rid)` / `t.result(rid)` for a call that goes on, `t.check_description()` (the
-  problems the workshop would find), `t.wake(app_id, items=[...], reason=...)` (a wake straight to the `@ext.app`
+  problems the workshop would find; `initialize` fails when the `@ext.app` apps and the manifest's apps with
+  `"driver": "local"` differ), `t.wake(app_id, items=[...], reason=...)` (a wake straight to the `@ext.app`
   function, in the test's thread: what it returns or raises comes out), `t.reports` (what it told with `ext.report`,
   in order), `t.hear(entry, data=None, *, item=None)` (an item to the `@ext.on` functions that hear `entry`, run in
   the test's thread), `t.close()`;
@@ -903,10 +906,11 @@ def collected(seconds=60):
   the mirror does not ask the game to find out (each call takes one of the game's 16,384 mailbox slots).
 - An item is small: WuxianKit ends a text at 500 bytes (with `…`) and drops tables deeper than six levels, and
   an item of more than 1,700 bytes has its texts ended at 120 bytes, then loses its tables altogether, and says
-  `cut: true`. The mirror marks such a cell and reads it with `lab.state.get` at its next tick instead: once for
-  records that came together, one cell at most once a second, not at all when a whole record of it comes first
-  (the record it tells then carries `reread: True`); `mirror.rereads` counts them. Keep what a machine publishes
-  small.
+  `cut: true`; a value of more than about 192 KB comes as `{cut: true, bytes}`, in `lab.state.changes` too. The
+  mirror marks such a cell and reads it with `lab.state.get` at its next tick instead (one of more than 192 KB by
+  its prefix, which gives it whole): once for records that came together, one cell at most once a second, not at
+  all when a whole record of it comes first (the record it tells then carries `reread: True`); `mirror.rereads`
+  counts them. Keep what a machine publishes small.
 - An empty Lua table has no kind: over the link it is `[]`, whatever it was meant to be. `{}` and `[]` are the
   same empty table to the conditions and the executor; do not test `== {}` yourself.
 - The mirror's watch is a lease of its own in the game. It asks for 12 hours (43,200 seconds, WuxianKit's longest)

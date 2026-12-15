@@ -126,6 +126,50 @@ class Declarations(unittest.TestCase):
             with self.assertRaises(ValueError, msg=(name, kw)):
                 e.option(name, **kw)
 
+    def test_no_more_options_than_the_workshop_takes(self):
+        e, most = self.ext, wk.rules()["option.max"]
+        for i in range(most):
+            e.option(f"o{i}")
+        with self.assertRaisesRegex(ValueError, f"at most {most} options"):
+            e.option("one_more")
+        self.assertEqual(len(e.describe()["options"]), most)
+        t = wk.ExtensionTest(e)
+        self.addCleanup(t.close)
+        self.assertEqual(t.check_description(), [])                     # what was declared passes
+
+    def test_the_apps_against_the_manifest(self):
+        """the workshop starts an extension only when @ext.app names the manifest's apps with driver local, no
+        more and no less: ExtensionTest says so at initialize, check_description lists it"""
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / wk.MANIFEST).write_text(json.dumps({"id": "demo", "apps": [
+                {"app": "feed", "driver": "local"}, {"app": "chat", "title": "Chat"}]}), encoding="utf-8")
+            silent = wk.Extension("demo", folder=d)
+            t = wk.ExtensionTest(silent)
+            self.addCleanup(t.close)
+            with self.assertRaisesRegex(AssertionError, r'would not start.*the app feed to drive.*@ext\.app\("feed"\)'):
+                t.initialize()
+            self.assertEqual([(p["level"], p["where"]) for p in t.check_description()],
+                             [("error", "initialize: apps")])
+            with mock.patch("sys.stderr"):
+                unknown = wk.Extension("demo", folder=d)
+                unknown.app("feed")(lambda w: None)
+                unknown.app("chat")(lambda w: None)                     # not driven by it: an agent's
+            t = wk.ExtensionTest(unknown)
+            self.addCleanup(t.close)
+            with self.assertRaisesRegex(AssertionError, "drives the app chat, which its manifest does not declare"):
+                t.initialize()
+            right = wk.Extension("demo", folder=d)
+            right.app("feed")(lambda w: None)
+            t = wk.ExtensionTest(right)
+            self.addCleanup(t.close)
+            self.assertEqual(t.initialize()["apps"], ["feed"])
+            self.assertEqual(t.check_description(), [])
+        alone = wk.Extension("demo", folder=Path(d) / "gone")           # no manifest: nothing to hold it against
+        alone.app("feed")(lambda w: None)
+        t = wk.ExtensionTest(alone)
+        self.addCleanup(t.close)
+        self.assertEqual(t.initialize()["apps"], ["feed"])
+
     def test_capabilities_refused(self):
         e = self.ext
         with self.assertRaises(ValueError):
@@ -244,6 +288,71 @@ class InMemory(unittest.TestCase):
         self.assertIn("not JSON", cm.exception.message)
         with self.assertRaises(TypeError):
             self.said.emit("not a dict")
+
+    def test_a_capability_that_exits_or_answers_no_json(self):
+        """sys.exit in a capability (a library's command line), a result json cannot write (too deep, a lone
+        surrogate), an error whose text has one: each call is answered, code 1, and the next one runs"""
+        @self.ext.see("leave")
+        def leave():
+            sys.exit(2)
+
+        @self.ext.see("deep")
+        def deep():
+            out = []
+            for _ in range(100000):
+                out = [out]
+            return out
+
+        @self.ext.see("odd")
+        def odd():
+            return {"text": "\ud800"}
+
+        @self.ext.see("odd_error")
+        def odd_error():
+            raise ValueError("bad \udc80 name")
+        with mock.patch("sys.stderr"):
+            for name, words in (("leave", "SystemExit: 2"), ("deep", "not JSON (RecursionError"),
+                                ("odd", "not JSON (UnicodeEncodeError"), ("odd_error", "ValueError: bad \\udc80 name")):
+                with self.assertRaises(wk.ExtensionError, msg=name) as cm:
+                    self.t.call(name, timeout=5)
+                self.assertEqual(cm.exception.code, 1, name)
+                self.assertIn(words, cm.exception.message, name)
+        self.assertEqual(self.t.call("hello")["text"], "hi you")
+        self.assertIsNone(self.t.exited)
+
+    def test_an_event_or_report_utf8_cannot_write(self):
+        """a lone surrogate passes json.dumps but not UTF-8: emit and report say so at once (ValueError), also before
+        initialize, so no held line stops the extension when it is sent"""
+        tried = []
+
+        def setup():
+            try:
+                self.said.emit({"text": "\ud800"})
+            except ValueError as e:
+                tried.append(type(e).__name__)
+            self.said.emit({"text": "early"})
+        t = wk.ExtensionTest(self.ext, setup=setup)
+        self.addCleanup(t.close)
+        t.initialize()
+        self.assertEqual(tried, ["UnicodeEncodeError"])
+        self.assertEqual(t.next_event("said")["data"], {"text": "early"})
+        with self.assertRaises(ValueError):
+            self.said.emit({"text": "\udc80"})
+        self.ext.app("feed")(lambda w: None)
+        with self.assertRaises(ValueError):
+            self.ext.report("feed", "k", "run", data={"name": "\ud800"})
+        t.ping()
+        self.assertIsNone(t.exited)
+
+    def test_calling_back_with_args_that_are_no_json(self):
+        @self.ext.see("ask")
+        def ask():
+            try:
+                self.ext.call("sense.bags", {"text": "\ud800"}, timeout=5)
+            except ValueError as e:
+                return {"refused": type(e).__name__}
+        self.assertEqual(self.t.call("ask", timeout=3), {"refused": "UnicodeEncodeError"})
+        self.assertEqual(self.t.calls, [])                               # nothing was sent
 
     def test_calls_side_by_side(self):
         out = []

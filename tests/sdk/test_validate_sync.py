@@ -137,6 +137,27 @@ class OneRule(unittest.TestCase):
         self.assertEqual([o["default"] for o in desc["options"]], [80, "a", False])
         self.assertEqual(desc["options"], [dict(o) for o in ext.describe()["options"]])
 
+    def test_options_up_to_what_the_workshop_takes(self):
+        """the SDK refuses the option the workshop's check_description would refuse, not one before"""
+        ext = wk.Extension("demo", folder=tempfile.gettempdir())
+        for i in range(wk.rules()["option.max"]):
+            ext.option(f"o{i}")
+        self.assertEqual(M.check_description("demo", ext.describe())[1], [])
+        with self.assertRaises(ValueError):
+            ext.option("one_more")
+        told = dict(ext.describe(), options=ext.describe()["options"] + [{"name": "one_more", "kind": "boolean"}])
+        self.assertIn("at most", M.check_description("demo", told)[1][0]["message"])
+
+    def test_the_apps_it_drives_as_the_workshop_judges_them(self):
+        """driven_problem (the workshop's local/manifest.py, not in the shared block) and the SDK's copy say the same
+        of each case: the same error, or none"""
+        apps = [{"app": "feed", "driver": "local"}, {"app": "chat", "title": "Chat"},
+                {"app": "post", "driver": "local"}]
+        for have in ([], ["feed"], ["feed", "post"], ["post", "feed"], ["feed", "post", "chat"], ["chat"], ["x"]):
+            for m in ({"id": "demo", "apps": apps}, {"id": "demo"}, {"id": "demo", "apps": []}):
+                with self.subTest(have=have, apps=len(m.get("apps") or [])):
+                    self.assertEqual(wk.driven_problem(m, have), M.driven_problem(m, {"apps": have}))
+
 
 if __name__ == "__main__":
     unittest.main()
