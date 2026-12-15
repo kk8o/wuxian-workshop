@@ -1,6 +1,7 @@
 """debug.log (agent/debuglog.py): the file stays open and every entry is written through, entries from several threads
 stay whole, past its size the file becomes debug.log.1 (KEEP older files), a rename that fails does not lose entries,
 close() lets the file go, and the values of secret fields are written as REDACTED."""
+import json
 import os
 import re
 import tempfile
@@ -165,7 +166,8 @@ class Redact(unittest.TestCase):
         self.assertEqual(redact('out {"password": "hunter\nnext line'), 'out {"password": "' + REDACTED + '\nnext line')
         self.assertEqual(redact('"{\\"api_key\\":\\"abc123'), '"{\\"api_key\\":\\"' + REDACTED)
         self.assertEqual(redact('{"key":"abc'), '{"key":"' + REDACTED)
-        for kept in ('{"note":"abc', '{"token":"', '{"tok', '{"x":"a","n":"b', '{"token":"REDA…'):
+        for kept in ('{"note":"abc', '{"token":"', '{"tok', '{"x":"a","n":"b', '{"token":"REDA…', '{"token":…',
+                     '"token":REDA…', "GET /up?token=REDAC…"):
             self.assertEqual(redact(kept), kept)
 
 
@@ -210,16 +212,104 @@ class Redact(unittest.TestCase):
         for kept in ("GET /up?key=F1", "GET /up?keyword=abc&monkey=1", "GET /up?tokens=3"):
             self.assertEqual(redact(kept), kept)
 
+    def test_what_stands_before_a_secret_field_does_not_matter(self):
+        """a field before the secret one whose value ends with a backslash (a Windows folder: C:\\Games\\), holds escaped
+        quotes, or is a whole string of JSON: the secret field after it is redacted all the same, in JSON and in Lua,
+        plain and escaped once or twice (a RUN result, a string of JSON in one)"""
+        before = {"dir": "C:\\Games\\", "note": 'say "hi"\\', "body": json.dumps({"a": "x\\"}), "n": 'q\\"'}
+        cases = []
+        for name, value in before.items():
+            plain = json.dumps({name: value, "token": "SECRET-J"})
+            cases += [plain, esc(plain), esc(esc(plain)), esc(esc(esc(plain)))]
+            dump = "{\n  " + name + " = " + lua_q(value) + ",\n  token = " + lua_q("SECRET-L") + "\n}"
+            cases += [dump, esc(dump), esc(esc(dump))]
+        for text in cases:
+            out = redact(text)
+            self.assertNotIn("SECRET", out, text)
+            self.assertIn(REDACTED, out, text)
+        self.assertEqual(redact('"{\\"dir\\":\\"C:\\\\\\\\\\",\\"token\\":\\"S\\"}"'),
+                         '"{\\"dir\\":\\"C:\\\\\\\\\\",\\"token\\":\\"' + REDACTED + '\\"}"')
+        run = '"{\n  dir = \\"C:\\\\\\\\Games\\\\\\\\\\",\n  token = \\"SECRET-1\\"\n}"'
+        self.assertEqual(redact(run), run.replace("SECRET-1", REDACTED))
+
+    def test_a_secret_field_inside_another_fields_value(self):
+        """a string of JSON or a line of Lua in a field that is no secret (a request's body, event data, a saved
+        string): the fields in it are looked at too, at any depth of escaping, also pretty printed"""
+        inner = json.dumps({"token": "SECRET-A", "user": "bob"})
+        for text in (json.dumps({"body": inner}, separators=(",", ":")), esc(json.dumps({"body": inner})),
+                     json.dumps({"text": json.dumps({"token": "SECRET-B"}, indent=1)}),
+                     json.dumps({"outer": json.dumps({"mid": json.dumps({"api_key": "SECRET-C"})})}),
+                     esc(json.dumps({"outer": json.dumps({"mid": json.dumps({"api_key": "SECRET-C"})})})),
+                     'cfg = "' + inner.replace('"', '\\"') + '"', json.dumps({"msg": 'got { token = "SECRET-D" }'}),
+                     json.dumps({"url": "https://h/x?a=1&access_token=SECRET-E"})):
+            out = redact(text)
+            self.assertNotIn("SECRET", out, text)
+            if "bob" in text:
+                self.assertIn("bob", out)
+        self.assertEqual(redact(json.dumps({"body": inner}, separators=(",", ":"))),
+                         '{"body":"{\\"token\\": \\"' + REDACTED + '\\", \\"user\\": \\"bob\\"}"}')
+
+    def test_a_field_at_the_start_of_an_escaped_line(self):
+        """event data goes to the log as JSON: a line break in a string is \\n, a tab \\t; the line after it begins with
+        a field"""
+        for text in ('loaded\ntoken = "SECRET1"', 'loaded\n  token = "SECRET2"', 'a\ttoken = "SECRET3"',
+                     'loaded\n["api_key"] = "SECRET4"', 'GET\n?token=SECRET5', 'x\napi_key=SECRET6',
+                     'loaded\r\ntoken = "SECRET7"', '{\n"token": "SECRET8"}', 'x\nrefresh_token=SECRET9'):
+            data = json.dumps({"text": text}, ensure_ascii=False, separators=(",", ":"))
+            for shown in (data, esc(data)):
+                out = redact(shown)
+                self.assertNotIn("SECRET", out, shown)
+        self.assertEqual(redact('{"text":"loaded\\ntoken = \\"S1\\""}'),
+                         '{"text":"loaded\\ntoken = \\"' + REDACTED + '\\""}')
+
+    def test_other_forms(self):
+        """a header's line, Lua's long string and single quotes, a JSON number, a name written as a command's option"""
+        self.assertEqual(redact("Authorization: Bearer abc.def"), "Authorization: " + REDACTED)
+        self.assertEqual(redact('{"Cookie": "a=1; b=2"}'), '{"Cookie": "' + REDACTED + '"}')
+        self.assertEqual(redact("token = [[SECRET]] x"), "token = [[" + REDACTED + "]] x")
+        self.assertEqual(redact("token = [==[SECRET]]"), "token = [==[" + REDACTED)
+        self.assertEqual(redact("{'token': 'SECRET'}"), "{'token': '" + REDACTED + "'}")
+        self.assertEqual(redact('{"pin_token": 123456, "n": 1}'), '{"pin_token": ' + REDACTED + ', "n": 1}')
+        self.assertEqual(redact("run --token=SECRET next"), "run --token=" + REDACTED + " next")
+        self.assertEqual(redact('{"token":"S1","api_key":"S2","x":"y","password":"S3"}'),
+                         f'{{"token":"{REDACTED}","api_key":"{REDACTED}","x":"y","password":"{REDACTED}"}}')
+        for kept in ('self.token:Hide()', 'token = nil', 'token = GetToken()', 'local t = { token = { } }',
+                     '{"name":"Mine","path":"C:\\\\x\\\\","n":"y"}', 'title = "token holder"', 'max_tokens=4096',
+                     'file = "Interface/AddOns/TokenFrame.lua"', 'Interface/AddOns/X/token.lua:12: oops'):
+            self.assertEqual(redact(kept), kept)
+
+    def test_a_cut_at_any_depth(self):
+        """a text cut short in a secret value, escaped any number of times: the rest of it is redacted"""
+        plain = json.dumps({"dir": "C:\\x\\", "token": "SECRET-CUT-LONG"})
+        for text in (plain, esc(plain), esc(esc(plain))):
+            for cut in range(text.index("SECRET") + 1, text.index("SECRET") + 12):
+                out = redact(text[:cut] + "…")
+                self.assertNotIn("SECRET"[:max(1, cut - text.index("SECRET"))] + "-", out)
+                self.assertTrue(out.endswith(REDACTED), out)
+
     def test_long_runs_of_backslashes_take_no_time(self):
         """no regex goes back over a long run of backslashes from every place in it (it took seconds at 40,000)"""
         n = 40000
         texts = ["token " + "\\" * n + '"x', '{"token":"' + "\\" * n, '{"token":"' + "\\" * n + '"x',
                  'token = "' + "\\" * n, "[" + "\\" * n + '"token', "\\" * n + '"token":' + "\\" * n + '"v',
-                 '"{\\"token\\":\\"' + "\\" * n + "x"]
+                 '"{\\"token\\":\\"' + "\\" * n + "x", "token = " * n, '"token":"' * n, 'token=\\"' * n,
+                 "a-" * n + "token", "token" + " " * n + "=x", 'token = \\"' + '\\\\\\"' * n + "x",
+                 ('token = "' + "x" * 50 + "\n") * (n // 10), "Authorization: " + " " * n, "token = [[" + "]" * n,
+                 json.dumps({"body": json.dumps({"x": "\\" * n, "token": "s"})})]
         for text in texts:
             start = time.perf_counter()
             redact(text)
             self.assertLess(time.perf_counter() - start, 1.0, text[:20])
+
+
+def esc(text):
+    """text as a quoted string's value escapes it (a RUN result's value, a string of JSON): \\ and \" """
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def lua_q(text):
+    """a string as Lua's %q writes it (Agent.lua's Dump)"""
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\\n") + '"'
 
 if __name__ == "__main__":
     unittest.main()

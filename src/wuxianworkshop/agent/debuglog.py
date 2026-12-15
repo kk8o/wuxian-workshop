@@ -9,7 +9,8 @@ entries. close() lets the file go; an entry written after it opens the file for 
 Secrets stay out of it (redact): what the game answers a call, an event's line, an extension's note may carry a token
 (12-05: a local extension's `info` answered its upload token, written here 64 times); the values of fields named token,
 secret, password, *_token, *_key and the like are written as REDACTED, here and in the daemon's log ring: JSON fields,
-Lua table fields (a table `run` answers: name = "value", ["name"] = "value"), a URL's query parameters.
+Lua table fields (a table `run` answers: name = "value", ["name"] = "value"), a URL's query parameters, a header's
+line, also escaped any number of times (a RUN result's \\"name\\": \\"value\\", a string of JSON in it) and cut short.
 """
 import os
 import re
@@ -29,24 +30,25 @@ SECRET_ENDS = ("_token", "_secret", "_password", "_passwd", "_key")
 SECRET_CAMEL = re.compile(r"[a-z0-9](?:Token|Secret|Password)$")
 KEY_LONG = 20
 _HINT = re.compile(r"token|secret|pass|key|auth|cookie", re.I)
-# A quote, plain or with the backslashes that escape it where the text sits in a quoted value (a RUN result's: \"name\":
-# \"value\"); never begun inside a run of backslashes (a regex that does goes back over the run from every place in it)
-_Q = r'(?P<q>(?P<bs>\\+)?")'
-# the value's closing quote: the same quote; escaped once more it is a quote in the value (\" in JSON, \\\" escaped)
-_END = r'(?(bs)(?<!\\))(?P=q)'
-_VALUE = r'(?P<value>(?:\\[\s\S]|[^"\\])*?)' + _END
-# no closing quote before the line ends: a text cut short in the value (a line cut at its length)
-_CUT = r'(?P<value>(?:(?!' + _END + r')(?:\\[^\n]|[^"\\\n]))*\\*)$'
-_NAMES = (
-    r'(?<!\\)' + _Q + r'(?P<name>[A-Za-z0-9_.-]{1,64})(?P=q)(?P<sep>\s*:\s*)(?P=q)',       # JSON "name": "value"
-    r'(?<![\w"\\])(?P<name>[A-Za-z_][A-Za-z0-9_]{0,63})(?P<sep>\s*=\s*)' + _Q,           # Lua name = "value"
-    r'\[' + _Q + r'(?P<name>[A-Za-z0-9_.-]{1,64})(?P=q)\](?P<sep>\s*=\s*)(?P=q)',          # Lua ["name"] = "value"
-)
-_FIELDS = tuple(re.compile(n + _VALUE) for n in _NAMES)
-_OPENS = tuple(re.compile(n + _CUT, re.M) for n in _NAMES)
-# name=value in a URL's query (or after a space), the name a secret as a field's is; a value ends before a "?" (one
-# that is a URL with its own query: url=https://h/x?token=... is looked at again from the "?")
-_QUERY = re.compile(r"(?<![^?&;\s])(?P<name>[A-Za-z0-9_.-]{1,64})=(?P<value>[^\s&\"';?]+)")
+# A field's name and what follows it up to its value, wherever it stands: "name": (JSON), name = and ["name"] = (Lua),
+# name=value (a URL's query, an environment's line), name: value (a header), name := and "name" =>; the quotes and the
+# bracket after the name escaped any number of times or not (a RUN result's \"name\":, a string of JSON in it:
+# \\\"name\\\":). Only a secret name's value is read (_value); other fields are not skipped over, so whatever their
+# values hold (a string of JSON, a backslash at their end, a line of Lua) is looked at as any text is. A name is never
+# begun inside another (a run of name characters is tried once, from its start: linear time); one right after an escape
+# \n, \t, \r (a line break in a JSON string) is also taken without that letter (_names)
+_NAME = re.compile(r'(?<![A-Za-z0-9_-])(?P<name>[A-Za-z0-9_-]+)(?P<close>(?:\\*["\']|\])*)(?P<ws>[ \t]*)'
+                   r'(?P<sep>:=|=>|:|=(?!=))(?P<ws2>[ \t]*)')
+# a quoted value's opening quote with the backslashes that escape it (as many as the text around it is escaped)
+_OPEN = re.compile(r'(?P<bs>\\*)(?P<q>["\'])')
+_STOP = {'"': re.compile(r'["\n]'), "'": re.compile(r"['\n]")}
+_LONG = re.compile(r'\[(=*)\[')                     # Lua's long string: [[value]], [==[value]==]
+# a value with no quote: name=value (no space: a URL's query, a value that is a URL with its own query ends at its "?";
+# url=https://h/x?token=... is looked at again from there), "name": 123 (JSON's number, null), name: value (a header's,
+# to the line's end)
+_BARE_EQ = re.compile(r'[^\s&"\';?\\]+')
+_BARE_JSON = re.compile(r'[^\s,}\]"\'\\]+')
+_BARE_LINE = re.compile(r'[^\r\n"\'\\]*[^\s"\'\\]')
 
 
 def rotated(path, n=1):
@@ -62,35 +64,102 @@ def secret_name(name, value=""):
     return low == "key" and len(value) >= KEY_LONG
 
 
-def _swap(m):
-    """the match with its value replaced by REDACTED"""
-    start, end = m.span("value")
-    return m[0][:start - m.start()] + REDACTED + m[0][end - m.start():]
+def _ones(n):
+    """the number of 1 bits at the low end of n: how many times a quote after a run of n backslashes is escaped"""
+    return (n ^ (n + 1)).bit_length() - 1
 
 
-def _field(m):
-    if not m["value"] or not secret_name(m["name"], m["value"]):
-        return m[0]
-    return _swap(m)
+def _quoted(text, start, quote, level):
+    r"""(end, cut) of a quoted value that begins at start, its quote escaped level times. A quote after k backslashes is
+    escaped _ones(k) times (k = 2^L - 1: escaped L times; a backslash in the value before it adds 2^(L+1)): the value
+    ends at the first that is escaped no more than its opening quote (as many times: its closing quote, which is
+    preceded by 2^L - 1 of the run; fewer: the string around it ends), never at one of the value's own. No such quote
+    before a line break that is not escaped (Lua's %q writes \ and a line break), or before the text ends: cut short,
+    the value runs to there"""
+    pos = start
+    while True:
+        s = _STOP[quote].search(text, pos)
+        if s is None:
+            return len(text), True
+        i = s.start()
+        j = i - 1 if text[i] == "\n" and i > start and text[i - 1] == "\r" else i
+        k = 0
+        while j - k > start and text[j - k - 1] == "\\":
+            k += 1
+        if text[i] == "\n":
+            if not k:
+                return j, True
+        elif _ones(k) <= level:
+            return i - (2 ** _ones(k) - 1), False
+        pos = i + 1
 
 
-def _open_field(m):
-    if not secret_name(m["name"], "x" * KEY_LONG) or REDACTED.startswith(m["value"].rstrip("…")):
-        return m[0]                     # (cut short, a bare key's length is not known; one already redacted, then cut)
-    return _swap(m)
+def _value(text, m):
+    """(start, end, cut) of the value after a name's match, None when there is none to read (a Lua expression, a table,
+    a method's call: token:Get())"""
+    at = m.end()
+    o = _OPEN.match(text, at)
+    if o:
+        return (o.end(),) + _quoted(text, o.end(), o["q"], _ones(len(o["bs"])))
+    o = _LONG.match(text, at)
+    if o:
+        end = text.find("]" + o[1] + "]", o.end())
+        return (o.end(), len(text), True) if end < 0 else (o.end(), end, False)
+    sep, close = m["sep"], m["close"]
+    if sep == "=" and not (close or m["ws"] or m["ws2"]):
+        bare = _BARE_EQ
+    elif sep == ":" and close:
+        bare = _BARE_JSON
+    elif sep == ":" and m["ws2"]:
+        bare = _BARE_LINE
+    else:
+        return None
+    b = bare.match(text, at)
+    return (at, b.end(), b[0].endswith("…")) if b else None          # (… a text cut there)
+
+
+def _names(text, m):
+    """the names a match may stand for: its own; after a backslash and n, t or r (a line break or tab escaped in a
+    string) also the rest"""
+    name = m["name"]
+    if len(name) > 1 and name[0] in "ntr" and m.start() and text[m.start() - 1] == "\\":
+        return name, name[1:]
+    return (name,)
 
 
 def redact(text):
-    """text with the values of secret fields replaced by REDACTED (JSON and Lua table fields, plain or as escaped in a
-    RUN result's value, also one cut short with no closing quote before the line ends, and token=... in a URL's query).
-    A text that is shortened is redacted first: a cut can fall in a value, and part of a secret is still one"""
+    """text with the values of secret fields replaced by REDACTED: JSON and Lua table fields, plain or escaped any
+    number of times (a RUN result's value, a string of JSON in a field), also one cut short (no closing quote before the
+    line or the text ends: a cut can fall in a value, and part of a secret is still one, so a text that is shortened
+    is redacted first), token=... in a URL's query, a header's Authorization: ... A name and its separator are looked
+    for everywhere, also inside other fields' values; then only the value after a secret one is read, by its form"""
     if not isinstance(text, str) or not _HINT.search(text):
         return text
-    for field in _FIELDS:
-        text = field.sub(_field, text)
-    for field in _OPENS:
-        text = field.sub(_open_field, text)
-    return _QUERY.sub(lambda m: _swap(m) if secret_name(m["name"], m["value"]) else m[0], text)
+    out, done, pos = [], 0, 0
+    while True:
+        m = _NAME.search(text, pos)
+        if m is None:
+            break
+        pos = m.end()
+        names = _names(text, m)
+        if not any(secret_name(n, "x" * KEY_LONG) for n in names):
+            continue                                  # (a bare key: its value's length decides)
+        span = _value(text, m)
+        if span is None:
+            continue
+        start, end, cut = span
+        value = text[start:end]
+        if not value:
+            continue
+        if cut:                                       # a bare key's length is not known; one already redacted, then cut
+            secret = not REDACTED.startswith(value.rstrip("…"))
+        else:
+            secret = any(secret_name(n, value) for n in names)
+        if secret:
+            out += [text[done:start], REDACTED]
+            done = pos = end
+    out.append(text[done:])
+    return "".join(out)
 
 
 class DebugLog:
