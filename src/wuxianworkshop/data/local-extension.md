@@ -264,7 +264,8 @@ def setup():
 - Nothing is delivered later: what came while the process did not run is gone. So read the state once at the start
   (`ext.call` in a thread, never in `setup` itself), then follow the events.
 - The game half emits on change only, and only what changed: not a heartbeat, not the whole state every frame.
-- `extension_check` warns of a `bus:` topic the game half does not declare.
+- `extension_check` warns of a `bus:` topic the game half does not declare, and of a prefix (`bus:<id>.*`) none of
+  its topics starts with.
 
 Never poll the game instead. Each `ext.call` to the game takes a slot of its mailbox: 16,384 for each game process,
 freed only by a restart of the game. A loop that asks every 0.3 seconds empties it in 80 minutes to three hours, and
@@ -1090,7 +1091,7 @@ with an error), `extension_logs` what the function printed and raised, and `t.wa
 - Answer every call within 30 seconds (or the capability's `timeout`). Long work: a capability that starts it in a
   thread and returns at once (`{"job": ...}`), a source item when it is done, and a `see` capability for progress.
   When a call is cancelled, stop its work.
-- Never poll the game: no loop of `ext.call` to it with a pause between. Every call takes one of the game process's
+- Never poll the game: no loop of `ext.call` to it, with a pause between or none. Every call takes one of the game process's
   16,384 mailbox slots until the game restarts. Read once at the start, then hear the events (`@ext.on`).
 - Logs go to stderr. Nothing but protocol lines on stdout. The Python library sees to that from the start of
   `ext.run`: it keeps its own copy of stdout and points file descriptor 1 at stderr, so `print`, C libraries (CUDA, a
