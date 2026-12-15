@@ -177,8 +177,10 @@ class MadeApi(unittest.TestCase):
 
     def test_a_link_and_an_emptied_folder_in_use_are_said(self):
         """a folder not moved across volumes because it holds a link: remove's row names the link and its hint says
-        nothing it points to is touched; an emptied folder that stays (a program's current folder): left_folder"""
+        nothing moved (its SavedVariables neither), the game still loads it, nothing it points to is touched; an
+        emptied folder that stays (a program's current folder): left_folder"""
         self.addon("Linky")
+        files = self.saved("Linky")
 
         def linked(src, dst):
             raise M.Linked("Libs is a link", str(Path(src) / "Libs"), "Libs")
@@ -187,7 +189,11 @@ class MadeApi(unittest.TestCase):
         self.assertEqual((row["folder"], row["link"], row["waiting"]), ("waiting", "Libs", True))
         self.assertIn("Libs in its folder is a link", row["hint"])
         self.assertIn("nothing the link points to is touched", row["hint"])
+        self.assertIn("the game still loads the addon", row["hint"])
+        self.assertNotIn("does not load it", row["hint"])
         self.assertNotIn("is in use", row["hint"])
+        self.assertEqual((row["saved"], row["files"]), ("waiting", 0))
+        self.assertTrue(all(p.exists() for p in files))
         self.addon("Emptied")
 
         def emptied(src, dst):                                     # the copy whole, the source emptied but there

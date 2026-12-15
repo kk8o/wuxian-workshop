@@ -6,6 +6,7 @@ import contextlib
 import errno
 import json
 import os
+import stat
 import tempfile
 import unittest
 from pathlib import Path
@@ -224,10 +225,11 @@ class Made(unittest.TestCase):
                 self.assertIn("ui/z_locked.lua", m["folder_error"])        # the file in use is named
                 self.assertEqual(M.settle(True), [])                       # still in use: still waits
                 self.assertEqual(self.tree(folder), whole)
-            done = M.settle(True)
-            self.assertEqual([(r["folder"], r["waiting"]) for r in done], [("moved", False)])
+            done = M.settle(True)                                          # (its SavedVariables: once the game exits)
+            self.assertEqual([(r["folder"], r["saved"]) for r in done], [("moved", "waiting")])
             self.assertFalse(folder.exists())
             self.assertEqual(self.tree(entry / "addon" / "Busy"), whole)
+            self.assertEqual([(r["saved"], r["waiting"]) for r in M.settle(False)], [("moved", False)])
             res = M.restore(row["id"])                                     # and back, across volumes too
         self.assertEqual((res["folder"], res["left"], res["path"]), (True, [], None))
         self.assertEqual(self.tree(folder), whole)
@@ -318,6 +320,110 @@ class Made(unittest.TestCase):
         self.assertTrue(files[0].is_file())
         self.assertFalse((entry / "wtf" / files[0].relative_to(self.game / "WTF")).exists())
         self.assertEqual(len(m["problems"]), 1)
+
+    def test_while_the_folder_waits_its_saved_variables_stay(self):
+        """a folder that waits (a link across volumes, in use) stays in AddOns and the game still loads it: its
+        SavedVariables files stay under WTF too (moved, the addon would start with no settings); they go once the
+        folder has gone"""
+        libs, whole = self.outside({"lib.lua": "lib = 1\n"})
+        folder = self.addon("Mine")
+        files = self.saved("Mine")
+        self.junction(folder / "Libs", libs)
+        with self.cross_volume():
+            row = M.remove(self.addons, "Mine", False, "toc")
+            self.assertEqual((row["folder"], row["saved"], row["files"], row["link"]), ("waiting", "waiting", 0, "Libs"))
+            self.assertTrue(all(f.is_file() for f in files))
+            self.assertEqual(M.settle(False), [])                            # still a link: all of it waits
+            self.assertTrue(all(f.is_file() for f in files))
+            os.rmdir(folder / "Libs")
+            done = M.settle(False)
+        self.assertEqual([(r["folder"], r["saved"], r["files"]) for r in done], [("moved", "moved", 3)])
+        self.assertFalse(any(f.exists() for f in files))
+        self.assertEqual(self.tree(libs), whole)
+
+    def test_while_a_folder_in_use_waits_its_saved_variables_stay(self):
+        self.addon("Busy2")
+        files = self.saved("Busy2")
+        real = M._move
+        calls = []
+
+        def move(src, dst):
+            if Path(src).name == "Busy2" and not calls:
+                calls.append(src)
+                raise PermissionError(32, "in use")
+            return real(src, dst)
+        with mock.patch.object(M, "_move", move):
+            row = M.remove(self.addons, "Busy2", False, "toc")
+            self.assertEqual((row["folder"], row["saved"]), ("waiting", "waiting"))
+            self.assertTrue(all(f.is_file() for f in files))
+            done = M.settle(False)
+        self.assertEqual([(r["folder"], r["saved"], r["files"]) for r in done], [("moved", "moved", 3)])
+        self.assertFalse(any(f.exists() for f in files))
+
+    @unittest.skipUnless(os.name == "nt", "a read-only folder blocks its removal on Windows")
+    def test_across_volumes_a_read_only_folder_goes_too(self):
+        """a folder with the read-only attribute (attrib +R, kept by an unpacker): Windows removes it only once the
+        attribute is off; the removal takes it off, the emptied folder goes, nothing waits"""
+        folder, whole = self.addon_of_five("ReadOnly")
+        os.chmod(folder / "ui", stat.S_IREAD)
+        self.addCleanup(lambda: (folder / "ui").exists() and os.chmod(folder / "ui", stat.S_IWRITE))
+        with self.cross_volume():
+            row = M.remove(self.addons, "ReadOnly", False, "toc")
+            self.assertEqual((row["folder"], row["left"], row["left_folder"], row["waiting"]),
+                             ("moved", [], False, False))
+            self.assertFalse(folder.exists())
+            res = M.restore(row["id"])
+        self.assertEqual(res["folder"], True)
+        self.assertEqual(self.tree(folder), whole)
+
+    def test_an_empty_folder_that_cannot_be_removed_says_why(self):
+        """an emptied folder that stays for another reason than a program's current folder: the reason is said, and
+        restore does not ask to close a terminal"""
+        folder, whole = self.addon_of_five("Stuck")
+        real = os.rmdir
+
+        def rmdir(p, *a, **k):
+            if Path(p) == folder:
+                raise PermissionError(errno.EACCES, "Access is denied", str(p), 5)
+            return real(p, *a, **k)
+        with self.cross_volume(), mock.patch.object(M.os, "rmdir", rmdir), \
+                mock.patch.object(M.os, "chmod", lambda *a, **k: None):
+            row = M.remove(self.addons, "Stuck", False, "toc")
+            self.assertEqual((row["folder"], row["left_folder"]), ("moved", True))
+            self.assertIn("cannot be removed", row["error"])
+            self.assertNotIn("current folder", row["error"])
+            with self.assertRaises(M.MadeError) as cm:
+                M.restore(row["id"])
+        self.assertEqual(cm.exception.code, "addon_exists")
+        self.assertIn("cannot be removed", str(cm.exception))
+        self.assertNotIn("terminal", str(cm.exception))
+
+    def test_across_volumes_a_file_written_during_the_copy_stays(self):
+        """a file written into the folder, or one changed, while it is copied: not removed with the rest (the copy
+        does not hold it so), left in AddOns and named; nothing waits for it"""
+        folder, whole = self.addon_of_five("Busy3")
+        real = M.shutil.copytree
+
+        def copytree(src, dst, *a, **k):
+            out = real(src, dst, *a, **k)
+            if Path(src) != folder:                                          # (a sub-folder's copy)
+                return out
+            (Path(src) / "New.lua").write_bytes(b"new = 1\n")
+            (Path(src) / "b.lua").write_bytes(b"b = 22\n")
+            return out
+        with self.cross_volume(), mock.patch.object(M.shutil, "copytree", copytree):
+            row = M.remove(self.addons, "Busy3", False, "toc")
+        entry = Path(row["path"])
+        self.assertEqual((row["folder"], row["changed"], row["left"], row["waiting"]),
+                         ("moved", ["New.lua", "b.lua"], [], False))
+        self.assertEqual(self.tree(folder), {"New.lua": b"new = 1\n", "b.lua": b"b = 22\n"})
+        self.assertEqual(self.tree(entry / "addon" / "Busy3"), whole)
+        self.assertIn("written while it was copied", row["error"])
+        with self.assertRaises(M.MadeError) as cm:
+            M.restore(row["id"])
+        self.assertEqual(cm.exception.code, "addon_exists")
+        self.assertIn("New.lua", str(cm.exception))
+        self.assertEqual(M.settle(False), [])
 
     # --- links: a junction or symbolic link is never reached through -------------------------------------------------
 
@@ -421,9 +527,9 @@ class Made(unittest.TestCase):
         real = os.rmdir
 
         def rmdir(p, *a, **k):
-            if Path(p) == path:
-                raise PermissionError(errno.EACCES, "The process cannot access the file because it is being used "
-                                                    "by another process", str(p))
+            if Path(p) == path:                       # (Windows: ERROR_SHARING_VIOLATION; elsewhere EBUSY)
+                raise PermissionError(errno.EBUSY, "The process cannot access the file because it is being used "
+                                                   "by another process", str(p), 32)
             return real(p, *a, **k)
         with mock.patch.object(M.os, "rmdir", rmdir):
             yield

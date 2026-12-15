@@ -2310,24 +2310,29 @@ class Service:
         self.journal.add("INFO", f"removed addon {addon}: folder {row['folder']}, SavedVariables {row['saved']} "
                                  f"({row['files']} files) in {row['path']}"
                                  + (f"; {len(row['left'])} files in use left in AddOns" if row["left"] else ""))
-        if runs:
+        if row["folder"] == "waiting" and row.get("link") is not None:
+            what = f"{row['link']} in its folder" if row["link"] else "its folder"
+            hint = (f"{what} is a link (a junction or symbolic link) and AddOns is on another drive than removed\\: "
+                    "nothing is moved, neither the folder nor its SavedVariables files, and the game still loads the "
+                    "addon; nothing the link points to is touched. Once the link is gone the addon is removed by "
+                    "itself; or move the folder by hand")
+        elif row["folder"] == "waiting":
+            hint = ("its folder is in use: nothing is moved yet, neither the folder nor its SavedVariables files, and "
+                    "the game still loads the addon; it is removed by itself as soon as the folder can be moved")
+        elif runs:
             hint = ("the game runs: the addon stays loaded until the game starts again; its SavedVariables files are "
                     "moved once the game has exited")
         else:
             hint = "the game does not load it any more"
-        if row["folder"] == "waiting" and row.get("link") is not None:
-            what = f"{row['link']} in its folder" if row["link"] else "its folder"
-            hint += (f"; {what} is a link (a junction or symbolic link) and AddOns is on another drive than removed\\: "
-                     "the folder is not moved, nothing the link points to is touched; remove the link (the folder is "
-                     "then moved by itself) or move the folder by hand")
-        elif row["folder"] == "waiting":
-            hint += "; its folder is in use and is moved as soon as it can be"
         if row["left"]:
             hint += (f"; {len(row['left'])} file(s) of its folder are in use by another program (often the game or an "
                      "editor) and cannot be removed yet: they are removed by themselves once it closes them (left)")
         elif row.get("left_folder"):
-            hint += ("; its files are moved, but its emptied folder stays in AddOns while a program has its current "
-                     "folder in it (often a terminal window): it is removed by itself once that closes (left_folder)")
+            hint += ("; its files are moved, but its emptied folder stays in AddOns and is removed by itself once it "
+                     f"can be (left_folder): {row.get('error')}")
+        if row.get("changed"):
+            hint += (f"; {len(row['changed'])} file(s) were written into its folder while it was being moved: they "
+                     "stay in AddOns as they are, the removed copy holds the folder as it was (changed)")
         return dict(row, game_runs=runs, hint=hint)
 
     async def made_restore(self, eid):

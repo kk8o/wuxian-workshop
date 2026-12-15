@@ -554,9 +554,9 @@
                             <span class="muted small" x-text="t('移除于 {t}', { t: fmtStamp(r.time) })"></span>
                             <span x-t class="pill tiny warn" x-show="r.saved === 'waiting'" title="游戏退出后移走存档变量">等待游戏退出</span>
                             <span x-t class="pill tiny warn" x-show="r.folder === 'waiting' && r.link == null" title="文件夹被占用，能移动时自动移走">文件夹占用</span>
-                            <span x-t class="pill tiny warn" x-show="r.folder === 'waiting' && r.link != null" title="文件夹是或含有链接（联接、符号链接），不跨盘移动；去掉链接后自动移走，也可以手动移走">含链接</span>
+                            <span x-t class="pill tiny warn" x-show="r.folder === 'waiting' && r.link != null" title="文件夹是或含有链接（联接、符号链接），不跨盘移动；插件与存档变量都没动，游戏仍会加载它；去掉链接后自动移除，也可以手动移走">含链接</span>
                             <span x-t class="pill tiny warn" x-show="r.left && r.left.length" title="有文件被占用，暂时删不掉；关掉占用它的程序（常见是游戏或编辑器）后自动清理">文件占用</span>
-                            <span x-t class="pill tiny warn" x-show="r.left_folder && !(r.left && r.left.length)" title="文件已移走，空文件夹被程序占用（常见是终端的当前目录），关掉后自动删除">空文件夹占用</span>
+                            <span x-t class="pill tiny warn" x-show="r.left_folder && !(r.left && r.left.length)" title="文件已移走，空文件夹暂时删不掉（常见是终端的当前目录在里面），之后自动删除">空文件夹占用</span>
                             <span class="hist-acts">
                               <button class="btn tiny" :disabled="made.working === r.id" @click="madeRestore(r.id)">恢复</button>
                             </span>
