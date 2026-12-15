@@ -2315,11 +2315,19 @@ class Service:
                     "moved once the game has exited")
         else:
             hint = "the game does not load it any more"
-        if row["folder"] == "waiting":
+        if row["folder"] == "waiting" and row.get("link") is not None:
+            what = f"{row['link']} in its folder" if row["link"] else "its folder"
+            hint += (f"; {what} is a link (a junction or symbolic link) and AddOns is on another drive than removed\\: "
+                     "the folder is not moved, nothing the link points to is touched; remove the link (the folder is "
+                     "then moved by itself) or move the folder by hand")
+        elif row["folder"] == "waiting":
             hint += "; its folder is in use and is moved as soon as it can be"
         if row["left"]:
             hint += (f"; {len(row['left'])} file(s) of its folder are in use by another program (often the game or an "
                      "editor) and cannot be removed yet: they are removed by themselves once it closes them (left)")
+        elif row.get("left_folder"):
+            hint += ("; its files are moved, but its emptied folder stays in AddOns while a program has its current "
+                     "folder in it (often a terminal window): it is removed by itself once that closes (left_folder)")
         return dict(row, game_runs=runs, hint=hint)
 
     async def made_restore(self, eid):

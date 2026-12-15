@@ -175,6 +175,35 @@ class MadeApi(unittest.TestCase):
         self.assertEqual((back["left"], back["hint"]), ([], "the game finds it when it starts again"))
         self.assertTrue(plain.is_dir())
 
+    def test_a_link_and_an_emptied_folder_in_use_are_said(self):
+        """a folder not moved across volumes because it holds a link: remove's row names the link and its hint says
+        nothing it points to is touched; an emptied folder that stays (a program's current folder): left_folder"""
+        self.addon("Linky")
+
+        def linked(src, dst):
+            raise M.Linked("Libs is a link", str(Path(src) / "Libs"), "Libs")
+        with mock.patch.object(self.service, "game_runs", return_value=False), mock.patch.object(M, "_move", linked):
+            row = self.post({"action": "remove", "addon": "Linky"})
+        self.assertEqual((row["folder"], row["link"], row["waiting"]), ("waiting", "Libs", True))
+        self.assertIn("Libs in its folder is a link", row["hint"])
+        self.assertIn("nothing the link points to is touched", row["hint"])
+        self.assertNotIn("is in use", row["hint"])
+        self.addon("Emptied")
+
+        def emptied(src, dst):                                     # the copy whole, the source emptied but there
+            Path(dst).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(src, dst)
+            for p in Path(src).iterdir():
+                p.unlink()
+            raise M.Partly("the folder stays", [])
+        with mock.patch.object(self.service, "game_runs", return_value=False), mock.patch.object(M, "_move", emptied):
+            row = self.post({"action": "remove", "addon": "Emptied"})
+        self.assertEqual((row["folder"], row["left"], row["left_folder"], row["waiting"]), ("moved", [], True, True))
+        self.assertIn("emptied folder stays in AddOns", row["hint"])
+        back = self.post({"action": "restore", "id": row["id"]})   # the empty folder cleared first
+        self.assertTrue(back["folder"])
+        self.assertTrue((self.addons / "Emptied" / "Emptied.lua").is_file())
+
     def test_refused(self):
         self.addon("NotMine", PLAIN)
         self.assertEqual(self.refused({"action": "remove", "addon": "NotMine"}), 409)

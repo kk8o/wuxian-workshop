@@ -285,6 +285,59 @@ class History(unittest.TestCase):
         H.restore(self.addons, "Foo", 2)
         self.assertEqual((self.folder / "Core.lua").read_text(), "only #2\n")
 
+    # --- links: a junction or symbolic link in an addon is not followed ---------------------------------------------
+
+    def junction(self, link, target):
+        if os.name != "nt":
+            self.skipTest("directory junctions are Windows'")
+        import _winapi
+        _winapi.CreateJunction(str(target), str(link))
+
+    def test_a_link_in_the_addon_is_neither_kept_nor_written_through(self):
+        shared = Path(self.tmp.name) / "Shared"                       # a library another addon uses
+        shared.mkdir()
+        (shared / "lib.lua").write_bytes(b"shared\n")
+        self.write("Libs/lib.lua", "ours\n")
+        self.save()                                                   # #1: Libs a folder of the addon
+        (self.folder / "Libs" / "lib.lua").unlink()
+        (self.folder / "Libs").rmdir()
+        self.junction(self.folder / "Libs", shared)
+        v2 = self.save()                                              # #2: Libs a link: not in it
+        self.assertEqual(v2["removed"], ["Libs/lib.lua"])
+        self.assertTrue(H.is_link(self.folder / "Libs"))
+        self.assertFalse(H.is_link(self.folder / "Core.lua"))
+        with self.assertRaises(H.HistoryError) as cm:
+            H.restore(self.addons, "Foo", 1)                          # would write through the link: refused
+        self.assertIn("Libs/lib.lua", str(cm.exception))
+        self.assertEqual((shared / "lib.lua").read_bytes(), b"shared\n")
+        self.write("Core.lua", "edited\n")
+        H.restore(self.addons, "Foo", 2)                              # one without Libs: the link and its files stay
+        self.assertTrue(H.is_link(self.folder / "Libs"))
+        self.assertEqual(sorted(p.name for p in shared.iterdir()), ["lib.lua"])
+        self.assertEqual((self.folder / "Core.lua").read_text(), "local a = 1\nprint(a)\n")
+
+    def test_an_addon_folder_that_is_a_junction_is_kept_and_restored_in_place(self):
+        repo = Path(self.tmp.name) / "dev" / "Dev"                    # a developer's repository, linked into AddOns
+        (repo / ".git").mkdir(parents=True)
+        (repo / ".git" / "HEAD").write_bytes(b"ref: refs/heads/main\n")
+        (repo / "Dev.lua").write_bytes(b"v1\n")
+        self.junction(self.addons / "Dev", repo)
+        H.save(self.addons, "Dev", "manual")
+        (repo / "Dev.lua").write_bytes(b"v2\n")
+        (repo / "New.lua").write_bytes(b"new\n")
+        res = H.restore(self.addons, "Dev", 1)
+        self.assertEqual(res["removed"], ["New.lua"])
+        self.assertEqual((repo / "Dev.lua").read_bytes(), b"v1\n")
+        self.assertEqual((repo / ".git" / "HEAD").read_bytes(), b"ref: refs/heads/main\n")   # dot folders untouched
+        self.assertTrue(H.is_link(self.addons / "Dev"))
+        for p in sorted(repo.rglob("*"), reverse=True):
+            p.unlink() if p.is_file() else p.rmdir()
+        repo.rmdir()                                                  # the link left pointing nowhere
+        with self.assertRaises(H.HistoryError) as cm:
+            H.restore(self.addons, "Dev", 1)
+        self.assertIn("a link to a folder that is not there", str(cm.exception))
+        self.assertFalse(repo.exists())                               # nothing made through it
+
     def test_names_summary_and_forget(self):
         for bad in ("", "../x", "a/b", ".hidden", "WoWBridge", "!WuxianWorkshop", None):
             with self.assertRaises(H.HistoryError):

@@ -319,6 +319,160 @@ class Made(unittest.TestCase):
         self.assertFalse((entry / "wtf" / files[0].relative_to(self.game / "WTF")).exists())
         self.assertEqual(len(m["problems"]), 1)
 
+    # --- links: a junction or symbolic link is never reached through -------------------------------------------------
+
+    def junction(self, link, target):
+        """a directory junction (no administrator needed), skipped where there is none"""
+        if os.name != "nt":
+            self.skipTest("directory junctions are Windows'")
+        import _winapi
+        _winapi.CreateJunction(str(target), str(link))
+
+    def outside(self, files):
+        """a folder outside AddOns with files (a developer's repository, a shared library)"""
+        self.n_out = getattr(self, "n_out", 0) + 1
+        root = Path(self.tmp.name) / "dev" / f"o{self.n_out}"
+        for rel, text in files.items():
+            p = root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(text, encoding="utf-8")
+        return root, self.tree(root)
+
+    def test_across_volumes_an_addon_folder_that_is_a_junction_waits(self):
+        repo, whole = self.outside({".git/HEAD": "ref: refs/heads/main\n", "Mine.lua": "a = 1\n",
+                                    "Mine.toc": MADE_TOC.format(name="Mine", title="Mine", mark="无限工坊")})
+        self.junction(self.addons / "Mine", repo)
+        with self.cross_volume():
+            row = M.remove(self.addons, "Mine", False, "toc")
+            self.assertEqual((row["folder"], row["waiting"], row["left"]), ("waiting", True, []))
+            self.assertEqual(row["link"], "")                                # the folder itself
+            self.assertIn("Mine is a link", row["error"])
+            self.assertEqual(self.tree(repo), whole)                         # the repository untouched
+            self.assertFalse((Path(row["path"]) / "addon" / "Mine").exists())
+            self.assertEqual(M.settle(False), [])                            # still a link: still waits
+            self.assertEqual(self.tree(repo), whole)
+            os.rmdir(self.addons / "Mine")                                   # the player takes the link away
+            done = M.settle(False)
+        self.assertEqual([r["folder"] for r in done], ["gone"])
+        self.assertEqual(self.tree(repo), whole)
+
+    def test_across_volumes_a_junction_in_the_addon_waits(self):
+        libs, whole = self.outside({"lib.lua": "lib = 1\n", "sub/x.lua": "x = 1\n"})
+        folder = self.addon("Linked")
+        self.junction(folder / "Libs", libs)
+        with self.cross_volume():
+            row = M.remove(self.addons, "Linked", False, "toc")
+            self.assertEqual((row["folder"], row["waiting"], row["link"]), ("waiting", True, "Libs"))
+            self.assertIn("Libs is a link", row["error"])
+            self.assertEqual(self.tree(libs), whole)                         # the shared library untouched
+            self.assertTrue((folder / "Linked.lua").is_file())               # the addon as it was
+            self.assertTrue(os.path.isjunction(folder / "Libs"))
+            self.assertFalse((Path(row["path"]) / "addon" / "Linked").exists())
+            os.rmdir(folder / "Libs")                                        # the link taken away
+            done = M.settle(False)
+            self.assertEqual([r["folder"] for r in done], ["moved"])
+        self.assertFalse(folder.exists())
+        self.assertEqual(self.tree(libs), whole)
+
+    def test_on_one_volume_a_junction_moves_as_a_link(self):
+        libs, whole = self.outside({"lib.lua": "lib = 1\n"})
+        folder = self.addon("Same")
+        self.junction(folder / "Libs", libs)
+        row = M.remove(self.addons, "Same", False, "toc")
+        self.assertEqual(row["folder"], "moved")
+        self.assertTrue(os.path.isjunction(Path(row["path"]) / "addon" / "Same" / "Libs"))
+        M.restore(row["id"])
+        self.assertTrue(os.path.isjunction(folder / "Libs"))
+        self.assertEqual(self.tree(libs), whole)
+
+    def test_across_volumes_a_symbolic_link_in_the_addon_waits(self):
+        libs, whole = self.outside({"lib.lua": "lib = 1\n"})
+        folder = self.addon("Sym")
+        try:
+            os.symlink(libs, folder / "Libs", target_is_directory=True)
+        except (OSError, NotImplementedError) as e:
+            self.skipTest(f"no symbolic links here: {e}")
+        with self.cross_volume():
+            row = M.remove(self.addons, "Sym", False, "toc")
+        self.assertEqual(row["folder"], "waiting")
+        self.assertIn("Libs", row["error"])
+        self.assertTrue(os.path.islink(folder / "Libs"))
+        self.assertEqual(self.tree(libs), whole)
+
+    def test_a_file_left_is_not_removed_through_a_junction(self):
+        folder, whole = self.addon_of_five("Behind")
+        with self.cross_volume():
+            with self.held(folder / "ui" / "z_locked.lua", seen=False):
+                row = M.remove(self.addons, "Behind", False, "toc")
+            self.assertEqual(row["left"], ["ui/z_locked.lua"])
+            os.remove(folder / "ui" / "z_locked.lua")
+            os.rmdir(folder / "ui")
+            other, same = self.outside({"z_locked.lua": "z = 1\n"})         # the same bytes, elsewhere
+            self.junction(folder / "ui", other)
+            M.settle(False)
+        self.assertEqual(self.tree(other), same)
+
+    # --- an emptied folder that cannot be removed yet -----------------------------------------------------------------
+
+    @contextlib.contextmanager
+    def current_folder(self, path):
+        """a program whose current folder is in path: the folder cannot be removed (Windows), its files can"""
+        path = Path(path)
+        real = os.rmdir
+
+        def rmdir(p, *a, **k):
+            if Path(p) == path:
+                raise PermissionError(errno.EACCES, "The process cannot access the file because it is being used "
+                                                    "by another process", str(p))
+            return real(p, *a, **k)
+        with mock.patch.object(M.os, "rmdir", rmdir):
+            yield
+
+    def test_across_volumes_an_emptied_folder_held_is_removed_later(self):
+        folder, whole = self.addon_of_five("Cwd")
+        with self.cross_volume():
+            with self.current_folder(folder):
+                row = M.remove(self.addons, "Cwd", False, "toc")
+                self.assertEqual((row["folder"], row["left"], row["waiting"]), ("moved", [], True))
+                self.assertEqual(list(folder.iterdir()), [])                 # emptied, still there
+                self.assertTrue(M.waiting())
+                self.assertEqual(M.settle(False), [])                        # still held
+            done = M.settle(False)
+            self.assertEqual([(r["folder"], r["waiting"]) for r in done], [("moved", False)])
+            self.assertFalse(folder.exists())
+            self.assertFalse(M.waiting())
+            M.restore(row["id"])
+        self.assertEqual(self.tree(folder), whole)
+
+    def test_restore_clears_the_empty_folder_a_removal_left(self):
+        folder, whole = self.addon_of_five("Shell")
+        with self.cross_volume():
+            with self.current_folder(folder):
+                row = M.remove(self.addons, "Shell", False, "toc")
+                (folder / "sub").mkdir()                                     # only empty folders: nothing of worth
+                with self.assertRaises(M.MadeError) as cm:
+                    M.restore(row["id"])                                     # still held: said so
+                self.assertEqual(cm.exception.code, "in_use")
+                self.assertIn("current folder", str(cm.exception))
+                self.assertTrue((Path(row["path"]) / "addon" / "Shell").is_dir())
+            res = M.restore(row["id"])                                       # let go: cleared, then put back
+        self.assertEqual(res["folder"], True)
+        self.assertEqual(self.tree(folder), whole)
+
+    def test_restore_names_what_is_in_a_folder_of_its_name(self):
+        folder, whole = self.addon_of_five("Edited2")
+        with self.cross_volume():
+            with self.held(folder / "b.lua", seen=False):
+                row = M.remove(self.addons, "Edited2", False, "toc")
+            (folder / "b.lua").write_text("b = 2\n", encoding="utf-8")       # the player's edit after the move
+            M.settle(False)
+            with self.assertRaises(M.MadeError) as cm:
+                M.restore(row["id"])
+        self.assertEqual(cm.exception.code, "addon_exists")
+        self.assertIn("b.lua", str(cm.exception))
+        self.assertIn("changed", str(cm.exception))
+        self.assertEqual((folder / "b.lua").read_text(encoding="utf-8"), "b = 2\n")
+
     # --- restoring -----------------------------------------------------------------------------------------------------
 
     def test_restore_puts_everything_back(self):

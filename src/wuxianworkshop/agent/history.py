@@ -15,9 +15,11 @@ a folder of its name that was not its own ("replace"; local/gameside.py). No ver
 of the latest one; a file whose size and time stamp are the latest version's is not read again.
 
 A version holds the files of the addon's folder and its sub-folders, except folders whose name starts with "." (.git and
-the like) and files over MAX_FILE bytes (listed as skipped); an addon of more than MAX_FILES files or MAX_TOTAL bytes is
+the like), links (is_link: a junction or symbolic link in it is not followed, what it points to is not the addon's) and
+files over MAX_FILE bytes (listed as skipped); an addon of more than MAX_FILES files or MAX_TOTAL bytes is
 refused (TooBig). restore() writes back the version's files that differ and removes the files the version does not have
-(only files a version could hold): every content of the version is read first, and when a file cannot be written or
+(only files a version could hold; never through a link: a path that leads out of the addon's folder is refused before
+anything is touched): every content of the version is read first, and when a file cannot be written or
 removed the files done so far are put back as they were (Stopped). KEEP versions stay per addon: beyond that the oldest
 automatic ones ("load", "save") go first; the addon's first version, its latest one and the version a restore goes back
 to stay. Contents no version file uses any more go with them. WoWBridge's own addons are not kept (an install puts them
@@ -46,6 +48,7 @@ REASONS = ("load", "watch", "save", "new", "manual", "restore", "update", "remov
 AUTO = ("load", "save")         # what goes first beyond KEEP
 OWN = ("wowbridge", "!wuxianworkshop")
 TMP = ".wuxian-tmp"             # the suffix of a file being written back
+NAME_SURROGATE = 0x20000000     # (Windows) a reparse tag whose point stands for another name: junctions, symbolic links
 
 
 class HistoryError(Exception):
@@ -90,6 +93,20 @@ def _home(addon):
 
 # --- the files -----------------------------------------------------------------------------------------------------
 
+def is_link(path):
+    """whether path (a path or an os.DirEntry) is a link, not followed: a symbolic link, a directory junction, or
+    (Windows) another reparse point that stands for a name elsewhere. False when it is not there"""
+    try:
+        st = path.stat(follow_symlinks=False) if isinstance(path, os.DirEntry) else os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    if getattr(st, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400):
+        return bool(getattr(st, "st_reparse_tag", 0) & NAME_SURROGATE)
+    return False
+
+
 def scan(folder):
     """({path: (size, mtime_ns)} of the files a version holds, posix paths relative to the folder; [(path, size)] of
     those over MAX_FILE)"""
@@ -104,7 +121,7 @@ def scan(folder):
         for e in entries:
             rel = prefix + e.name
             try:
-                if e.is_symlink() or e.is_junction():
+                if is_link(e):
                     continue
                 if e.is_dir():
                     if not e.name.startswith("."):
@@ -497,6 +514,9 @@ def restore(addons, addon, vid):
         for sha in sorted({f[0] for f in target["files"].values()}):
             _get(home, sha)                                  # every content is there and whole before anything is touched
         fresh = not folder.is_dir()
+        if fresh and os.path.lexists(folder):
+            what = "a link to a folder that is not there" if is_link(folder) else "not a folder"
+            raise HistoryError(f"{addon}: {folder} is {what}: remove it first")
         if not fresh:
             before = _save(folder, home, "restore", f"#{tid}", keep=(tid,))
             now = _manifest(home, before["id"])["files"]
