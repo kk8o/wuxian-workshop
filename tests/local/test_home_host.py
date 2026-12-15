@@ -509,6 +509,47 @@ class Entries(HomeCase):
         self.assertIs(self.host.register(mine, M.check_manifest(mine)[0], ask=True)["ask"], True)    # now it asks
         self.assertIs(self.host.entry("mine")["ask"], True)
 
+    def test_one_the_workshop_made(self):
+        """new_extension's template: written beside the home folder (incoming), then moved there and registered under
+        one hold of the lock; a look meanwhile finds nothing to register with ask"""
+        self.auto_now = True
+        staged = HOME.incoming(self.home, "mine")
+        make_extension(staged, "mine", start="workshop")
+        self.assertFalse(self.look())                                            # (.incoming: no extension)
+        row = self.host.add(str(self.home / "mine"), made=str(staged))
+        self.assertNotIn("already", row)
+        self.assertNotIn("ask", self.host.entry("mine"))
+        self.assertTrue(row["allowed"])
+        self.assertEqual(row["path"], str(self.home / "mine"))
+        self.assertFalse((self.home / HOME.INCOMING).exists())
+        self.assertTrue(until(lambda: self.host.get("mine")["state"] == "running", 30))   # start workshop: at once
+        self.assertFalse(self.look())
+        self.assertNotIn("ask", self.host.entry("mine"))
+        self.assertEqual(self.said("found in the extensions folder"), [])
+        # a folder there with something in it by now, an id that is taken: nothing moved, nothing left beside it
+        put = self.put("busy")
+        staged = HOME.incoming(self.home, "busy2")
+        make_extension(staged, "busy2")
+        with self.assertRaises(ApiError) as refused:
+            self.host.add(str(put), made=str(staged))
+        self.assertEqual(refused.exception.code, "folder_not_empty")
+        staged = HOME.incoming(self.home, "mine")
+        make_extension(staged, "mine")
+        with self.assertRaises(ApiError) as refused:
+            self.host.add(str(self.home / "mine2"), made=str(staged))
+        self.assertEqual(refused.exception.code, "extension_exists")
+        self.assertFalse((self.home / "mine2").exists())
+        self.assertFalse((self.home / HOME.INCOMING).exists())
+
+    def test_a_look_leaves_one_registered_meanwhile(self):
+        """a look that found a folder before it was registered (by its path, without ask) does not make it ask"""
+        mine = self.put("mine")
+        self.host.add(str(mine))
+        e = self.host.register(mine, M.check_manifest(mine)[0], ask=True, how="found in the extensions folder, "
+                                                                              "registered", found=True)
+        self.assertNotIn("ask", e)
+        self.assertNotIn("ask", self.host.entry("mine"))
+
     def test_reset(self):
         row, folder = self.add("pk")
         self.host.call_sync("pk.opts")                                           # approved by the workshop, described

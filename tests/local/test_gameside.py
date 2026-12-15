@@ -702,6 +702,23 @@ class Remove(Case):
         self.assertEqual(G.marked(None, "voice"), [])
         self.assertEqual(G.marked(self.root / "nowhere", "voice"), [])
 
+    def test_one_that_cannot_be_kept(self):
+        """a file the history does not keep (over history.MAX_FILE: a long sound, say): that folder is left, said why,
+        and the ones after it go all the same"""
+        self.addon()
+        self.addon("Two", version="2.0")
+        self.install([NAME, "Two"])
+        put(self.addons, f"{NAME}/theme.ogg", b"\0" * 2048)
+        with mock.patch.object(history, "MAX_FILE", 1024):
+            got = G.remove([NAME, "Two"], self.addons, "voice")
+        self.assertEqual([(r["folder"], r["removed"], r["why"]) for r in got],
+                         [(NAME, False, "not_kept"), ("Two", True, None)])
+        self.assertIn("theme.ogg", got[0]["detail"])
+        self.assertIsNone(got[0]["kept"])
+        self.assertEqual(sorted(p.name for p in self.addons.iterdir()), [NAME])
+        self.assertTrue((self.addons / NAME / "theme.ogg").is_file())
+        self.assertEqual(self.versions(NAME), [])
+
     def test_no_game_folder(self):
         self.assertEqual(G.remove([NAME, "Two"], None, "voice"),
                          [dict(folder=NAME, removed=False, kept=None, why="no_game_folder"),

@@ -17,6 +17,7 @@ from pathlib import Path
 from .. import scaffold
 from ..agent import lint
 from ..local import gameside as local_gameside
+from ..local import home as local_home
 from ..local import manifest as local_manifest
 from ..local.host import call_error
 from ..local.reactions import HEAR_APP, HEAR_APPS, ReactionError, catalog_of, kinds_of, plan_hears
@@ -202,7 +203,7 @@ class LocalExt:
         renders them as it renders the game's)"""
         return await asyncio.to_thread(self.local.manifest_entries)
 
-    async def extension_add(self, path, replace=False, sha256=None):
+    async def extension_add(self, path, replace=False, sha256=None, made=None):
         """registers a local extension by its folder (or its wuxian-extension.json): its row; its apps are told to
         WuxianKit now while the game is online (reconcile_local_apps). Where the setting asks nobody
         (extension_approval "auto"), one that starts on use is started here once, only to learn what it can do
@@ -211,8 +212,9 @@ class LocalExt:
         extensions folder: its row with package {file, replaced}; that one always waits for the player. Over the
         version there only with replace true (the player said so): without it needs_replace (409) answers old, new,
         changes and same, and nothing is touched (Host.add_package). sha256 (with replace): the package that was
-        compared, new.package.sha256 of that answer; another file there by now answers changed (409)"""
-        row = await asyncio.to_thread(self.local.add, path, replace, sha256)
+        compared, new.package.sha256 of that answer; another file there by now answers changed (409). made
+        (new_extension): the folder its template was written to, which takes the place path (Host.add)"""
+        row = await asyncio.to_thread(self.local.add, path, replace, sha256, made)
         self.notes.forgive(row["id"])                      # (a package over the version there: its notes are tried anew)
         if self.approval() == "auto" and row.get("enabled") and row.get("start") == "use" \
                 and row.get("allowed") and not row.get("error") and row.get("where") != "game":
@@ -434,13 +436,19 @@ class LocalExt:
         if make is None:
             raise ApiError(501, "not_available", "this build of 无限工坊 has no extension template "
                                                  "(scaffold.new_extension_files)")
+        # right in the extensions' home folder, discover() would find the template before it is registered and take
+        # it for one somebody else put there (ask): it is written beside it, then moved there and registered at once
+        staged = local_home.incoming(self.local.home, id) if local_home.inside(path, self.local.home) else None
         try:
-            files = await asyncio.to_thread(make, str(path), id, title, addon=addon, taken=taken, where=where)
+            files = await asyncio.to_thread(make, str(staged or path), id, title, addon=addon, taken=taken,
+                                            where=where)
         except scaffold.ScaffoldError as e:
+            if staged is not None:
+                await asyncio.to_thread(local_home.drop_incoming, staged)
             raise ApiError(400, getattr(e, "code", "bad_request"), str(e)) from None
         self.journal.add("INFO", f"new local extension {id} in {path}" + (" (in the game only)" if where == "game"
                                                                           else ""))
-        row = await self.extension_add(str(path))
+        row = await self.extension_add(str(path), made=None if staged is None else str(staged))
         if where == "game":
             return dict(row=row, files=[str(f) for f in files or []],
                         guide=f"Read {path}\\addons\\{addon}\\AGENT.md and guide {{\"topic\": \"game-extension\"}}. "

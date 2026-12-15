@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest import mock
 
 from wuxianworkshop import paths
+from wuxianworkshop.agent import history
 from wuxianworkshop.daemon.api import ApiError
 from wuxianworkshop.local import check as C
 from wuxianworkshop.local import gameside as G
@@ -550,6 +551,21 @@ class GameHalf(Case):
         self.assertTrue((folder / "main.py").is_file())
         self.assertTrue((data / "kept.json").is_file())          # what it kept stays
         self.assertEqual(len(self.said("deleted from AddOns")), 1)
+
+    def test_a_removal_that_cannot_keep_one(self):
+        _, folder = self.linked("m", addons=(NAME, "WuxianTwo"))
+        self.host.install("m")
+        put(self.addons / NAME, "theme.ogg", "x" * 2048)        # a file the history does not keep
+        with mock.patch.object(history, "MAX_FILE", 1024):
+            res = self.host.remove("m")
+        self.assertEqual([(g["folder"], g["removed"], g["why"]) for g in res["addons"]],
+                         [(NAME, False, "not_kept"), ("WuxianTwo", True, None)])
+        self.assertIn(f"{NAME}: still in the game's AddOns, no version of it could be kept in the history first",
+                      res["hint"])
+        self.assertIn("theme.ogg", res["hint"])
+        self.assertTrue((self.addons / NAME / G.MARK).is_file())
+        self.assertFalse((self.addons / "WuxianTwo").exists())
+        self.assertEqual(len(self.said(f"game addon {NAME} left in AddOns")), 1)
 
     def test_what_a_removal_leaves(self):
         self.linked()                                            # never installed: someone else's addon of the name

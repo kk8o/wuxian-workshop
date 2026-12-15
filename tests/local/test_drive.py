@@ -27,6 +27,7 @@ class Game:
         self.on, self.why, self.blocked, self.declared = False, None, None, True
         self.lease, self.next, self.sent, self.items = 600, 10, 10, []
         self.refuse_reports = False
+        self.blocks_player = False       # a WuxianKit that opens no app the player stopped (kit.app.open: blocked)
 
     def status(self):
         out = {"app": "cocreate", "on": self.on, "lease": self.lease, "next": self.next}
@@ -47,6 +48,8 @@ class Game:
         if not self.declared:
             raise ApiError(400, "call_failed", "no app cocreate: kit.app.declare declares one\nstack ...")
         if name == "kit.app.open":
+            if self.blocks_player and not self.on and self.why == "player":
+                return dict(self.status(), blocked="player")
             if not self.blocked:
                 self.on, self.why = True, None
             return self.status()
@@ -274,13 +277,41 @@ class Ends(Case):
         self.assertEqual(self.program.reasons()[:2], ["open", "open"])
         self.assertEqual(len(self.game.asked("kit.app.open")), opened + 1)
 
-    async def test_the_players_stop_ends_with_kit_ready(self):
+    async def test_the_players_stop_holds_across_kit_ready(self):
         await self.running()
         self.game.on, self.game.why = False, "player"
         self.drive.heard("kit.app", {"app": "cocreate", "on": False, "why": "player"})
         self.assertTrue(await self.until(lambda: self.state() == "stopped"))
-        self.drive.sync({"cocreate": "fx"}, "ready")
+        opened = len(self.game.asked("kit.app.open"))
+        for _ in range(2):                                           # a UI reload, a login: WuxianKit still says player
+            self.game.calls.clear()
+            self.drive.sync({"cocreate": "fx"}, "ready")
+            self.assertTrue(await self.until(lambda: self.game.asked("kit.app.status")))
+            await asyncio.sleep(0.15)
+            self.assertEqual(([n for n, _ in self.game.calls], self.state()), (["kit.app.status"], "stopped"))
+        self.assertEqual(len(self.program.wakes), 1)
+        self.game.on = True                                          # the card's 开始: theirs to say
+        self.drive.heard("kit.app", {"app": "cocreate", "on": True})
         self.assertTrue(await self.until(lambda: self.state() == "running" and len(self.program.wakes) == 2))
+        self.assertEqual(len(self.game.asked("kit.app.open")), 1)
+        self.assertEqual(opened, 1)
+
+    async def test_a_kit_that_says_blocked_player(self):
+        """a WuxianKit that keeps the player's stop itself answers kit.app.open {on: false, blocked: "player"} (the
+        player stopped it after its status was read): stopped, not tried again, no refusal"""
+        self.game.blocks_player, self.game.why = True, "player"
+        self.drive.sync({"cocreate": "fx"})
+        self.assertTrue(await self.until(lambda: self.state() == "stopped"))
+        a = self.drive.apps["cocreate"]
+        self.game.calls.clear()
+        a.held, a.checked = None, True                               # (its status read a moment before the stop)
+        a.put("up")
+        self.assertTrue(await self.until(lambda: self.game.asked("kit.app.open")))
+        await asyncio.sleep(0.3)                                     # (longer than REFUSED_MOST)
+        self.assertEqual(([n for n, _ in self.game.calls], self.state(), a.why, a.refused),
+                         (["kit.app.open"], "stopped", "the player stopped it", 0))
+        self.assertFalse(any("did not open it" in n for n in self.notes), self.notes)
+        self.assertEqual(self.program.wakes, [])
 
     async def test_stopped_by_the_player_before_its_program_started(self):
         self.game.why = "player"
@@ -291,9 +322,14 @@ class Ends(Case):
         await asyncio.sleep(0.05)
         self.assertEqual(self.game.asked("kit.app.stop"), [])        # it never ran here: nothing to stop
         self.game.calls.clear()
-        self.drive.sync({"cocreate": "fx"}, "ready")                 # a task begun by a kit.ready does not ask
+        self.drive.sync({"cocreate": "fx"}, "ready")                 # a task begun by a kit.ready asks too: theirs
+        self.assertTrue(await self.until(lambda: self.state() == "stopped"))
+        await asyncio.sleep(0.1)
+        self.assertEqual([n for n, _ in self.game.calls], ["kit.app.status"])
+        self.game.why = None                                         # another character: nobody stopped it there
+        self.drive.sync({"cocreate": "fx"}, "ready")
         self.assertTrue(await self.until(lambda: self.state() == "running"))
-        self.assertEqual([n for n, _ in self.game.calls][:1], ["kit.app.open"])
+        self.assertEqual([n for n, _ in self.game.calls][:3], ["kit.app.status", "kit.app.status", "kit.app.open"])
 
     async def test_another_end_opens_it_again(self):
         for why in ("expired", "left", "extension", "stopped", None):

@@ -6,8 +6,10 @@ An app is driven while its extension is enabled, approved and its process runs (
 each such app one task here, for as long as that holds:
 
     open     kit.app.open {app} once the game can be reached (the link is online or stands by). Before the first one
-             of a run of this task the app's status is read: one the player stopped (why "player") is theirs, and is
-             not opened until they start it (the card's 开始: WuxianKit's kit.app {on: true}) or the next kit.ready.
+             of a run of this task, and again after each kit.ready, the app's status is read: one the player stopped
+             (its last stop's why "player") is theirs, and stays stopped across UI reloads and logins until they
+             start it (the card's 开始: WuxianKit's kit.app {on: true}); nothing here opens it again. A WuxianKit that
+             answers kit.app.open of such an app {on: false, blocked: "player"} is not asked again either.
              WuxianKit's refusal (no such app yet, blocked): again after REFUSED seconds, twice as long each time,
              REFUSED_MOST at most, after REFUSED_TRIES in a row only every REFUSED_IDLE seconds, and at once after
              a kit.ready or a kit.changed (the manifest changed: what it lacked may be there). The game away: when
@@ -104,8 +106,8 @@ class App:
         self.inbox, self.came = collections.deque(), asyncio.Event()
         self.task = None
         self.state, self.why, self.said = "starting", None, None
-        self.held = None              # "player": stopped by the player, not opened until they start it or kit.ready
-        self.checked = False          # its status was read before the first open of this task
+        self.held = None              # "player": stopped by the player, not opened until they start it
+        self.checked = False          # its status was read before the first open of this task (or since a kit.ready)
         self.refused = self.away = 0  # tries in a row that WuxianKit refused; that the game did not answer
         self.running = False          # between an open that worked and the end of that run
         self.opened = 0               # how many times this task opened it
@@ -223,8 +225,9 @@ class Drive:
     def sync(self, wanted, event=None):
         """the apps to drive now, {app: extension id} (those whose program runs): a task for each new one, the task
         of one that is no longer among them ended (and the game told: stop). event: "ready" (a kit.ready came: the
-        game's UI began anew, a player's stop is over, refusals are forgotten) or "up" (the link is back, or the
-        apps were declared anew); the tasks that go on hear it, and the reports kept go again"""
+        game's UI began anew, refusals are forgotten, an app that does not run has its status read again: a player's
+        stop holds on) or "up" (the link is back, or the apps were declared anew); the tasks that go on hear it, and
+        the reports kept go again"""
         for app, a in list(self.apps.items()):
             if wanted.get(app) != a.eid:
                 self.drop(a)
@@ -234,7 +237,6 @@ class Drive:
             a = self.apps.get(app)
             if a is None:
                 a = self.apps[app] = App(app, eid)
-                a.checked = event == "ready"                 # a new UI session: nobody stopped it there yet
                 a.cursor = (self.kept["cursors"].get(eid) or {}).get(app)
                 a.task = asyncio.ensure_future(self.run(a))
             elif event:
@@ -342,11 +344,11 @@ class Drive:
             self.note(f"local extension {a.eid}: driving its app {a.app} failed: {e!r}")
 
     def between(self, a, kind, data):
-        """(open) what came for an app that does not run: a kit.ready ends the player's stop and the refusals; the
-        player's own start (kit.app on) ends their stop, their stop (why player) begins it; wakes are not for now
-        (the open catches up)"""
+        """(open) what came for an app that does not run: a kit.ready ends the refusals and has its status read again
+        (a player's stop that WuxianKit still says holds on: another character's may not); the player's own start
+        (kit.app on) ends their stop, their stop (why player) begins it; wakes are not for now (the open catches up)"""
         if kind == "ready":
-            a.held, a.refused, a.away, a.checked = None, 0, 0, True
+            a.held, a.refused, a.away, a.checked = None, 0, 0, False
         elif kind == "up":
             a.away = 0
         elif kind == "app":
@@ -367,14 +369,13 @@ class Drive:
                 self.between(a, *a.inbox.popleft())
             if a.held == "player":
                 a.state, a.why, pause = "stopped", "the player stopped it", None
-                self.say(a, "the player stopped it: opened again when they start it, or after the next login or UI "
-                            "reload")
+                self.say(a, "the player stopped it: opened again when they start it (the card's 开始)")
                 continue
             if self.link() == "offline" or not self.usable():
                 a.state, a.why, pause = "away", "the game is not connected", AWAY
                 continue
             try:
-                if not a.checked:                        # the player may have stopped it before this task began
+                if not a.checked:                        # the player may have stopped it before (a session before too)
                     was = await self.kit("kit.app.status", {"app": a.app})
                     a.checked = True
                     if isinstance(was, dict) and was.get("on") is False and was.get("why") == "player":
@@ -394,6 +395,9 @@ class Drive:
                     pause = self.away_wait(a)
                 continue
             status = status if isinstance(status, dict) else {}
+            if status.get("on") is False and status.get("blocked") == "player":    # theirs: not tried again
+                a.held, pause = "player", 0
+                continue
             if status.get("on") is False:                # declared, and it cannot start now: WuxianKit says why
                 pause = self.refuse(a, str(status.get("blocked") or status.get("why") or "it did not start"))
                 continue
