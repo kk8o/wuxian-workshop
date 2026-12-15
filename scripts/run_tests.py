@@ -254,6 +254,9 @@ class Worker:
                     self.answered = True              # before it is queued: the limit no longer holds for that name
                 answers.put((self, msg))
         finally:
+            # its pipe closes when the worker lets go of it, which may be before the process ends (a thread that is no
+            # daemon keeps it alive): it has ended once the process has, so the grace for ending still holds for it
+            self.proc.wait()
             answers.put((self, None))                 # it ended
 
     def send(self, name):
