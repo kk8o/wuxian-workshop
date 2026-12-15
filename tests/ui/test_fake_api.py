@@ -1,5 +1,6 @@
 """The fake daemon (scripts/dev_fake_api.py): the page loads from it, /api/session hands out the token, the endpoints the
 page uses answer in the shapes of the daemon's answers, and the SSE stream replays from `since`."""
+import gc
 import http.client
 import importlib.util
 import json
@@ -26,8 +27,7 @@ AUTH = {"Authorization": "Bearer t0ken"}
 class Endpoints(unittest.TestCase):
     def setUp(self):
         self.fake = F.Fake(token="t0ken", seed=1)
-        self.addCleanup(self.fake.close)                                              # its snaps folder
-        self.addCleanup(F.shutil.rmtree, self.fake.new_addons, True)                  # close() leaves this one
+        self.addCleanup(self.fake.close)                                              # its temporary folders
         self.client = TestClient(F.create_app(self.fake, ticker=False), base_url="http://127.0.0.1")
         self.client.__enter__()
 
@@ -271,8 +271,7 @@ class Stream(unittest.TestCase):
 
     def test_events_replay_from_since(self):
         handle = F.start_in_thread(token="t0ken", ticker=False)
-        self.addCleanup(handle.fake.close)                                            # its snaps folder
-        self.addCleanup(F.shutil.rmtree, handle.fake.new_addons, True)               # close() leaves this one
+        self.addCleanup(handle.fake.close)                                            # its temporary folders
         try:
             handle.fake.entry("OUT", "hello")
             conn = http.client.HTTPConnection("127.0.0.1", handle.port, timeout=5)
@@ -307,6 +306,30 @@ class Stream(unittest.TestCase):
             handle.stop()
         self.assertFalse(handle.thread.is_alive())
 
+
+
+class Folders(unittest.TestCase):
+    """W7-2: the Fake's temporary folders (the snaps, the addons 新建插件 made) go with close(), with the shell's
+    Handle.stop(), and when a Fake nobody closed is collected: each one left both in %TEMP%"""
+
+    def test_close_stop_and_a_fake_left_alone(self):
+        fake = F.Fake(token="t0ken")
+        (fake.new_addons / "Made").mkdir()
+        folders = [fake.snaps, fake.new_addons]
+        fake.close()
+        self.assertEqual([f.exists() for f in folders], [False, False])
+        fake.close()                                                                 # (again: nothing to do)
+
+        handle = F.start_in_thread(token="t0ken", ticker=False)
+        folders = [handle.fake.snaps, handle.fake.new_addons]
+        handle.stop()
+        self.assertEqual([f.exists() for f in folders], [False, False])
+
+        fake = F.Fake(token="t0ken")
+        folders = [fake.snaps, fake.new_addons]
+        del fake
+        gc.collect()
+        self.assertEqual([f.exists() for f in folders], [False, False])
 
 if __name__ == "__main__":
     unittest.main()

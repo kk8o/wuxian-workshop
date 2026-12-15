@@ -190,7 +190,6 @@ class FakeDaemon(unittest.TestCase):
     def setUp(self):
         self.fake = F.Fake(token="t0ken", seed=1)
         self.addCleanup(self.fake.close)
-        self.addCleanup(F.shutil.rmtree, self.fake.new_addons, True)
         self.client = TestClient(F.create_app(self.fake, ticker=False), base_url="http://127.0.0.1")
         self.client.__enter__()
         self.addCleanup(self.client.__exit__, None, None, None)
