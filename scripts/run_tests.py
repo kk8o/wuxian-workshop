@@ -13,8 +13,11 @@ code; a worker that imports wuxianworkshop from elsewhere stops the run. Each wo
 the servers the tests start) to a file each; the run keeps the files when something failed and names them.
 
 The order comes from the time each module took the last time (build\test-times.json, written after every run that ran
-the whole suite or part of it), the size of the module's file when it has no time yet. The exit status is 0 when every
-test passed (unittest's wasSuccessful), 1 when one did not, 2 when a worker died.
+the whole suite or part of it), the size of the module's file when it has no time yet. A module may take LIMIT seconds
+(--limit); past that its worker is stopped, the module fails and a new worker runs the rest. The exit status is 0 when
+every test passed (unittest's wasSuccessful) and some test ran, 1 when one did not pass or none ran, 2 when a worker
+died: in a module, past the limit, or before it reported (its package does not import; it is not replaced, the modules
+left with no worker fail).
 
 Worker protocol: one module (or test name) per line on stdin; one JSON line per name on the original stdout:
 {"name", "run", "seconds", "failures": [[test, traceback]], "errors": [...], "skipped": [[test, reason]],
@@ -35,6 +38,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 TIMES = ROOT / "build" / "test-times.json"
+LIMIT = 15 * 60                                      # seconds a module may take (the slowest takes about 20)
 
 
 # ---- worker side
@@ -156,17 +160,22 @@ class Worker:
         env = dict(env, WUXIAN_TEST_LOG=str(self.log))
         self.proc = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--worker"], cwd=ROOT, env=env,
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8")
-        self.name = None
+        self.name, self.since, self.ready, self.overdue = None, 0.0, False, False
         self.thread = threading.Thread(target=self._read, args=(answers,), daemon=True)
         self.thread.start()
 
     def _read(self, answers):
-        for line in self.proc.stdout:
-            answers.put((self, json.loads(line)))
-        answers.put((self, None))                     # it ended
+        try:
+            for line in self.proc.stdout:
+                try:
+                    answers.put((self, json.loads(line)))
+                except ValueError:                    # not the protocol (a line written before the worker took stdout)
+                    pass
+        finally:
+            answers.put((self, None))                 # it ended
 
     def send(self, name):
-        self.name = name
+        self.name, self.since = name, time.monotonic()
         self.proc.stdin.write(name + "\n")
         self.proc.stdin.flush()
 
@@ -182,8 +191,14 @@ class Worker:
             self.proc.kill()
 
 
-def run(names, jobs, pixels=None, quiet=False):
-    """run the names on `jobs` workers; returns (exit status, totals dict)"""
+def _failed(name, why):
+    """the result of a name a worker did not answer for: one error"""
+    return dict(name=name, run=0, seconds=0.0, failures=[], skipped=[], expected_failures=0, unexpected_successes=[],
+                errors=[[name, why]])
+
+
+def run(names, jobs, pixels=None, quiet=False, limit=LIMIT):
+    """run the names on `jobs` workers, each name for at most `limit` seconds; returns (exit status, totals dict)"""
     times, known = read_times(), set(modules())
     guess = estimates(names, times)
     todo = sorted(names, key=lambda n: -guess[n])
@@ -201,19 +216,32 @@ def run(names, jobs, pixels=None, quiet=False):
     results, broken, done, start = [], [], 0, time.perf_counter()
     try:
         while workers:
-            w, msg = answers.get()
+            try:
+                w, msg = answers.get(timeout=1)
+            except queue.Empty:
+                now = time.monotonic()
+                for x in workers:                     # past the limit: stopped, it ends as a crash below
+                    if x.name is not None and not x.overdue and now - x.since > limit:
+                        x.overdue = True
+                        x.kill()
+                continue
             if msg is None:                           # the worker ended: a crash if it still had a name
-                if w.name is not None:
+                workers.remove(w)
+                if not w.ready:                       # before it reported: a new one would end the same way
+                    broken.append((f"worker {w.index}", w.log))
+                    results.append(_failed(f"worker {w.index}", f"the worker ended before it started (exit "
+                                                                f"{w.proc.wait()}); its output: {w.log}"))
+                elif w.name is not None:
                     broken.append((w.name, w.log))
-                    results.append(dict(name=w.name, run=0, seconds=0.0, failures=[], skipped=[], expected_failures=0,
-                                        unexpected_successes=[], errors=[[w.name, f"the worker died (exit {w.proc.wait()}); "
-                                                                                  f"its output: {w.log}"]]))
+                    why = (f"{w.name} took more than {limit:g} s: its worker was stopped" if w.overdue
+                           else f"the worker died (exit {w.proc.wait()})")
+                    results.append(_failed(w.name, f"{why}; its output: {w.log}"))
                     done += 1
                     if todo:                          # carry on with a new worker
                         workers.append(Worker(next(numbers), env, logs, answers))
-                workers.remove(w)
                 continue
             if "package" in msg:
+                w.ready = True
                 src = (ROOT / "src").resolve()
                 if not Path(msg["package"]).resolve().is_relative_to(src):
                     for x in workers:
@@ -237,6 +265,9 @@ def run(names, jobs, pixels=None, quiet=False):
         for x in workers:
             x.kill()
         raise
+    for name in todo:                                 # no worker was left to run them
+        broken.append((name, logs))
+        results.append(_failed(name, f"not run: no worker was left (see the workers' output in {logs})"))
     wall = time.perf_counter() - start
     write_times(times)
     totals = dict(run=sum(r["run"] for r in results), wall=wall, seconds=sum(r["seconds"] for r in results),
@@ -244,7 +275,7 @@ def run(names, jobs, pixels=None, quiet=False):
                   skipped=sum(len(r["skipped"]) for r in results),
                   expected_failures=sum(r["expected_failures"] for r in results),
                   unexpected_successes=[u for r in results for u in r["unexpected_successes"]])
-    ok = not (totals["failures"] or totals["errors"] or totals["unexpected_successes"])
+    ok = not (totals["failures"] or totals["errors"] or totals["unexpected_successes"]) and totals["run"] > 0
     for kind in ("errors", "failures"):
         for test, tb in totals[kind]:
             print("=" * 70 + f"\n{kind[:-1].upper()}: {test}\n" + "-" * 70 + f"\n{tb}")
@@ -255,6 +286,8 @@ def run(names, jobs, pixels=None, quiet=False):
     extra = [f"{k}={v}" for k, v in (("failures", len(totals["failures"])), ("errors", len(totals["errors"])),
                                       ("skipped", totals["skipped"]), ("expected failures", totals["expected_failures"]),
                                       ("unexpected successes", len(totals["unexpected_successes"]))) if v]
+    if not totals["run"]:
+        extra.append("no test ran")
     print(("OK" if ok else "FAILED") + (f" ({', '.join(extra)})" if extra else ""))
     if ok and not broken:
         _rmtree(logs)
@@ -276,6 +309,8 @@ def main(argv=None):
     ap.add_argument("--pixels", metavar="all|N", help="WUXIAN_MOCK_PIXELS for the workers: every mock-client frame "
                                                       "through the pixels (all), or every N-th")
     ap.add_argument("-q", "--quiet", action="store_true", help="no line per module")
+    ap.add_argument("--limit", type=float, default=LIMIT, metavar="SECONDS",
+                    help="the time a module may take; past it the module fails (default: %(default)g)")
     ap.add_argument("--list", action="store_true", help="print the modules it would run, slowest first, and stop")
     ap.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
@@ -287,7 +322,7 @@ def main(argv=None):
         for n in sorted(names, key=lambda n: -guess[n]):
             print(f"{guess[n]:7.1f}  {n}")
         return 0
-    return run(names, args.jobs, pixels=args.pixels, quiet=args.quiet)[0]
+    return run(names, args.jobs, pixels=args.pixels, quiet=args.quiet, limit=args.limit)[0]
 
 
 if __name__ == "__main__":
