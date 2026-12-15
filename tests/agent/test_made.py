@@ -2,6 +2,8 @@
 workshop's own, WuxianKit or its extensions; a removal moves the folder and the SavedVariables files (account-wide and
 per character) into removed\\<id>\\ with a manifest, the files only once the game has exited; restore puts them back.
 All in a temporary client folder and WUXIAN_HOME."""
+import contextlib
+import errno
 import json
 import os
 import tempfile
@@ -168,6 +170,154 @@ class Made(unittest.TestCase):
         self.assertEqual(cm.exception.code, "not_found")
         self.assertTrue((self.addons / "Theirs").is_dir())
         self.assertEqual(M.removed(), [])
+
+    # --- across volumes: a copy and then the source removed -----------------------------------------------------------
+
+    @contextlib.contextmanager
+    def cross_volume(self):
+        """os.rename refuses every move as between two volumes (EXDEV): the game on D:, %LOCALAPPDATA% on C:"""
+        def rename(a, b):
+            raise OSError(errno.EXDEV, "Invalid cross-device link", str(a))
+        with mock.patch.object(M.os, "rename", rename):
+            yield
+
+    @contextlib.contextmanager
+    def held(self, path, seen=True):
+        """another program holding the file open so that it cannot be removed: on Windows really (opened without
+        FILE_SHARE_DELETE), elsewhere its removal fails. seen=False: the look before the copy misses it (opened only
+        after that look)"""
+        path = Path(path)
+        with contextlib.ExitStack() as stack:
+            if os.name == "nt":
+                stack.enter_context(open(path, "rb"))
+            else:
+                real = os.remove
+
+                def remove(p, *a, **k):
+                    if Path(p) == path:
+                        raise PermissionError(errno.EBUSY, "in use", str(p))
+                    return real(p, *a, **k)
+                stack.enter_context(mock.patch.object(M.os, "remove", remove))
+            real_in_use = M._in_use
+            stack.enter_context(mock.patch.object(
+                M, "_in_use", lambda p: seen and (Path(p) == path or real_in_use(p))))
+            yield
+
+    def addon_of_five(self, name):
+        files = {f"{name}.lua": "a = 1\n", "b.lua": "b = 1\n", "c.lua": "c = 1\n", "ui/z_locked.lua": "z = 1\n"}
+        folder = self.addon(name, files=files)
+        return folder, {p.relative_to(folder).as_posix(): p.read_bytes() for p in folder.rglob("*") if p.is_file()}
+
+    def tree(self, folder):
+        return {p.relative_to(folder).as_posix(): p.read_bytes() for p in Path(folder).rglob("*") if p.is_file()}
+
+    def test_across_volumes_a_file_in_use_moves_nothing(self):
+        folder, whole = self.addon_of_five("Busy")
+        with self.cross_volume():
+            with self.held(folder / "ui" / "z_locked.lua"):
+                row = M.remove(self.addons, "Busy", False, "toc")
+                self.assertEqual((row["folder"], row["waiting"], row["left"]), ("waiting", True, []))
+                self.assertEqual(self.tree(folder), whole)                 # nothing removed
+                entry = Path(row["path"])
+                self.assertFalse((entry / "addon" / "Busy").exists())      # nothing copied
+                m = json.loads((entry / "manifest.json").read_text(encoding="utf-8"))
+                self.assertIn("ui/z_locked.lua", m["folder_error"])        # the file in use is named
+                self.assertEqual(M.settle(True), [])                       # still in use: still waits
+                self.assertEqual(self.tree(folder), whole)
+            done = M.settle(True)
+            self.assertEqual([(r["folder"], r["waiting"]) for r in done], [("moved", False)])
+            self.assertFalse(folder.exists())
+            self.assertEqual(self.tree(entry / "addon" / "Busy"), whole)
+            res = M.restore(row["id"])                                     # and back, across volumes too
+        self.assertEqual((res["folder"], res["left"], res["path"]), (True, [], None))
+        self.assertEqual(self.tree(folder), whole)
+        self.assertFalse(entry.exists())
+
+    def test_across_volumes_a_file_that_cannot_go_after_the_copy_keeps_the_copy(self):
+        folder, whole = self.addon_of_five("Racy")
+        with self.cross_volume():
+            with self.held(folder / "ui" / "z_locked.lua", seen=False):    # opened between the look and the removal
+                row = M.remove(self.addons, "Racy", False, "toc")
+                entry = Path(row["path"])
+                self.assertEqual((row["folder"], row["waiting"], row["left"]), ("moved", True, ["ui/z_locked.lua"]))
+                self.assertEqual(self.tree(entry / "addon" / "Racy"), whole)       # the whole copy stays
+                self.assertEqual(self.tree(folder), {"ui/z_locked.lua": whole["ui/z_locked.lua"]})   # only the file in use is left
+                self.assertTrue(M.waiting())
+                m = json.loads((entry / "manifest.json").read_text(encoding="utf-8"))
+                self.assertEqual(m["left"], ["ui/z_locked.lua"])
+                self.assertIn("ui/z_locked.lua", m["folder_error"])
+                self.assertEqual(M.settle(True), [])                       # still in use
+                with self.assertRaises(M.MadeError) as cm:
+                    M.restore(row["id"])                                   # not over the file in use
+                self.assertEqual(cm.exception.code, "in_use")
+                self.assertIn("ui/z_locked.lua", str(cm.exception))
+            done = M.settle(True)                                          # let go: the file left goes
+            self.assertEqual([(r["folder"], r["left"], r["waiting"]) for r in done], [("moved", [], False)])
+            self.assertFalse(folder.exists())
+            self.assertFalse(M.waiting())
+            res = M.restore(row["id"])
+        self.assertEqual(self.tree(folder), whole)
+        self.assertFalse(entry.exists())
+        self.assertEqual(res["left"], [])
+
+    def test_across_volumes_a_file_left_that_was_changed_meanwhile_stays(self):
+        folder, whole = self.addon_of_five("Edited")
+        with self.cross_volume():
+            with self.held(folder / "b.lua", seen=False):
+                row = M.remove(self.addons, "Edited", False, "toc")
+            (folder / "b.lua").write_text("b = 2\n", encoding="utf-8")   # the player's edit after the move
+            M.settle(True)
+        entry = Path(row["path"])
+        m = json.loads((entry / "manifest.json").read_text(encoding="utf-8"))
+        self.assertNotIn("left", m)
+        self.assertTrue(any("b.lua" in p for p in m["problems"]))
+        self.assertEqual((folder / "b.lua").read_text(encoding="utf-8"), "b = 2\n")   # not ours any more: stays
+        self.assertEqual(self.tree(entry / "addon" / "Edited"), whole)
+
+    def test_across_volumes_a_copy_that_fails_is_taken_back(self):
+        folder, whole = self.addon_of_five("Full")
+        real = M.shutil.copy2
+        n = []
+
+        def copy2(a, b, *k, **kw):
+            n.append(a)
+            if len(n) == 3:
+                raise OSError(errno.ENOSPC, "No space left on device", str(b))
+            return real(a, b, *k, **kw)
+        with self.cross_volume(), mock.patch.object(M.shutil, "copy2", copy2):
+            row = M.remove(self.addons, "Full", False, "toc")
+        self.assertEqual(row["folder"], "waiting")
+        self.assertEqual(self.tree(folder), whole)
+        self.assertFalse((Path(row["path"]) / "addon" / "Full").exists())
+
+    def test_put_back_across_volumes_with_a_file_of_the_entry_in_use(self):
+        folder, whole = self.addon_of_five("Back")
+        row = M.remove(self.addons, "Back", False, "toc")
+        entry = Path(row["path"])
+        copy = entry / "addon" / "Back"
+        with self.cross_volume():
+            with self.held(copy / "c.lua", seen=False):
+                res = M.restore(row["id"])
+        self.assertEqual(self.tree(folder), whole)                        # back whole
+        self.assertEqual((res["folder"], res["left"], res["path"]), (True, ["c.lua"], str(entry)))
+        self.assertEqual(self.tree(copy), {"c.lua": whole["c.lua"]})          # what could not go stays in the entry
+        m = json.loads((entry / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(m["left_in_entry"], ["c.lua"])
+        self.assertEqual(M.removed(), [])
+
+    @unittest.skipUnless(os.name == "nt", "a file held open blocks its removal on Windows")
+    def test_across_volumes_a_saved_variables_file_in_use_stays_whole(self):
+        self.addon("SvBusy")
+        files = self.saved("SvBusy")
+        with self.cross_volume():
+            with open(files[0], "rb"):
+                row = M.remove(self.addons, "SvBusy", False, "toc")
+        entry = Path(row["path"])
+        m = json.loads((entry / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(row["files"], 2)
+        self.assertTrue(files[0].is_file())
+        self.assertFalse((entry / "wtf" / files[0].relative_to(self.game / "WTF")).exists())
+        self.assertEqual(len(m["problems"]), 1)
 
     # --- restoring -----------------------------------------------------------------------------------------------------
 
