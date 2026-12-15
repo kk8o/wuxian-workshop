@@ -108,11 +108,13 @@ class DoctorChecks(unittest.TestCase):
         self.assertIn("GDI", c["windows"]["detail"])
         self.assertEqual(self.checks(release=None)["dotnet"]["fix"], "install_dotnet")
 
-    def test_apply_fixes_starts_the_installers(self):
+    def test_apply_fixes_starts_no_installer(self):
+        """a runtime's installer is the player's to start, from the App's 自检与修复 page (service.fix): the command
+        line's apply_fixes runs none"""
         checks = [dict(ok=False, fix="install_webview2"), dict(ok=False, fix="install_dotnet"), dict(ok=True, fix=None)]
         with mock.patch.object(R, "install") as install:
-            self.assertEqual(D.apply_fixes(checks), ["install_dotnet", "install_webview2"])
-        self.assertEqual([c[0][0] for c in install.call_args_list], ["dotnet", "webview2"])
+            self.assertEqual(D.apply_fixes(checks), [])
+        install.assert_not_called()
 
 
 if __name__ == "__main__":
