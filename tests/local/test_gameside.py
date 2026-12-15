@@ -719,6 +719,25 @@ class Remove(Case):
         self.assertTrue((self.addons / NAME / "theme.ogg").is_file())
         self.assertEqual(self.versions(NAME), [])
 
+    def test_a_history_that_cannot_be_written(self):
+        """writing the history fails (a full disk, a scanner holding the file): nothing is deleted that cannot be given
+        back, so that folder stays as well, and the row says why"""
+        self.addon()
+        self.addon("Two", version="2.0")
+        self.install([NAME, "Two"])
+        real = X._keep
+
+        def keep(addons, name, *a, **k):
+            if name == NAME:
+                raise OSError(28, "No space left on device")
+            return real(addons, name, *a, **k)
+        with mock.patch.object(X, "_keep", keep):
+            got = G.remove([NAME, "Two"], self.addons, "voice")
+        self.assertEqual([(r["folder"], r["removed"], r["why"]) for r in got],
+                         [(NAME, False, "not_kept"), ("Two", True, None)])
+        self.assertIn("No space left", got[0]["detail"])
+        self.assertTrue((self.addons / NAME).is_dir())
+
     def test_no_game_folder(self):
         self.assertEqual(G.remove([NAME, "Two"], None, "voice"),
                          [dict(folder=NAME, removed=False, kept=None, why="no_game_folder"),

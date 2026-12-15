@@ -478,8 +478,8 @@ def remove(names, addons, eid):
     [dict(folder, removed, kept, why)] in the names' order. Only a folder with this extension's mark goes; why says
     what kept another: None (removed), "missing", "foreign" (no mark, or another extension's: left as it is),
     "busy" (the game holds it: left as it is), "not_kept" (no version of it can be kept in the history first: a file
-    over history.MAX_FILE, a folder whose name starts with a dot, too many files; left as it is, and the row's detail
-    says what), "bad_name", "no_game_folder". Never raises for one of these: the names after it are dealt with all
+    over history.MAX_FILE, a folder whose name starts with a dot, too many files, or the history could not be written;
+    left as it is, and the row's detail says what), "bad_name", "no_game_folder". Never raises for one of these: the names after it are dealt with all
     the same"""
     out = []
     for name in ([] if isinstance(names, str) else names):
@@ -505,8 +505,9 @@ def remove(names, addons, eid):
         except X.NotKept as e:                      # (nothing that cannot be given back is deleted)
             row.update(why="not_kept", detail=str(e))
             continue
-        except OSError:
-            pass
+        except OSError as e:                        # (the history could not be written: a full disk, a file held)
+            row.update(why="not_kept", detail=f"the history could not be written: {e}")
+            continue
         for _ in range(20):
             try:
                 os.replace(target, backup)
