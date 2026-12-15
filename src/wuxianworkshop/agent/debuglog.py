@@ -30,6 +30,8 @@ KEY_LONG = 20
 _HINT = re.compile(r"token|secret|pass|key|auth|cookie", re.I)
 # "name": "value" in JSON, also as it sits in a quoted value of a RUN result (every quote escaped: \"name\": \"value\")
 _FIELD = re.compile(r'(?P<q>\\*")(?P<name>[A-Za-z0-9_.-]{1,64})(?P=q)(?P<sep>\s*:\s*)(?P=q)(?P<value>[^"]*?)(?P=q)')
+# the same with no closing quote before the line ends: a text cut short in the value (a line cut at its length)
+_OPEN = re.compile(r'(?P<q>\\*")(?P<name>[A-Za-z0-9_.-]{1,64})(?P=q)(?P<sep>\s*:\s*)(?P=q)(?P<value>[^"\n]+)$', re.M)
 _QUERY = re.compile(r"(?i)(?P<head>[?&;\s](?:access_token|token|api_?key|secret|password)=)(?P<value>[^\s&\"';]+)")
 
 
@@ -53,12 +55,20 @@ def _field(m):
     return f"{q}{m['name']}{q}{m['sep']}{q}{REDACTED}{q}"
 
 
+def _open_field(m):
+    if not secret_name(m["name"], "x" * KEY_LONG) or REDACTED.startswith(m["value"].rstrip("…")):
+        return m[0]                     # (cut short, a bare key's length is not known; one already redacted, then cut)
+    q = m["q"]
+    return f"{q}{m['name']}{q}{m['sep']}{q}{REDACTED}"
+
+
 def redact(text):
     """text with the values of secret fields replaced by REDACTED (JSON fields, plain or as escaped in a RUN result's
-    value, and token=... in a URL's query)"""
+    value, also one cut short with no closing quote before the line ends, and token=... in a URL's query). A text that
+    is shortened is redacted first: a cut can fall in a value, and part of a secret is still one"""
     if not isinstance(text, str) or not _HINT.search(text):
         return text
-    text = _FIELD.sub(_field, text)
+    text = _OPEN.sub(_open_field, _FIELD.sub(_field, text))
     return _QUERY.sub(lambda m: m["head"] + REDACTED, text)
 
 
