@@ -172,6 +172,21 @@ class StdioView(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(daemonside.fetched[-1][1], True)
         self.assertEqual(game.calls, ["tune.cvar.get"])
 
+    async def test_a_lab_module_that_is_off(self):
+        """the daemon's table carries the manifest's lab rows: a stdio view refuses a tool of a module switched off as the
+        daemon's own view does (lab_off), not with the usual "not available now" """
+        off = dict(manifest(), lab=[{"id": "sm", "title": "状态机", "on": False, "more": "x"}, "junk"])
+        daemonside = Daemonside(Game(off))
+        view = kit_shared.SharedKitTools(daemonside, store=False)
+        await view.list()
+        self.assertEqual(view.manifest["lab"], [{"id": "sm", "title": "状态机", "on": False}])
+        with self.assertRaises(kit.ToolError) as caught:
+            await view.call("wk_lab_sm_post", {})
+        self.assertEqual(str(caught.exception), kit.lab_off(off, "wk_lab_sm_post"))
+        with self.assertRaises(kit.ToolError) as own:
+            await daemonside.view.call("wk_lab_sm_post", {})
+        self.assertEqual(str(own.exception), str(caught.exception))
+
     async def test_an_older_daemon(self):
         """no shared table (404), or a client without the request: this view is KitTools, asks and watches itself"""
         class Older(Game):

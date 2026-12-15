@@ -4,7 +4,8 @@ and its docs folder under Interface\AddOns, and for those that are on their capa
 module turns it into MCP:
   - a tool per capability, wk_<extension>_<name> (dots to _), its arguments typed from the declaration ("string",
     "number?", "a|b"); Read ones are read-only, a Send or Change one takes the proposal options (_title, _ttl, _after)
-    and answers with the proposal the player confirms in the game;
+    and answers with the proposal the player confirms in the game; a tool answers with the capability's own answer
+    (capability_answer: not the call's envelope), a local one's too;
   - wk_docs (an extension's AGENT.md, its tools, its events and its sources, what an app hears from it; without one,
     the overview: the extensions, the local extensions, the skills, and the apps, an app with a prompt started by its
     skill, with how to wait for their wakes: wk_kit_app_open, then `wuxian listen <id> --once --since <next>`, which
@@ -772,7 +773,7 @@ class KitTools:
                 raise ToolError(f"{name} is not in the game now: WuxianKit is not running (removed, disabled, or the "
                                 "UI is reloading) or its extension went off. List the tools again.") from None
             raise ToolError(f"{e.code}: {brief_error(e.message)}") from None
-        return result(answer)
+        return result(capability_answer(answer))
 
     def local_timeout(self, row):
         """the milliseconds a local capability's call waits: its row's timeout (seconds, at most 600), else
@@ -798,7 +799,7 @@ class KitTools:
                 raise ToolError(f"{name} is not on this computer now: its local extension was turned off, removed or "
                                 f"changed. List the tools again. ({e.message})") from None
             raise ToolError(f"{e.code}: {e.message}") from None
-        return result(answer)
+        return result(capability_answer(answer))
 
     # resources and prompts
 
@@ -830,7 +831,14 @@ async def awaited(value):
     return await value if asyncio.isfuture(value) or asyncio.iscoroutine(value) else value
 
 
+def capability_answer(answer):
+    """what a capability answered, out of the call's envelope (call_exposed's {addon, name, ok, result}, local_call's
+    {result}): a tool answers with it, as wk_propose and wk_wait answer with the proposal itself"""
+    return answer.get("result") if isinstance(answer, dict) and "result" in answer else answer
+
+
 def result(answer):
+    """a tool's answer: its JSON as text; structured, the answer itself when it is an object, else {result: answer}"""
     return CallToolResult(content=[TextContent(type="text", text=json.dumps(answer, ensure_ascii=False))],
                           structured_content=answer if isinstance(answer, dict) else {"result": answer})
 

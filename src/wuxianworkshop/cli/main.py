@@ -24,7 +24,7 @@
     wuxian reload                             ask the player for a UI reload
     wuxian logs [--follow] [--since N] [--tail] [--kinds ERR,OUT]
     wuxian say <text>                         a line in the game's chat
-    wuxian doctor                             the self-check
+    wuxian doctor [--fix]                     the self-check; --fix runs the fixes it names, then checks again
     wuxian addons                             the installed addons, with the errors collected for each
     wuxian errors [addon] [--limit N]         the errors !WuxianWorkshop collected (as of the last logout or /reload)
     wuxian install [--no-clean] [--game DIR]  install the addon
@@ -220,6 +220,7 @@ def build_parser():
     p.add_argument("text", nargs="+")
     p = sub.add_parser("doctor", help="the self-check (exit 1 when a check fails)")
     p.add_argument("--game", help="client folder to check")
+    p.add_argument("--fix", action="store_true", help="run the fixes the failed checks name, then check again")
     p = sub.add_parser("addons", help="the addons in the game's AddOns folder, with the errors collected for each")
     p.add_argument("--game", help="client folder that holds Interface\\AddOns")
     p = sub.add_parser("errors", help="the errors !WuxianWorkshop collected (as of the last logout or /reload)")
@@ -1683,8 +1684,29 @@ def cmd_say(client, args):
     return 0
 
 
+def doctor_fixes(checks):
+    """the fixes to run for the failed checks, each once: one install covers the addon ones (the daemon's fix of any of
+    them is a clean install), then each runtime's installer"""
+    from ..installer import doctor
+    wanted = {c["fix"] for c in checks if c.get("ok") is False and c.get("fix")}
+    addon = next((f for f in (doctor.FIX_INSTALL_CLEAN, doctor.FIX_INSTALL, doctor.FIX_CREATE_MAIL) if f in wanted), None)
+    return ([addon] if addon else []) + sorted(wanted & set(doctor.RUNTIME_FIXES))
+
+
 def cmd_doctor(client, args):
     res = client.doctor(args.game)
+    if getattr(args, "fix", False):
+        fixes = doctor_fixes(res["checks"])
+        for fix in fixes:
+            done = client.fix(fix, args.game)
+            print(tr(f"已执行修复：{fix}", f"fix done: {fix}") + (
+                tr(f"（已启动 {done.get('title') or done['path']} 的安装程序，装完后再运行 wuxian doctor）",
+                   f" (started the installer of {done.get('title') or done['path']}: run wuxian doctor when it is done)")
+                if isinstance(done, dict) and done.get("started") else ""))
+        if fixes:
+            res = client.doctor(args.game)
+        else:
+            print(tr("没有可执行的修复", "no fix to run"))
     marks = {True: "ok", False: "!!", None: "??"}       # ok, failed, unknown (could not be checked here)
     for c in res["checks"]:
         print(f"[{marks.get(c.get('ok'), '!!')}] {c.get('title') or c.get('id')}{tr('：', ': ')}{c.get('detail') or ''}"

@@ -394,14 +394,17 @@ def dumped(items):
 
 
 def head_of(manifest):
-    """what of a manifest a view of a shared table needs: its revision and protocol (the reports, newer), its limits and
-    which extensions are WuxianKit's own (the local rules: local.manifest.use_kit); None for none"""
+    """what of a manifest a view of a shared table needs: its revision and protocol (the reports, newer), its limits,
+    which extensions are WuxianKit's own (the local rules: local.manifest.use_kit) and its lab modules, whether each is
+    on (kit.lab_off); None for none"""
     if not isinstance(manifest, dict):
         return None
     own = [{k: e[k] for k in ("id", "builtin", "official") if k in e}
            for e in manifest.get("extensions") or [] if isinstance(e, dict) and isinstance(e.get("id"), str)]
+    lab = [{k: m[k] for k in ("id", "title", "on") if k in m}
+           for m in manifest.get("lab") or [] if isinstance(m, dict) and isinstance(m.get("id"), str)]
     return dict(revision=manifest.get("revision"), protocol=manifest.get("protocol"), limits=manifest.get("limits"),
-                extensions=own)
+                extensions=own, lab=lab)
 
 
 def tabulate(manifest, exts, local_exts, state_of=lambda eid: "on", listed=None):

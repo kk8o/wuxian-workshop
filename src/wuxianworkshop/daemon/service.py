@@ -1892,7 +1892,7 @@ class Service:
         if path.is_file():
             files, addon = [path], None
         else:
-            toc = next((t for t in [path / f"{path.name}.toc"] + sorted(path.glob("*.toc")) if t.is_file()), None)
+            toc = lint.find_toc(path)
             if toc is None:
                 raise ApiError(400, "no_toc", f"load {target}: no .toc in that folder")
             files, addon = toc_files(toc)[0], addon_folder(addons, path)[0] or path.name

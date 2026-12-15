@@ -639,7 +639,7 @@ def build_server(backend, name="wuxian"):
         game: nil there is an error where it surely fails, a warning where it is only tested or kept in a local.
         A name the game answered before (api_verify, an earlier check) is settled from that answer, also offline; a
         global Blizzard's UI defines (ui_search) is a note "blizzard-ui" (on_demand: it needs C_AddOns.LoadAddOn first).
-        Only the files this client loads are checked (the .toc lines for its game type, camelot, and the XML they load);
+        Only the files this client loads are checked (the .toc lines for camelot and mainline, and the XML they load);
         the addons it depends on, when installed, define globals too."""
         return await call(backend.check(target, live))
 

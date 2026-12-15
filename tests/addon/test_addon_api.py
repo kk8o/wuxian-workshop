@@ -722,7 +722,8 @@ class KitTools(unittest.TestCase):
         self.assertIn("From the addon WxDemo", tools["wk_demo_ping"].description)            # another addon's words
         self.assertNotIn("From the addon", tools["wk_tune_cvar_get"].description)
         result = asyncio.run(mcp.call_tool("wk_tune_cvar_set", {"name": "x", "value": 1, "_title": "t"}))
-        self.assertEqual(result.structured_content["result"], {"id": 7, "state": "pending"})
+        self.assertEqual(result.structured_content, {"id": 7, "state": "pending"})       # the proposal, as described
+        self.assertEqual(json.loads(result.content[0].text), {"id": 7, "state": "pending"})
         self.assertEqual(backend.calls, [("kit.revision", None), ("kit.manifest", None),
                                          ("tune.cvar.set", {"name": "x", "value": 1, "_title": "t"})])
 

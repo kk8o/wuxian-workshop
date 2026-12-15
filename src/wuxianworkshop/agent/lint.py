@@ -9,9 +9,11 @@ with the file and the line, together with what may be wrong.
     finding = {file, line, code, message, hint}   (file relative to the addon folder; hint: what to do, may be "")
 
 The files are the ones the client loads: the .toc's lines for this client's game type (camelot: a line's
-[AllowLoadGameType ...] and [ExcludeLoadGameType ...] conditions are met; a ## line's too), and what their XML files load
-(<Script file> and <Include file>, comments skipped). A file nothing loads here (another game version's) is not checked:
-a note ("not-loaded") lists them.
+[AllowLoadGameType ...] and [ExcludeLoadGameType ...] conditions are met; a ## line's too; [Family] in a path is
+Mainline, [Game] Camelot, another placeholder a note: "toc-placeholder"), and what their XML files load (<Script file>
+and <Include file>, comments skipped). A file nothing loads here (another game version's) is not checked: a note
+("not-loaded") lists them. A condition takes camelot and its family, mainline (GAME_TYPES). The .toc is the one the
+client reads: <folder>_Camelot.toc, else _Mainline, else <folder>.toc, else another (find_toc; the installer's too).
 Lua files are compiled by Lua 5.1 (lupa's lua51; the client runs "Lua 5.1.4"; a UTF-8 BOM in front is dropped first, as
 the client does): a syntax error is an error ("syntax"), with a hint where newer Lua allows what 5.1 does not (//, goto
 and ::labels::, the bitwise operators). The compiled chunk's bytecode (string.dump) gives every global it reads and
@@ -32,8 +34,10 @@ writes, with its line:
     not have
   - "global-write" (warning): a global the addon writes that is not a SavedVariable, a SLASH_ / BINDING_ name, a frame
     name, a name starting with the addon's own (MyAddon, MyAddonDB, MyAddon_Config) or WoWBridgeNS ("forgot local?")
-  - "protected" (error): a call of a protected function (the manual's list): blocked for addons; a warning where it is
-    only read, not called
+  - "protected" (error): a call of a protected function (the manual's list, of it PROTECTED_SURE: blocked for addons);
+    a warning where it is only read, not called; the call of one of the rest of the list is a warning ("may be
+    protected": the retail client blocks those in combat only, or not at all)
+  - "event-global" (warning): an event's name read as a global (RegisterEvent(PLAYER_LOGIN): the quotes forgotten)
   - "xml" (error): an XML file that is not well-formed; "toc-missing" (error): a .toc line naming a missing file;
     "toc-interface" (warning): an Interface number that is not the client's; "encoding" (warning): not UTF-8
   - "args-missing" (error): a call of a manual function that leaves out a required argument (not nilable, no default:
@@ -62,7 +66,8 @@ version (_flow). report["guarded"] has those places for the names the running ga
 Without a game scan in the pack, a global only the exe's Usage strings vouch for is no finding, but report["unconfirmed"]
 lists where it is read, for the running game to settle: a Usage string names some functions without their namespace
 (GetGarrisonInfo is C_Garrison.GetGarrisonInfo in the game) and the login screen's too; 385 of their 866 such names are
-nil in 1.60.1.70338.
+nil in 1.60.1.70338. So does a global only its look vouches for (UI_PATTERNS: ERR_..., a name in capitals): a
+misspelled global string is nil in the game.
 A global the API manual does not know but the Blizzard UI defines (the "ui" pack's index, uidocs.py: TooltipDataProcessor,
 PlayerFrame, a mixin) is no finding and not unresolved: a note ("blizzard-ui") says where it is defined and, for a
 Blizzard addon loaded on demand, that it exists only after C_AddOns.LoadAddOn. A name the game answered before (kept in
@@ -162,14 +167,33 @@ ALLOWED_WRITES = re.compile(r"^(SLASH_\w+|BINDING_(HEADER|NAME|CATEGORY)_\w+|WoW
 PLATFORM_WRITES = {"WoWBridge": {"WuxianPalette"}, "WuxianKit": {"WuxianPalette"}}
 LIBRARY_DIRS = {"libs", "lib", "libraries", "library"}
 GAME_TYPE = "camelot"           # this client's game type in the .toc's load conditions (the API manual's toc topic)
+# the names a load condition takes for this client: its game type and its family (retail's), as the client reads them
+# (scripts/build_ui_pack.py, checked in the game: [AllowLoadGameType mainline] lines are loaded here)
+GAME_TYPES = {GAME_TYPE, "mainline"}
 CONDITIONS = re.compile(r"\s*((?:\[\s*(?:Allow|Exclude)Load\w*[^\[\]]*\]\s*)+)$", re.I)   # at the end of a .toc line
 CONDITION = re.compile(r"\[\s*((?:Allow|Exclude)Load\w*)\s*([^\[\]]*)\]", re.I)
+# a .toc path's placeholders as this client fills them in (the folders mainline\ and camelot\: scripts/build_ui_pack.py,
+# checked in the game); another [placeholder] is not judged here
+PATH_TOKENS = {"[family]": "Mainline", "[game]": "Camelot"}
+PATH_TOKEN = re.compile(r"\[[A-Za-z]+\]")
+# of the API manual's protected list (read from the exe, not tried there), the ones blocked for addons at all times on
+# the retail client: a call is an error. The others (BuyMerchantItem, SetView, PickupContainerItem, RunScript ...) are
+# blocked there in combat only, or not at all: a call is a warning, for try to settle
+PROTECTED_SURE = {
+    "AssistUnit", "AttackTarget", "CameraOrSelectOrMoveStart", "CancelShapeshiftForm", "CastPetAction",
+    "CastShapeshiftForm", "CastSpellByID", "CastSpellByName", "ClearTarget", "FocusUnit", "InteractUnit",
+    "JumpOrAscendStart", "MoveForwardStart", "PetAttack", "PetFollow", "RunMacro", "RunMacroText", "SpellStopCasting",
+    "StartAttack", "StopAttack", "TargetNearestEnemy", "TargetUnit", "ToggleRun", "TurnLeftStart", "UseAction",
+    "UseInventoryItem", "UseQuestLogSpecialItem",
+}
 DEPENDENCIES = {"dependencies", "requireddeps", "optionaldeps"}      # and any other ## Dep... (the client's rule)
 ENV_NAME = re.compile(r"env(ironment)?$", re.I)     # a table functions get as their globals: _ENV, Env, env, configEnv
 BLIZZARD_NOTES = 20               # "blizzard-ui" notes one by one; the rest in one
 GUARDED_TYPO = "a warning only because it is behind a condition here"   # a guarded name the client has a near one of
 GUARDED_HINT = ("kept in a local (local X = X), tested or behind a condition here: nothing uses it unconditionally; "
                 "fine if only the code for other game versions needs it")
+PATTERN_HINT = "a typo, or a global string or constant this client does not have"
+LIVE_CODES = ("typo", "api-unknown", "moved", "event-global")     # warnings about a name the running game settles
 UNCONFIRMED_HINT = ("an exe Usage string names it, but the game has no such global: look for it in a C_ namespace "
                     "(api_search it), or it is the login screen's")
 RK = 0x100                      # an instruction's B or C operand from 256 up is a constant
@@ -1284,9 +1308,9 @@ def toc_line(text):
     here = True
     for name, values in CONDITION.findall(m[1]):
         types = {v.lower() for v in re.split(r"[\s,]+", values) if v}
-        if name.lower() == "allowloadgametype" and GAME_TYPE not in types:
+        if name.lower() == "allowloadgametype" and not GAME_TYPES & types:
             here = False
-        elif name.lower() == "excludeloadgametype" and GAME_TYPE in types:
+        elif name.lower() == "excludeloadgametype" and GAME_TYPES & types:
             here = False
     return text[:m.start()].strip(), here
 
@@ -1318,7 +1342,7 @@ def read_toc(toc):
             elif key == "x-ouf":
                 info["ouf"] = value or None
             elif key == "allowloadgametype":
-                info["loads"] = GAME_TYPE in {v.lower() for v in re.split(r"[\s,]+", value) if v}
+                info["loads"] = bool(GAME_TYPES & {v.lower() for v in re.split(r"[\s,]+", value) if v})
             continue
         if s.startswith("#"):
             continue
@@ -1358,14 +1382,17 @@ def addon_files(folder):
 
 
 def loaded_files(folder, info):
-    """what the client loads of an addon folder: {lua: [paths, in order], xml: [paths], missing: [(line, text)]}: the
-    .toc's lines for this client (read_toc), the XML files' <Script file> and <Include file> followed"""
+    """what the client loads of an addon folder: {lua: [paths, in order], xml: [paths], missing: [(line, text)],
+    unsure: [(line, text)]}: the .toc's lines for this client (read_toc), the XML files' <Script file> and <Include
+    file> followed. A path's [Family] and [Game] are filled in as the client does (PATH_TOKENS); a line with another
+    [placeholder] that names no file is unsure, not missing"""
     index = {_key(p): p for p in addon_files(folder)}
-    out = dict(lua=[], xml=[], missing=[])
+    out = dict(lua=[], xml=[], missing=[], unsure=[])
     seen = set()
 
     def find(base, text):
-        return index.get(_key(base / text.strip().replace("\\", "/")))
+        text = PATH_TOKEN.sub(lambda m: PATH_TOKENS.get(m[0].lower(), m[0]), text.strip())
+        return index.get(_key(base / text.replace("\\", "/")))
 
     def visit(p):
         if _key(p) in seen:
@@ -1387,15 +1414,27 @@ def loaded_files(folder, info):
     if info["loads"]:
         for n, text in info["files"]:
             p = find(folder, text)
-            if p is None:
-                out["missing"].append((n, text))
-            else:
+            if p is not None:
                 visit(p)
+            elif any(m[0].lower() not in PATH_TOKENS for m in PATH_TOKEN.finditer(text)):
+                out["unsure"].append((n, text))
+            else:
+                out["missing"].append((n, text))
     return out
 
 
-def _toc_of(folder):
-    return next((t for t in [folder / f"{folder.name}.toc"] + sorted(folder.glob("*.toc")) if t.is_file()), None)
+def find_toc(folder):
+    """the .toc of an addon folder as the client reads it (scripts/build_ui_pack.py, checked in the game):
+    <folder>_Camelot.toc (its game type), else <folder>_Mainline.toc (its family), else <folder>.toc; else one with
+    another suffix, by name (the client loads none of those: check still has a list to read). The installer and load
+    take the same one (installer.addons.find_toc). None when there is none"""
+    folder = Path(folder)
+    n = len(folder.name)
+    tocs = sorted(p for p in folder.glob("*.toc") if p.is_file() and p.stem.lower().startswith(folder.name.lower())
+                  and p.stem[n:n + 1] in ("", "_", "-"))
+    rank = {"_camelot": 0, "_mainline": 1, "": 2}
+    tocs.sort(key=lambda p: rank.get(p.stem[n:].lower(), 3))
+    return tocs[0] if tocs else None
 
 
 def _in_library(rel):
@@ -1436,7 +1475,7 @@ def _dependencies(folder, info, seen):
         if _key(dep) in seen or not dep.is_dir():
             continue
         seen.add(_key(dep))
-        toc = _toc_of(dep)
+        toc = find_toc(dep)
         if toc is None:
             continue
         try:
@@ -1609,7 +1648,7 @@ def check(path, addons=None, ix=None, ui=None):
 
     # the files the client loads (the .toc's lines for this client, the XML they load): their definitions, and the
     # target's findings
-    toc = _toc_of(folder) if folder is not None else None
+    toc = find_toc(folder) if folder is not None else None
     tocinfo = read_toc(toc) if toc else dict(interface=[], saved=[], files=[], title=None, deps=[], ouf=None, loads=True)
     if toc is not None:
         loaded = loaded_files(folder, tocinfo)
@@ -1682,9 +1721,15 @@ def check(path, addons=None, ix=None, ui=None):
             if name in MISSING and MISSING[name]:
                 add(rel, line, "missing-lib", f"{name} does not exist in this client", f"use {MISSING[name]}",
                     severity(name, line))
+            elif name in k.events and name not in defined and name not in k.globals:
+                add(rel, line, "event-global", f"{name} is an event's name read as a global (nil unless the game has one)",
+                    f"quote it: \"{name}\"")            # RegisterEvent(PLAYER_LOGIN): the quotes forgotten
+                guarded(name, line)
             elif name in defined or k.has(name):
                 where = f"{rel}:{line}"
-                if name in k.unconfirmed and name not in defined and where not in report["unconfirmed"].get(name, ()):
+                # the exe's Usage strings alone vouch for it, or only its look (UI_PATTERNS: ERR_..., a constant)
+                if (name not in defined and (name in k.unconfirmed or name not in k.globals)
+                        and where not in report["unconfirmed"].get(name, ())):
                     report["unconfirmed"].setdefault(name, []).append(where)    # no finding: for the running game
                     guarded(name, line)
                 continue
@@ -1736,10 +1781,14 @@ def check(path, addons=None, ix=None, ui=None):
             add(rel, line, "global-write", f"writes the global {name}",
                 "forgot local? Globals are shared by every addon (and taint the Blizzard UI when it reads them)")
         for name, line in s["reads"]:
-            if name in k.protected:                  # an error where it is called (a mere read is a warning)
+            if name in k.protected and name in PROTECTED_SURE:     # an error where it is called (a read: a warning)
                 add(rel, line, "protected", f"{name} is protected: an addon calling it is blocked (ADDON_ACTION_FORBIDDEN)",
                     "only a secure button the player clicks may do this",
                     "errors" if (name, line) in s["called"] else "warnings")
+            elif name in k.protected and (name, line) in s["called"]:
+                add(rel, line, "protected", f"{name} may be protected (the API manual's list, not tried in the game)",
+                    "try it out of combat: ADDON_ACTION_FORBIDDEN or BLOCKED in its errors means only a secure button "
+                    "may do this")
         for what, event, line in s["events"]:
             if event in k.restricted:
                 add(rel, line, "event-restricted", f"{event} is restricted: the client blocks an addon that registers it",
@@ -1770,6 +1819,10 @@ def check(path, addons=None, ix=None, ui=None):
                 f"({want}): the game lists the addon as out of date", f"## Interface: {want}")
         for n, name in loaded["missing"]:
             add(trel, n, "toc-missing", f"{name} is listed but not there", "", "errors")
+        for n, name in loaded["unsure"]:
+            report["notes"].append(dict(file=trel, line=n, code="toc-placeholder",
+                                        message=f"{name}: a placeholder this check does not fill in (it knows "
+                                                f"[Family] and [Game]): not checked", hint=""))
         bindings = folder / "Bindings.xml"                   # the client loads it by itself
         for xml in loaded["xml"] + ([bindings] if bindings.is_file() and _key(bindings) not in reached else []):
             rel = rel_of(xml)
@@ -1854,7 +1907,7 @@ def live_names(report):
     globals only the exe's Usage strings vouch for"""
     names = set(report["unresolved"]) | set(report.get("unconfirmed", ()))
     for f in report["warnings"]:
-        if f["code"] in ("typo", "api-unknown", "moved"):
+        if f["code"] in LIVE_CODES:
             names.add(f["message"].split(" ", 1)[0])
     return sorted(names)
 
@@ -1906,18 +1959,23 @@ def _settle(report, types, nil):
                 continue
             for where in where_all:
                 file, _, line = where.rpartition(":")
-                f = dict(file=file, line=int(line or 0), code="undefined", message=f"{name} {nil}", hint=hint)
+                f = dict(file=file, line=int(line or 0), code="undefined", message=f"{name} {nil}",
+                         hint=hint(name) if callable(hint) else hint)
                 if where in guarded.get(name, ()):
                     nil_guarded.append(dict(f, hint=GUARDED_HINT))
                 else:
                     report["errors"].append(f)
         return left
     left = report["unresolved"] = undefined(report["unresolved"], "a typo, or defined nowhere")
-    report["unconfirmed"] = undefined(report.get("unconfirmed", {}), UNCONFIRMED_HINT)
+    report["unconfirmed"] = undefined(report.get("unconfirmed", {}),
+                                      lambda name: PATTERN_HINT if UI_PATTERNS.match(name) else UNCONFIRMED_HINT)
     keep = []
     for f in report["warnings"]:
         name = f["message"].split(" ", 1)[0]
-        if f["code"] in ("typo", "api-unknown", "moved") and name in types:
+        if f["code"] in LIVE_CODES and name in types:
+            if f["code"] == "event-global" and types[name] == "event":
+                keep.append(f)                             # (api_verify's word for an event: no global's type)
+                continue
             if settled(name):
                 continue                                   # the game has it: the manual or our lists did not
             if f"{f['file']}:{f['line']}" in guarded.get(name, ()):     # a near name the client has stays the hint

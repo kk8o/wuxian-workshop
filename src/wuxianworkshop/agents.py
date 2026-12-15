@@ -33,8 +33,9 @@ program; wuxianwow: an entry of any name whose URL or arguments hold wuxianwow.c
 through mcp-remote), "other" (an entry of that name that starts another command or serves another URL), "absent",
 "missing" (the agent is not installed) or "error" (its config could not be read); with where the entry lives, its name,
 whether it is ours (what disconnect() removes), how a change takes effect and whether verify() can ask the agent
-(can_verify). connect() registers the server, replacing an entry of the same name (an HTTP server already there under
-any name is left as it is); disconnect() removes the entry of that name, wuxianwow's only when it is the one written here.
+(can_verify). connect() registers the server, replacing an entry of the same name (one already "ok" is left as it is,
+an HTTP server's under any name too; Claude Code's is removed before the add, and put back when the add fails);
+disconnect() removes the entry of that name, wuxianwow's only when it is the one written here.
 A file is backed up first (<file>.wuxian-backup), and Codex's new text is parsed again and compared with the old one
 (only that entry may differ) before it replaces the original. verify() asks Claude Code or Codex whether it can use the
 entry (`mcp get`; Claude Code starts or reaches the server to tell). Every message is meant for the page, in Chinese.
@@ -151,13 +152,21 @@ def ours(entry, t):
     return "command" not in entry and isinstance(url, str) and url.rstrip("/") == t["url"].rstrip("/")
 
 
-def run_command(argv, env, timeout=TIMEOUT):
-    """(exit code, what it printed) of an agent's command line, run without a console window"""
+def unsafe(argv):
+    """why run_command refuses a command line (an argument cmd.exe would read itself, through a .cmd / .bat), or None"""
     if Path(argv[0]).suffix.lower() in (".cmd", ".bat"):
         bad = next((a for a in argv[1:] if any(c in a for c in CMD_UNSAFE)), None)
         if bad is not None:
-            raise AgentError(tr(f"参数里有命令行的特殊字符，不能经 {Path(argv[0]).name} 传过去：{bad}",
-                                f"an argument has characters special to the command line and cannot go through {Path(argv[0]).name}: {bad}"))
+            return tr(f"参数里有命令行的特殊字符，不能经 {Path(argv[0]).name} 传过去：{bad}",
+                      f"an argument has characters special to the command line and cannot go through {Path(argv[0]).name}: {bad}")
+    return None
+
+
+def run_command(argv, env, timeout=TIMEOUT):
+    """(exit code, what it printed) of an agent's command line, run without a console window"""
+    why = unsafe(argv)
+    if why:
+        raise AgentError(why)
     try:
         r = subprocess.run(argv, env=env, capture_output=True, timeout=timeout, stdin=subprocess.DEVNULL,
                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -339,16 +348,57 @@ class Claude(Host):
             argv += ["--env", f"{key}={value}"]
         return [*argv, "--", t["command"], *t["args"]]
 
+    @staticmethod
+    def entry_args(name, e):
+        """what follows `claude mcp add` to write an entry as it is (to put one back), or None for one it cannot"""
+        kind = e.get("type") or ("stdio" if "command" in e else None)
+        if kind == "stdio" and isinstance(e.get("command"), str):
+            args, env = e.get("args") or [], e.get("env") or {}
+            if not (isinstance(args, list) and all(isinstance(a, str) for a in args) and isinstance(env, dict)
+                    and all(isinstance(v, str) for v in env.values())):
+                return None
+            return Claude.add_args(dict(kind="stdio", name=name, command=e["command"], args=args, env=env))
+        if kind in ("http", "sse") and isinstance(e.get("url"), str) and not e.get("headers"):
+            return ["--transport", kind, "--scope", "user", name, e["url"]]
+        return None
+
     def connect(self, t):
         cli, name = self._cli(), t["name"]
-        if self.entry(name) is not None:                   # replace: the add refuses a name that is taken
+        old = self.entry(name)
+        if matches(old, t):                                # connected as it should be: not removed and added again
+            return
+        add = [cli, "mcp", "add", *self.add_args(t)]
+        why = unsafe(add)                                  # an add that cannot run: refused before the old one goes
+        if why:
+            raise AgentError(why)
+        if old is not None:                                # replace: the add refuses a name that is taken
             self.run([cli, "mcp", "remove", name, "-s", "user"], self.env)
-        rc, out = self.run([cli, "mcp", "add", *self.add_args(t)], self.env)
-        if rc != 0:
-            raise AgentError(tr("claude mcp add 失败：", "claude mcp add failed: ") + last_line(out))
+        try:
+            rc, out = self.run(add, self.env)
+            failed = last_line(out) if rc != 0 else None
+        except AgentError as e:                            # it did not finish in time, or could not run
+            failed = str(e)
+        if failed is not None:
+            raise AgentError(tr("claude mcp add 失败：", "claude mcp add failed: ") + failed + self.put_back(cli, name, old))
         if not matches(self.entry(name), t):
             raise AgentError(tr(f"claude mcp add 说成功了，但设置里没有看到新的 {name}：",
                                 f"claude mcp add said it worked, but the settings have no new {name}: ") + last_line(out))
+
+    def put_back(self, cli, name, old):
+        """after a failed add: the entry it replaced written again (it was removed first); what became of it, said"""
+        if old is None or self.entry(name) is not None:
+            return ""
+        again = self.entry_args(name, old)
+        if again is not None and not unsafe([cli, "mcp", "add", *again]):
+            try:
+                rc, _ = self.run([cli, "mcp", "add", *again], self.env)
+            except AgentError:
+                rc = None
+            if rc == 0 and self.entry(name) is not None:
+                return tr(f"（原来的 {name} 条目已恢复）", f" (the {name} entry it had is back as it was)")
+        return tr(f"（原来的 {name} 条目已删除、没能恢复：请再点一次「接入」，或在终端里运行下面的命令）",
+                  f" (the {name} entry it had was removed and could not be put back: Connect again, or run the "
+                  f"command below in a terminal)")
 
     def disconnect(self, t):
         name = t["name"]
@@ -418,12 +468,23 @@ class Codex(Host):
             return True, ""
         return False, tr("没有找到 Codex（没有 codex 命令，也没有 ~/.codex 文件夹）", "Codex not found (no codex command, no ~/.codex folder)")
 
+    def read(self):
+        """config.toml's text as it is ("" when there is none); AgentError when it cannot be read or is not UTF-8"""
+        path = self.config()
+        if not path.is_file():
+            return ""
+        try:
+            return path.read_bytes().decode("utf-8-sig")
+        except UnicodeDecodeError:
+            raise AgentError(tr(f"{path} 不是 UTF-8 编码：请另存为 UTF-8，或照下面的配置手动修改",
+                                f"{path} is not UTF-8: save it as UTF-8, or change it by hand as below")) from None
+        except OSError as e:
+            raise AgentError(tr(f"读不了 {path}：{e}", f"cannot read {path}: {e}")) from None
+
     def load(self, text=None):
         path = self.config()
         if text is None:
-            if not path.is_file():
-                return {}
-            text = path.read_bytes().decode("utf-8-sig")
+            text = self.read()
         try:
             return tomllib.loads(text)
         except (tomllib.TOMLDecodeError, ValueError) as e:
@@ -450,7 +511,7 @@ class Codex(Host):
     def rewrite(self, t, add=True):
         """config.toml without the server's tables, then (add) its table at the end; checked before it is written"""
         path, name = self.config(), t["name"]
-        old = path.read_bytes().decode("utf-8-sig") if path.is_file() else ""      # as it is: \r\n stays \r\n
+        old = self.read()                                  # as it is: \r\n stays \r\n
         before = self.load(old) if old else {}
         nl = "\r\n" if "\r\n" in old else "\n"
         kept, skip = [], False
@@ -695,8 +756,8 @@ def status(home=None, env=None, run=None, server=NAME):
 
 
 def connect(name, home=None, env=None, run=None, verify=True, server=NAME):
-    """register the server with one agent; its new state, with what verify() found when asked. A server by URL that
-    the agent has already (under any name) is left as it is"""
+    """register the server with one agent; its new state, with what verify() found when asked. One the agent has
+    already (state "ok": wuxian as it is now, a server by URL under any name) is left as it is"""
     h, t = host(name, home, env, run), target(server, env)
     present, why = h.present()
     if not present:
@@ -704,7 +765,7 @@ def connect(name, home=None, env=None, run=None, verify=True, server=NAME):
     can, cant = h.can_connect(t)
     if not can and t["kind"] == "http" and not h.http:
         raise AgentError(cant)
-    if t["kind"] != "http" or h.status(t)["state"] != "ok":
+    if h.status(t)["state"] != "ok":                      # connected already: left as it is
         h.connect(t)
     answer = h.status(t)
     if verify:
