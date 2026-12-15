@@ -89,6 +89,7 @@ from __future__ import annotations
 
 import collections
 import fnmatch
+import http.client
 import inspect
 import itertools
 import json
@@ -109,7 +110,7 @@ from typing import Any, Callable, Iterable, Optional, Union
 __version__ = "0.10.0"
 __all__ = ["Client", "AppStream", "WuxianError", "daemon_json_path", "read_daemon_json", "cover_glob", "FINAL",
            "beat_rule", "Extension", "ExtensionError", "ExtensionTest", "Option", "Source", "check_args",
-           "parse_spec", "check_description", "check_report"]
+           "parse_spec", "check_description", "check_report", "driven_problem"]
 LAB_MODULE = "wuxiankit_lab"           # wuxiankit.lab: the file of that name next to this one (a preview)
 
 
@@ -222,8 +223,8 @@ def read_daemon_json(path: Union[str, os.PathLike]) -> Optional[dict]:
 
 class WuxianError(Exception):
     """a request that did not work. reason: for people; code: the daemon's error code (link_down, call_failed,
-    bad_request, ...) or one of the client's own: no_daemon (not running, not reachable), timeout, bad_answer,
-    no_proposal; status: the HTTP status (0 when no answer came)"""
+    bad_request, ...) or one of the client's own: no_daemon (not running, not reachable, no whole HTTP answer),
+    timeout, bad_answer, no_proposal; status: the HTTP status (0 when no answer came)"""
 
     def __init__(self, reason: str, code: str = "", status: int = 0):
         super().__init__(reason)
@@ -337,7 +338,7 @@ class Client:
             try:
                 err = json.loads(e.read())["error"]
                 code, message = str(err.get("code") or code), str(err.get("message") or message)
-            except (ValueError, KeyError, TypeError, OSError):
+            except (ValueError, KeyError, TypeError, OSError, http.client.HTTPException):
                 pass
             finally:
                 e.close()
@@ -355,6 +356,10 @@ class Client:
             if isinstance(reason, (socket.timeout, TimeoutError)):
                 raise WuxianError(f"the daemon did not answer in {timeout:.0f} s", "timeout") from None
             raise WuxianError(f"无限工坊 is not running (nothing answers at {base}: {reason})", "no_daemon") from None
+        except http.client.HTTPException as e:          # the answer broke off (IncompleteRead: the daemon ended while
+            self.forget()                                # it wrote) or is no HTTP (BadStatusLine: another program has
+            why = " ".join(f"{type(e).__name__}: {e}".split())[:200]       # the port of an old daemon.json)
+            raise WuxianError(f"无限工坊 is not running (no whole answer at {base}: {why})", "no_daemon") from None
         try:
             answer = json.loads(payload) if payload else {}
         except ValueError:
@@ -1807,6 +1812,29 @@ def hears_in(workshop) -> Optional[bool]:
     return None if m is None else tuple(int(n) for n in m.groups()) >= HEARS_WORKSHOP
 
 
+def driven_problem(manifest: dict, apps: list, eid: Optional[str] = None) -> Optional[dict]:
+    """the error of an extension whose program and manifest do not agree on the apps it drives (the manifest's apps
+    with driver "local" against `apps`, the ids initialize answers; neither may have one the other lacks), or None.
+    无限工坊 does not start such an extension. The same check and words as the workshop's local/manifest.py
+    driven_problem (tests/sdk/test_validate_sync.py holds the two together)"""
+    want = [a["app"] for a in (manifest or {}).get("apps") or [] if isinstance(a, dict) and a.get("driver") == "local"]
+    have = list(apps or [])
+    silent = [a for a in want if a not in have]
+    unknown = [a for a in have if a not in want]
+    if not silent and not unknown:
+        return None
+    eid, parts, hints = (manifest or {}).get("id") or eid, [], []
+    if silent:
+        parts.append(f"its manifest gives it the app {', '.join(silent)} to drive (driver \"local\"), which its "
+                     f"program does not name (initialize's apps: {', '.join(have) or 'none'})")
+        hints.append(f"@ext.app(\"{silent[0]}\") on the function that gets its wakes")
+    if unknown:
+        parts.append(f"its program drives the app {', '.join(unknown)}, which its manifest does not declare with "
+                     f"driver \"local\" (it has: {', '.join(want) or 'none'})")
+        hints.append(f'{{"app": "{unknown[0]}", "driver": "local", ...}} in the manifest\'s apps')
+    return problem("error", "initialize: apps", f"{eid}: " + "; ".join(parts), "; or ".join(hints))
+
+
 def _first_paragraph(doc: Optional[str]) -> str:
     return " ".join((inspect.cleandoc(doc or "").split("\n\n") or [""])[0].split())
 
@@ -1819,7 +1847,14 @@ def _declared(problems: list) -> None:
 
 
 def _line(msg: dict) -> bytes:
+    """a message as the line that goes: TypeError, ValueError (NaN; UnicodeEncodeError: a lone surrogate) or
+    RecursionError when it is none"""
     return (json.dumps(msg, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
+
+
+def _utf8(text: str) -> str:
+    """text that UTF-8 can write: a lone surrogate as \\udxxx"""
+    return text.encode("utf-8", "backslashreplace").decode("utf-8")
 
 
 def _error_of(code: int, message: str, reason: Optional[str] = None) -> dict:
@@ -1861,7 +1896,8 @@ class Option:
 class Source:
     """a stream of items that reactions hear as "<extension>:<name>" (an app's hear takes the game's sources only: a
     reaction, the app's own in the manifest or one the agent set, is what acts on a local source); each item's kind is
-    "<extension>.<name>". emit(data) sends one (data: a JSON object), from any thread"""
+    "<extension>.<name>". emit(data) sends one (data: a JSON object), from any thread; data that is no JSON in UTF-8
+    (NaN, a set, a lone surrogate) is TypeError or ValueError at once"""
 
     def __init__(self, ext: "Extension", name: str, desc: dict):
         self.ext, self.name, self.desc = ext, name, desc
@@ -1878,7 +1914,9 @@ class Extension:
     most `workers` at once (a call beyond that is refused with 2 busy), so a slow one does not hold up the others;
     guard shared state with a lock of your own. folder: where wuxian-extension.json is (default: the current folder,
     which is the extension's folder when the workshop starts it). A declaration the workshop would refuse (a bad name,
-    spec, timeout, option) raises ValueError at once: the checks are the workshop's own.
+    spec, timeout, option, one option more than option.max) raises ValueError at once: the checks are the workshop's
+    own. What only the whole program shows, the apps of @ext.app against the manifest's apps with driver "local" (the
+    workshop starts the extension only when they are the same), ExtensionTest checks (initialize, check_description).
 
     The protocol, version 2 (what run() speaks on stdin / stdout; stderr is the log). JSON-RPC 2.0, UTF-8, one object
     per line.
@@ -1983,6 +2021,10 @@ class Extension:
         out: list = []
         desc = check_option(o, len(self._options), set(self._options), out)
         _declared(out)
+        most = rules()["option.max"]
+        if len(self._options) >= most:                   # (check_description: initialize would be refused)
+            raise ValueError(f"option {name}: at most {most} options (WuxianKit's window keeps no more): fold some "
+                             f"into one choice, or keep them in a file of the extension")
         opt = Option(self, name, desc)
         self._options[name] = opt
         return opt
@@ -2201,6 +2243,7 @@ class Extension:
             raise ValueError(f"report: this extension drives no app {app!r} (@ext.app; it drives: "
                              f"{', '.join(sorted(self._apps)) or 'none'})")
         msg = {"jsonrpc": "2.0", "method": "report", "params": told}
+        _line(msg)                                       # (a lone surrogate: ValueError here, as for emit)
         with self._lock:
             if not self._ready:
                 if len(self._held) < HELD_EVENTS:
@@ -2300,7 +2343,8 @@ class Extension:
             slot = [threading.Event(), None, job]
             self._pending[mid] = slot
         try:
-            self._send({"jsonrpc": "2.0", "id": mid, "method": "call", "params": params})
+            # (args that are no JSON in UTF-8 raise here, to the caller: nothing waits for an answer)
+            self._put(_line({"jsonrpc": "2.0", "id": mid, "method": "call", "params": params}))
             if not slot[0].wait(timeout):
                 raise ExtensionError(f"{cap}: no answer from the workshop in {timeout:g} s", FAILED, cap, "timeout")
         finally:
@@ -2380,7 +2424,17 @@ class Extension:
             slot[0].set()
 
     def _send(self, msg: dict) -> None:
-        line = _line(msg)
+        """one message to the workshop. One that is no JSON in UTF-8 is dropped and said in the log: the thread that
+        sends it (the reader too) goes on (what an extension hands over is checked where it hands it over)"""
+        try:
+            line = _line(msg)
+        except Exception as e:                           # (TypeError, ValueError, a lone surrogate, RecursionError)
+            print(f"wuxiankit: a message to the workshop ({msg.get('method') or 'an answer'}) is not JSON and was "
+                  f"dropped: {type(e).__name__}: {e}", file=sys.stderr)
+            return
+        self._put(line)
+
+    def _put(self, line: bytes) -> None:
         with self._wlock:
             write = self._write
             if write is None:
@@ -2393,13 +2447,15 @@ class Extension:
     def _error(self, mid, code: int, message: str, reason: Optional[str] = None) -> None:
         if code not in REASONS and code not in (PARSE_ERROR, BAD_REQUEST):
             code = FAILED                                # the protocol has these codes only
+        message = _utf8(str(message))                    # (an exception's text may hold a lone surrogate)
+        reason = _utf8(reason) if isinstance(reason, str) else reason
         self._send({"jsonrpc": "2.0", "id": mid, "error": _error_of(code, message, reason)})
 
     def _emit(self, source: str, data: dict) -> None:
         if not isinstance(data, dict):
             raise TypeError(f"source {source}: emit takes a dict (a JSON object)")
         msg = {"jsonrpc": "2.0", "method": "event", "params": {"source": source, "data": data}}
-        json.dumps(msg, allow_nan=False)                 # not JSON: the emitter hears it now, not the workshop later
+        _line(msg)                                       # not JSON in UTF-8: the emitter hears it now, not the workshop
         with self._lock:
             if not self._ready:
                 if len(self._held) < HELD_EVENTS:
@@ -2518,7 +2574,7 @@ class Extension:
             mid, wake = job
             try:
                 fn(wake)
-            except Exception:
+            except BaseException:                        # (SystemExit too: the thread goes on with the next wake)
                 print(f"wuxiankit: app {app_id}: the wake ({wake.get('reason')}) failed:", file=sys.stderr)
                 traceback.print_exc(file=sys.stderr)
             finally:
@@ -2586,7 +2642,7 @@ class Extension:
                 return
             try:
                 h["fn"](item)
-            except Exception:
+            except BaseException:                        # (SystemExit too: the thread goes on with the next item)
                 what = item.get("kind") or item.get("topic") or item.get("channel") or item.get("source")
                 print(f"wuxiankit: on {h['name']}: the item {what!r} failed:", file=sys.stderr)
                 traceback.print_exc(file=sys.stderr)
@@ -2663,8 +2719,8 @@ class Extension:
                 error = (FAILED, f"{e.cap}: {e.message}", None)
             else:
                 error = (e.code, e.message, e.reason)
-        except Exception as e:
-            print(f"{cid} failed:", file=sys.stderr)
+        except BaseException as e:                       # SystemExit too (sys.exit in a library: in this thread it
+            print(f"{cid} failed:", file=sys.stderr)     # ends nothing but the call, which is answered)
             traceback.print_exc(file=sys.stderr)
             error = (FAILED, f"{type(e).__name__}: {e}", None)
         finally:
@@ -2679,15 +2735,17 @@ class Extension:
             self._error(mid, *error)
         else:
             try:
-                self._send({"jsonrpc": "2.0", "id": mid, "result": result})
-            except (TypeError, ValueError) as e:
-                self._error(mid, FAILED, f"{cid}: the result is not JSON ({e})")
+                line = _line({"jsonrpc": "2.0", "id": mid, "result": result})
+            except Exception as e:                       # (a set, NaN, a lone surrogate; RecursionError: too deep)
+                self._error(mid, FAILED, f"{cid}: the result is not JSON ({type(e).__name__}: {e})")
+            else:
+                self._put(line)
 
     @staticmethod
     def _run_hook(fn, values, what: str = "on_options") -> None:
         try:
             fn(values)
-        except Exception:
+        except BaseException:
             print(f"{what} failed:", file=sys.stderr)
             traceback.print_exc(file=sys.stderr)
 
@@ -2906,14 +2964,29 @@ class ExtensionTest:
         if "error" in ans:
             _raise(ans["error"])
         self.described = ans["result"]
+        wrong = self._driven()
+        if wrong is not None:
+            raise AssertionError(f"无限工坊 would not start this extension: {wrong['message']} ({wrong['hint']})")
         return self.described
+
+    def _driven(self) -> Optional[dict]:
+        """driven_problem of the apps initialize answered, against the extension's manifest (None without one)"""
+        if not self.ext.manifest or not isinstance(self.described, dict):
+            return None
+        return driven_problem(self.ext.manifest, self.described.get("apps") or [], self.id)
 
     def check_description(self) -> list:
         """the problems [{level: "error" | "warning", where, message, hint}] the workshop finds in what initialize
-        answered (its extension_check lists the same); [] when there is none"""
+        answered, and in the apps it answered against the manifest's (its extension_check lists the same); [] when
+        there is none"""
         if self.described is None:
-            self.initialize()
-        return check_description(self.id, self.described)[1]
+            try:
+                self.initialize()
+            except AssertionError:                       # (the apps: the problem below says it)
+                pass
+        problems = check_description(self.id, self.described)[1]
+        wrong = self._driven()
+        return problems + ([wrong] if wrong is not None else [])
 
     def start(self, name: str, args: Optional[dict] = None, *, caller: Optional[dict] = None,
               deadline_ms: Optional[float] = None) -> int:

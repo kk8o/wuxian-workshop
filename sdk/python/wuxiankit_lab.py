@@ -55,7 +55,9 @@ What it asks of the game (the names with PREFIX in front; WuxianKit's Core/State
   state.watch {prefixes, seconds, who} -> {seq, epoch, seconds}: keeps those prefixes recorded, a lease of this
     reader's own (seconds: what the game gave, 43200 at most; an older WuxianKit gives 600 and does not say)
   state.get {prefix} -> {tree, seq}: the branch as nested tables; {path} -> {value, seq}, or {none: true, seq}
-  state.changes {since, prefixes, epoch?} -> {seq, epoch, items: [record], lost?, reset?}
+  state.changes {since, prefixes, epoch?, limit?} -> {seq, epoch, items: [record], lost?, reset?, more?} (more: one
+    page of about ANSWER_BYTES; seq is its last record's, read on from it). A value (to, note; state.get {path}'s)
+    of more than ANSWER_BYTES comes as {cut: true, bytes}; state.get {prefix} gives it whole
   state.wait, sm.list, sm.status, sm.pause, sm.cancel, sm.resume, sm.wait, sm.post (Game: one method each)
 An item heard from the source `state` is the record itself with what the core adds: {id, source, time, seq, t, by?,
 cause?, path, to | gone | note, batch?, epoch, prev, cut?}; epoch is the UI session, prev the seq of the record that
@@ -83,7 +85,8 @@ from typing import Any, Callable, Iterable, Optional
 __all__ = ["PREFIX", "STATE_SOURCE", "STATE_EVENT", "WAITED_EVENT", "REASONS", "PHASES", "ACTIVE", "FINAL", "MISSING",
            "NONE", "cap", "Clock", "FakeClock", "Cond", "Store", "Tree", "Mirror", "Game", "MachineView", "Machine",
            "MachineError", "Event", "Executor", "FakeGame", "GameDown", "GameRefused", "Ticker", "Pump", "follow",
-           "hear_entries", "wait", "wait_for", "may_be_cut", "item_as_sent", "value_in", "tree_in", "state", "sm"]
+           "hear_entries", "wait", "wait_for", "may_be_cut", "cut_mark", "item_as_sent", "value_in", "tree_in",
+           "state", "sm"]
 
 PREFIX = "lab"                           # the capabilities' first part in the preview: lab.state.get; "kit" at 0.11
 STATE_SOURCE = "state"                   # WuxianKit's source of records: the hear entry state:<path prefix>
@@ -117,6 +120,9 @@ TICK = 0.25                              # seconds between two ticks of follow()
 ASK_WAIT = 20.0                          # seconds follow() lets one ext.call of the state layer take
 EVENT_BYTES = 6000                       # the most one kit.state event carries; more: {epoch, seq, more: true}
 READS = 3                                # times a whole read is tried while the game's records overflow under it
+ANSWER_BYTES = 192 * 1024                # about the most one answer of the game holds: state.changes pages (more), a
+                                         # value of more goes as {cut: true, bytes} (WuxianKit's ns.ANSWER_BYTES)
+PAGES = 64                               # pages of state.changes one read takes at most (the rest: at the next check)
 WHO_BYTES = 40                           # the longest name a reader gives itself (state.watch's who)
 ITEM_TEXT = 500                          # bytes the core leaves of a text in an item heard ("…" where it cut one)
 ITEM_TEXT_SHORT = 120                    # ... in an item it had to make small (cut = true)
@@ -334,10 +340,17 @@ def may_be_cut(rec: dict) -> bool:
     """whether a record that came as an item may not carry its whole value: the core says so (cut: an item of more
     than 1,700 bytes had its texts ended at 120 bytes and, still too large, lost its tables), or it shows what the
     core does to any item: a text of 500 bytes that ends in "…", tables as deep as it lets them be, a table an
-    older WoWBridge wrote as "<table>". What state.get answers is whole"""
-    if rec.get("cut"):
+    older WoWBridge wrote as "<table>"; or its value is the mark of one of more than ANSWER_BYTES ({cut: true,
+    bytes}: cut_mark). Then read the cell with state.get (one of more than ANSWER_BYTES: with state.get {prefix})"""
+    if rec.get("cut") or cut_mark(rec.get("to")) or cut_mark(rec.get("note")):
         return True
     return _cut_in(rec.get("to")) or _cut_in(rec.get("note"))
+
+
+def cut_mark(value) -> bool:
+    """whether a value is what WuxianKit hands out in place of one of more than ANSWER_BYTES: {cut: true, bytes}
+    (state.changes' to and note, state.get {path}'s value; state.get {prefix} gives such a value whole)"""
+    return isinstance(value, dict) and len(value) == 2 and value.get("cut") is True and _number(value.get("bytes"))
 
 
 def _cut_text(text: str, most: int) -> str:
@@ -1070,10 +1083,10 @@ class Game:
         longer one is asked again); {ok: False, seq, rec?} when fail held first; {ok: False, reload: True} when the
         game reloaded its UI (that ends its waits without a word). since: a seq read before acting, the records
         after it count too. A condition that does not read is the call's error, in the game's words.
-        block=False: the capability's answer as it came: the same when it ended as it was asked, else {wait, seq}
-        and its end is the bus event kit.state.waited {wait, ok, seq, epoch, ...}, which is sent only while someone
-        listens for it. Without events (an extension's Game) block=True is a RuntimeError: a Mirror's wait asks nothing
-        of the game, use it (mirror.wait), or block=False"""
+        block=False: the capability's answer as it came: the same when it ended as it was asked, else {wait, seq,
+        epoch} and its end is the bus event kit.state.waited {wait, ok, seq, epoch, ...}, which is sent only while
+        someone listens for it. Without events (an extension's Game) block=True is a RuntimeError: a Mirror's wait
+        asks nothing of the game, use it (mirror.wait), or block=False"""
         args = dict(until=Cond.wire(until), since=since, fail=None if fail is None else Cond.wire(fail), who=who)
         if not block:
             return self._ask("state.wait", timeout=timeout, **args)
@@ -1106,8 +1119,8 @@ class Game:
         cancelled, replaced); {ok: False, machine, run, timeout: True} after timeout seconds (10 when not given);
         {ok: False, reload: True} when the game reloaded its UI. A machine that has not run, a run that is over and
         not kept: the call's error. block=False: the capability's answer as it came ({ended: true, ...} at once, else
-        {wait, seq} and the bus event kit.state.waited). Without events block=True is a RuntimeError: use a Mirror's
-        machine(name).wait_end(), which asks nothing of the game"""
+        {wait, seq, epoch} and the bus event kit.state.waited). Without events block=True is a RuntimeError: use a
+        Mirror's machine(name).wait_end(), which asks nothing of the game"""
         if not block:
             return self._ask("sm.wait", machine=machine, run=run, timeout=timeout)
         self._hears("wait_end", "mirror.machine(name).wait_end()")
@@ -1138,7 +1151,8 @@ class Game:
         return out
 
     def _epoch_at(self, seq) -> Any:
-        """the UI session a wait was begun in (its answer names none): what state.changes says right after it"""
+        """the UI session a wait was begun in when its answer names none (a WuxianKit before {wait, seq, epoch}): what
+        state.changes says right after it"""
         try:
             return _epoch_in(self._ask("state.changes", since=seq))
         except Exception:
@@ -1177,7 +1191,8 @@ class Game:
                 since = seq                              # what comes between two asks counts with the next one
             if left <= 0:
                 return {"ok": False, "seq": seq, "timeout": True}
-            epoch, wait_id = self._epoch_at(seq), _whole(answer.get("wait"))
+            epoch = answer["epoch"] if answer.get("epoch") is not None else self._epoch_at(seq)
+            wait_id = _whole(answer.get("wait"))
             end, got = self.clock.now() + min(left, WAIT_MOST) + WAIT_GRACE, None
             while got is None and self.clock.now() < end:
                 page = self.events(WAITED_EVENT, cursor, max(0.0, min(end - self.clock.now(), WAIT_PAGE)))
@@ -1245,13 +1260,15 @@ class Mirror(Store):
     seconds (up to verify_max while they keep finding nothing). A feed that names no prev (the bus event kit.state,
     records fed by hand): a jump may be a gap, checked the same sparing way. more, lost, another epoch: read at
     once. The renewal of the watch reads nothing more (each call takes one of the game's mailbox slots): what the
-    records' prev cannot show (a last record that nothing followed) waits for the next record of that entry.
+    records' prev cannot show (a last record that nothing followed) waits for the next record of that entry. A
+    read of state.changes goes on page after page while the game says more (each page one call).
 
     A record whose value may not be whole (the core ends an item's long texts with "…", drops its deep tables, and
-    says cut = true of an item it had to make small: may_be_cut) is not taken as it came: its cell is marked, and
-    the next tick reads it with state.get (one read however many such records came; one cell at most every
-    `reread` seconds); then the record is told with that value and reread: True. A whole record of the cell that
-    comes first takes its place. Notes are told as they came.
+    says cut = true of an item it had to make small; a value of more than ANSWER_BYTES comes as {cut: true, bytes},
+    in state.changes too: may_be_cut, cut_mark) is not taken as it came: its cell is marked, and the next tick reads
+    it with state.get (with state.get {prefix} when {path} gives it cut too; one read however many such records came;
+    one cell at most every `reread` seconds); then the record is told with that value and reread: True. A whole
+    record of the cell that comes first takes its place. Notes are told as they came.
 
     The game reloaded (epoch changed): every machine in the copy that had not ended ends here, phase failed, end
     {reason: "reload"} (records with reload: true), then the copy is read anew (records with resync: true for what
@@ -1431,13 +1448,18 @@ class Mirror(Store):
             answer = self.game.get(rec["path"])
             if not isinstance(answer, dict) or not ("value" in answer or answer.get("none")):
                 raise ValueError(f"{cap('state.get')} answered {answer!r:.80}, not {{value, seq}}")
+            value = value_in(answer, MISSING)
+            if cut_mark(value):                          # more than ANSWER_BYTES, cut for state.get {path} too: the
+                answer = self.game.get(prefix=rec["path"])   # branch read gives it whole
+                if not isinstance(answer, dict) or not ("tree" in answer or "seq" in answer):
+                    raise ValueError(f"{cap('state.get')} answered {answer!r:.80}, not {{tree, seq}}")
+                value = self._branch(rec["path"], tree_in(answer))
         except Exception as e:
             _say(f"mirror of {', '.join(self.prefixes)}: {rec['path']} came cut and could not be read "
                  f"({type(e).__name__}: {e})")
             self._failed(e)
             return None
         out = {k: v for k, v in rec.items() if k not in ("to", "gone", "cut")}
-        value = value_in(answer, MISSING)
         if value is MISSING:
             out["gone"] = True
         else:
@@ -1496,13 +1518,17 @@ class Mirror(Store):
             self._doubt = self.game is not None          # a jump: a gap, or records of other prefixes
         self._remember(seq, key)
         if cut:
-            if seq > self._seqs.get(rec["path"], self._floor_at(rec["path"])):
-                marked = self._dirty.get(rec["path"])
-                if marked is None or seq > marked["seq"]:
-                    self._dirty[rec["path"]] = rec       # (one read for them all: the newest is the one to tell)
+            self._mark(rec)
             return False
         self._unmark(rec)
         return self._apply(rec) or "note" in rec
+
+    def _mark(self, rec: dict) -> None:
+        """(under the lock) a record whose value is not whole: its cell is read at the next tick (_read_marked)"""
+        if rec["seq"] > self._seqs.get(rec["path"], self._floor_at(rec["path"])):
+            marked = self._dirty.get(rec["path"])
+            if marked is None or rec["seq"] > marked["seq"]:
+                self._dirty[rec["path"]] = rec           # (one read for them all: the newest is the one to tell)
 
     def _unmark(self, rec: dict) -> None:
         """(under the lock) a whole record of a marked cell, as new or newer: no need to read the cell"""
@@ -1644,20 +1670,40 @@ class Mirror(Store):
         if self.game is not None and self.ready and not self._closed:
             self._ask_soon()
 
+    def _pages(self, since: int, epoch=None) -> list:
+        """state.changes after `since`, a page after another while the game says more (each page one call, from the
+        last one's seq): the pages; the last says no more, lost, reset or another epoch, went no further, or is the
+        PAGES-th"""
+        pages = []
+        while True:
+            args = {"since": since, "prefixes": self.prefixes}
+            if epoch is not None:
+                args["epoch"] = epoch
+            c = self.game.changes(**args)
+            if not isinstance(c, dict):
+                raise ValueError(f"{cap('state.changes')} answered {c!r:.80}, not {{seq, epoch, items}}")
+            pages.append(c)
+            seq = _seq_in(c)
+            if not c.get("more") or c.get("lost") or c.get("reset") or len(pages) >= PAGES or seq is None \
+                    or seq <= since or (epoch is not None and c.get("epoch") not in (None, epoch)):
+                return pages
+            since, epoch = seq, epoch if epoch is not None else c.get("epoch")
+
     def _catch_up(self) -> dict:
-        args = {"since": self._sure, "prefixes": self.prefixes}
-        if self.epoch is not None:
-            args["epoch"] = self.epoch
-        c = self.game.changes(**args)
-        if not isinstance(c, dict):
-            raise ValueError(f"{cap('state.changes')} answered {c!r:.80}, not {{seq, epoch, items}}")
-        if c.get("epoch") is not None and self.epoch is not None and c["epoch"] != self.epoch:
-            return self._read_all()
-        if c.get("reset") or c.get("lost"):
-            seq = _seq_in(c)                             # (a seq behind ours: the game counts anew, epoch or not)
-            return self._read_all(lost=True, anew=bool(c.get("reset")) and seq is not None and seq < self._sure)
-        with self._lock:
-            new, found = self._items(c, self._alarmed)
+        new = found = 0
+        pages = self._pages(self._sure, self.epoch)
+        for c in pages:
+            if c.get("epoch") is not None and self.epoch is not None and c["epoch"] != self.epoch:
+                return self._read_all()
+            if c.get("reset") or c.get("lost"):
+                seq = _seq_in(c)                         # (a seq behind ours: the game counts anew, epoch or not)
+                return self._read_all(lost=True, anew=bool(c.get("reset")) and seq is not None and seq < self._sure)
+            with self._lock:
+                n, f = self._items(c, self._alarmed)
+            new, found = new + n, found + f
+        if pages[-1].get("more"):                        # (the rest at the next check)
+            with self._lock:
+                self._doubt = True
         return {"full": False, "new": new, "lost": False, "reload": False, "ended": [], "epoch": self.epoch,
                 "seq": self.seq, "found": found}
 
@@ -1675,6 +1721,9 @@ class Mirror(Store):
             if before is not None and seq < before:
                 found += 1
             self._remember(seq, (rec["path"], rec.get("t")))
+            if "note" not in rec and cut_mark(rec.get("to")):     # more than ANSWER_BYTES: its cell is read
+                self._mark(rec)
+                continue
             self._unmark(rec)
             if self._apply(rec) or "note" in rec:
                 new += 1
@@ -1701,14 +1750,13 @@ class Mirror(Store):
                     raise ValueError(f"{cap('state.get')} answered {answer!r:.80}, not {{tree, seq}}")
                 branches[p] = self._branch(p, tree_in(answer))
                 floors[p] = max(s0, _seq_in(answer) or s0)       # (the branch is as of its own answer's seq)
-            c = game.changes(since=s0, prefixes=self.prefixes)
-            if not isinstance(c, dict):
-                raise ValueError(f"{cap('state.changes')} answered {c!r:.80}, not {{seq, epoch, items}}")
-            if not (c.get("lost") or c.get("reset")):
+            pages = self._pages(s0)
+            c = pages[-1]
+            if not (c.get("lost") or c.get("reset") or c.get("epoch") not in (None, pages[0].get("epoch"))):
                 break
         else:
             raise RuntimeError(f"the game's records overflowed {READS} times while {', '.join(self.prefixes)} was read")
-        epoch = c.get("epoch")
+        epoch = pages[0].get("epoch")
         with self._lock:
             reload = anew or (self.epoch is not None and epoch is not None and epoch != self.epoch)
             ended = self._end_machines() if reload else []
@@ -1721,7 +1769,9 @@ class Mirror(Store):
             self.epoch = epoch if epoch is not None else self.epoch
             self._sure = s0
             self.seq = max(self.seq, s0)
-            new, _ = self._items(c)
+            new = sum(self._items(page)[0] for page in pages)
+            if c.get("more"):
+                self._doubt = True                       # (the rest at the next check)
             self.ready = True
             self.reads += 1
             if self.lease:
@@ -3089,6 +3139,11 @@ class GameRefused(Exception):
         self.message, self.reason = message, reason
 
 
+def _wire_bytes(value) -> int:
+    """about the bytes a value takes on the link"""
+    return len(json.dumps(wired(value), ensure_ascii=False, separators=(",", ":"), default=str).encode("utf-8"))
+
+
 def wired(value):
     """a value as it comes over the link: an empty table is [] whatever it was (Lua cannot tell which it meant)"""
     if isinstance(value, dict):
@@ -3122,9 +3177,14 @@ class FakeGame:
     source, time, epoch and prev beside it (prev: the seq its hear entry gave before; an extension's entries count
     as the game merges them: one that lies under another is that one's; a text over 500 bytes is cut, an item
     over 1,700 bytes loses its tables and says cut: item_as_sent); an empty table goes out as []; state.get
-    answers {value, seq}, {none, seq} or {tree, seq}; state.watch keeps a lease by who; a wait that does not end as
-    it is asked answers {wait, seq} and ends with the bus event kit.state.waited, sent only while someone listens
+    answers {value, seq}, {none, seq} or {tree, seq}; state.changes answers a page of at most `limit` records
+    (1,000 when not given) and about ANSWER_BYTES, more: true and seq its last record's when the rest did not fit;
+    a value (to, note, state.get {path}'s) of more than cut_bytes (ANSWER_BYTES) goes as {cut: true, bytes},
+    state.get {prefix} gives it whole; state.watch keeps a lease by who; a wait that does not end as it is asked
+    answers {wait, seq, epoch} and ends with the bus event kit.state.waited, sent only while someone listens
     (listen(topic); a FakeGame given to Game as its events does) and gone without a word at a reload.
+    page=n: state.changes answers at most n records a page (as when the game's ANSWER_BYTES are reached sooner);
+    cut_bytes=n: the values of more than n bytes go cut (a test that needs no large value to see it).
     epochs=False, prevs=False: the items carry no epoch, no prev (a feed that names none: what a Mirror then does).
     old_watch=True: a WuxianKit before 12-hour watches (state.watch gives 600 s at most and its answer says no seconds).
     answer(cap, value or fn(args)) replaces a capability's answer. events has what the bus event kit.state would
@@ -3136,10 +3196,12 @@ class FakeGame:
     WATCH, WATCH_MOST = 120.0, 43200.0                   # a watch's seconds: when not given, at most
 
     def __init__(self, test=None, *, clock: Optional[FakeClock] = None, epoch: int = 1, epochs: bool = True,
-                 prevs: bool = True, old_watch: bool = False):
+                 prevs: bool = True, old_watch: bool = False, page: Optional[int] = None,
+                 cut_bytes: int = ANSWER_BYTES):
         self.clock = clock or FakeClock()
         self.tree = Tree(clock=self.clock, epoch=epoch)
         self.epochs, self.prevs = epochs, prevs
+        self.page, self.cut_bytes = page, cut_bytes      # records of a state.changes page; a value that goes cut
         self.old_watch = old_watch                       # a WuxianKit before 12-hour watches: 600 s, no seconds said
         self.calls: list = []
         self.posts: list = []
@@ -3402,7 +3464,7 @@ class FakeGame:
             raise GameRefused("give path (a cell) or prefix (a branch), one of them")
         if a.get("path") is not None:
             value = self.tree.get(a["path"], MISSING)
-            return {"none": True, "seq": self.seq} if value is MISSING else {"value": value, "seq": self.seq}
+            return {"none": True, "seq": self.seq} if value is MISSING else {"value": self._cut(value), "seq": self.seq}
         prefix = a["prefix"]
         if prefix == "":
             return {"tree": self.tree.snapshot(), "seq": self.seq}
@@ -3412,13 +3474,36 @@ class FakeGame:
 
     def _cap_state_changes(self, a: dict):
         since = a.get("since") or 0
+        limit = a.get("limit")
+        if limit is not None and (not _number(limit) or limit < 1):
+            raise GameRefused("limit is a number of records, 1 to 1000")
         reset = (a.get("epoch") is not None and a["epoch"] != self.epoch) or since > self.seq
         out = self.tree.changes(0 if reset else since, a.get("prefixes"))
         if out.get("lost"):
             out["lost"] = 1                              # (how many more changed and are not kept: a count)
+        most = min(RING, int(limit) if limit is not None else RING, self.page or RING)
+        items, size = [], 0
+        for rec in out["items"]:                         # a page as the game's ns.Pager counts it (one record always)
+            for k in ("to", "note"):
+                if k in rec:
+                    rec[k] = self._cut(rec[k])
+            n = _wire_bytes(rec)
+            if items and (len(items) >= most or size + n > ANSWER_BYTES):
+                out["more"], out["seq"] = True, items[-1]["seq"]
+                break
+            items.append(rec)
+            size += n
+        out["items"] = items
         if reset:
             out["reset"] = True
         return out
+
+    def _cut(self, value):
+        """a value as the game hands it out: {cut: true, bytes} when it alone is more than cut_bytes (Out.Cut)"""
+        if not isinstance(value, (dict, list, str)):
+            return value
+        n = _wire_bytes(value)
+        return {"cut": True, "bytes": n} if n > self.cut_bytes else value
 
     def _cap_state_watch(self, a: dict):
         seconds = a.get("seconds")
@@ -3457,8 +3542,8 @@ class FakeGame:
         return self._wait_for(cond, fail, seconds)
 
     def _wait_for(self, cond: Cond, fail: Optional[Cond], seconds: float, more=None) -> dict:
-        """a wait under way: {wait, seq}; its end is the bus event kit.state.waited (more(): what a machine's wait
-        adds to it, in place of the record)"""
+        """a wait under way: {wait, seq, epoch}; its end is the bus event kit.state.waited (more(): what a machine's
+        wait adds to it, in place of the record)"""
         self._waitn += 1
         wait = {"id": self._waitn, "due": self.clock.now() + seconds, "tokens": []}
         self._waiting[wait["id"]] = wait
@@ -3480,7 +3565,7 @@ class FakeGame:
         wait["tokens"].append(self.tree.when(cond, lambda res: end(True, res)))
         if fail is not None and wait["id"] in self._waiting:
             wait["tokens"].append(self.tree.when(fail, lambda res: end(False, res)))
-        return {"wait": wait["id"], "seq": self.seq}
+        return {"wait": wait["id"], "seq": self.seq, "epoch": self.epoch}
 
     def _drop(self, wait: dict) -> None:
         self._waiting.pop(wait["id"], None)
@@ -3630,6 +3715,7 @@ class FakeGame:
 
 state = types.SimpleNamespace(Mirror=Mirror, Tree=Tree, Store=Store, Cond=Cond, Game=Game, follow=follow,
                               hear_entries=hear_entries, record_of=record_of, may_be_cut=may_be_cut,
+                              cut_mark=cut_mark,
                               value_in=value_in, tree_in=tree_in, same=same, matches=matches, pick=pick,
                               MISSING=MISSING, NONE=NONE, SOURCE=STATE_SOURCE, EVENT=STATE_EVENT,
                               WAITED=WAITED_EVENT)

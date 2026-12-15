@@ -26,7 +26,7 @@ ans = kit.events(["kit.proposal", "kit.ready"], since=-1, wait=25)   # {events, 
 
 调用的回答最多 16 MB：`kit.call("cocreate.payload", {...})` 一次取回。`most=` 给一个更小的上限（字节数；超过时调用报错，不传数据）。`timeout_ms` 只管第一段，之后只要还有新段就一直等；`most` 不超过 256 KB 的调用几秒内回来，客户端也只等这么久。
 
-出错是 `WuxianError(reason, code, status)`：`code` 是守护进程的错误码（`link_down` 游戏没连上、`call_failed` 能力拒绝了、`bad_request`……），或客户端自己的 `no_daemon`（无限工坊没开）、`timeout`、`bad_answer`、`no_proposal`、`not_started`（应用没能启动）。
+出错是 `WuxianError(reason, code, status)`：`code` 是守护进程的错误码（`link_down` 游戏没连上、`call_failed` 能力拒绝了、`bad_request`……），或客户端自己的 `no_daemon`（无限工坊没开，或回答到一半断了、端口上回的不是 HTTP）、`timeout`、`bad_answer`、`no_proposal`、`not_started`（应用没能启动）。
 
 ## 应用：声明、启动、加入
 
@@ -104,7 +104,8 @@ def say(text, mood="calm"):                            # 参数按名字传；�
 ext.run(setup=load_model)                              # setup 在回答 initialize 之前跑；print 自动进 stderr
 ```
 
-- 声明在导入时就按工坊的规则检查：能力名（小写字母、数字、下划线，可以用点分段，工具名 `wk_<扩展>_<能力>` 不超过 48 个字符）、参数写法、超时、选项。不合规是 `ValueError`。检查的代码是工坊 `local/validate.py` 的副本，夹在文件里两行 `shared` 标记之间。
+- 声明在导入时就按工坊的规则检查：能力名（小写字母、数字、下划线，可以用点分段，工具名 `wk_<扩展>_<能力>` 不超过 48 个字符）、参数写法、超时、选项（最多 16 个，`option.max`）。不合规是 `ValueError`。检查的代码是工坊 `local/validate.py` 的副本，夹在文件里两行 `shared` 标记之间。
+- 能力抛异常（`sys.exit` 也算）或返回的不是 JSON（集合、`NaN`、孤立代理字符、嵌套太深），这次调用照样回答：执行失败（code 1），堆栈进日志。`emit`、`ext.report` 的数据不是 UTF-8 能写的 JSON 时当场抛 `TypeError` / `ValueError`，`initialize` 之前攒下的也一样。
 - 能力在线程里并发跑，同时最多 8 个（`Extension(workers=...)`），再来的调用答「忙」（code 2，`busy`）；扩展内部自己加锁。
 - `ext.caller`：能力里看谁在调，`{by, id?, app?, chain?}`。`by` 是 `agent`（工具调用）、`extension`（另一个本机扩展 `id`）、`workshop`（反射，或应用 `app` 的唤醒附注）、`player`（玩家按了应用 `app` 的控制）。
 - `ext.cancelled()`：工坊不再等这次调用（超时了，或问的人走了）时为真；长活在步骤之间问一下。`ext.remaining()`：工坊还等多少秒，不知道时是 `None`。
@@ -131,7 +132,7 @@ def wake(w):                                           # {app, seq, reason, item
 
 `ext.report(app, key, state, step=None, text=None, done=None, total=None, retry=None, data=None)` 把一件事的进度报给游戏：`key` 是这件事的名字（不超过 64 字节，同 key 的新上报替换旧的），`state` 是 `run`、`done`、`failed`、`retry`，`step` 是应用自己的步骤名（小写字母、数字、下划线，不超过 24），`text` 一行给玩家看的文字（不超过 200 字节），`done` / `total` 是数，`retry` 是准备重试的 Unix 时刻，`data` 是给插件的小对象（JSON 不超过 2,048 字节）。应用卡片显示最新一条的 `text`，属于这个扩展的游戏插件用 `ext:OnReport(app, fn)` 收。游戏不在时工坊按 key 留最新的（每个应用 16 个），回来后补送并标 `late`。不合格的上报在 Python 里是 `ValueError`。
 
-测试用 `ExtensionTest(ext, setup=..., options=..., answers=...)`：不起进程，在内存里按协议 `initialize`、`call`（可以带 `caller=`、`deadline_ms=`）、`ping`，收 `event`，给扩展发出的 `call` 回假答；`start` / `cancel` / `result` 测取消，`check_description()` 给出工坊会挑的毛病；`t.wake("cocreate", items=[...], reason="catchup")` 把一个唤醒直接交给 `@ext.app` 的函数（在当前线程里，函数的返回值和异常原样出来；不开应用、不连守护进程），`t.reports` 是它用 `ext.report` 报出的上报，按顺序。
+测试用 `ExtensionTest(ext, setup=..., options=..., answers=...)`：不起进程，在内存里按协议 `initialize`、`call`（可以带 `caller=`、`deadline_ms=`）、`ping`，收 `event`，给扩展发出的 `call` 回假答；`start` / `cancel` / `result` 测取消，`check_description()` 给出工坊会挑的毛病（含 `@ext.app` 与清单里 `driver` 为 `local` 的应用对不上：这时 `initialize` 直接抛 `AssertionError`，工坊不会启动这样的扩展）；`t.wake("cocreate", items=[...], reason="catchup")` 把一个唤醒直接交给 `@ext.app` 的函数（在当前线程里，函数的返回值和异常原样出来；不开应用、不连守护进程），`t.reports` 是它用 `ext.report` 报出的上报，按顺序。
 
 完整的标准（清单的 `apps`、`adds`、`pass`，批准，协议，开发循环，规矩）是无限工坊的 `extension_guide`（仓库里 `src/wuxianworkshop/data/local-extension.md`）。
 
@@ -193,7 +194,7 @@ for wake in app:                                       # 一直等到下一个�
 | `lab.sm.Machine(spec)` | 本机的机器，语义同游戏里的：`enter` / `exit` / `on` / `every` / `after` / `when` / `activity`（生成器），自己的线程加信箱，一次一条；状态只在本机的 `m.tree` |
 | `lab.sm.Executor(store, machine, keys=, pulse=, release=)` | 执行器的纯逻辑：按 `pub.keys`、`pub.pulse.n` 对齐；`keys` 空（`{}`、`[]`、没有这一格都算）、心跳 3 秒没变、机器不在跑、游戏重载时调 `release(原因)`。两次 run 之间不按上一次留下的键；新 run 的第一个脉冲即使和上一次的一模一样也算新的；整枝重读带回来的脉冲不打 |
 | `lab.Game(call, events=None)`、`lab.Game.of(ext 或 client)` | 各能力一个方法，答复就是游戏答的：`get(path)` 是 `{value, seq}` 或 `{none: true, seq}`，`get(prefix=…)` 是 `{tree, seq}`（`cell(path)`、`branch(prefix)` 只给值和那一枝）；`changes`、`watch(prefixes, seconds, who)`、`machines`、`status`、`pause` / `cancel` / `post`（答 `{run, phase}`）、`resume`（提案）。`wait(cond, timeout)`、`wait_end(machine, run, timeout)` 把游戏自己的等待看到结束：要有 `events`（`Client.events`），先订 `kit.state.waited` 再发起（游戏只发给在听的人）；没有（本机扩展听不到总线事件）时直接报 `RuntimeError`，不反复问游戏（每次调用占一个信箱槽位），改用镜像的 `wait`、`machine(名字).wait_end()`，它们只在本机回答；界面重载答 `{ok: False, reload: True}`；`block=False` 给能力的原样答复 |
-| `lab.FakeGame(t)`、`lab.FakeClock()` | 测试用：假的游戏状态树与能力，答复和条目的形状同 WuxianKit（配 `ExtensionTest`，或单独当 `Mirror` 的 `call`），假时钟；`game.begin(机器, 状态, pub=…)` / `game.finish(机器, 阶段)` 按游戏的写法写一次 run 的第一批和最后一批；`game.take(镜像、机器、执行器)` 把被测代码自己建的接管过来（停掉 `follow` 的线程、换成假时钟），之后 `game.advance(秒)` 推时钟并替它们 tick |
+| `lab.FakeGame(t)`、`lab.FakeClock()` | 测试用：假的游戏状态树与能力，答复和条目的形状同 WuxianKit（配 `ExtensionTest`，或单独当 `Mirror` 的 `call`），假时钟；`game.begin(机器, 状态, pub=…)` / `game.finish(机器, 阶段)` 按游戏的写法写一次 run 的第一批和最后一批；`game.take(镜像、机器、执行器)` 把被测代码自己建的接管过来（停掉 `follow` 的线程、换成假时钟），之后 `game.advance(秒)` 推时钟并替它们 tick；`FakeGame(page=2, cut_bytes=50)` 让 `changes` 每页最多 2 条、超过 50 字节的值截成 `{cut: true, bytes}`，不用造大数据就能测分页和截值 |
 
 镜像怎么保持正确：
 
@@ -204,6 +205,7 @@ for wake in app:                                       # 一直等到下一个�
 - 空表在线上是 `[]`（Lua 的空表分不出列表和字典）。条件和执行器把 `{}`、`[]` 当成同一个空表；副本里存的是线上来的 `[]`。
 - 镜像的 `watch` 请求 12 小时（43200 秒，WuxianKit 允许的最长），按答复里的 `seconds`（游戏实际批的秒数）用掉 80% 时续一次（每 9.6 小时一次调用）；答复没有 `seconds` 的旧版 WuxianKit 只批 600 秒，照旧每 8 分钟续一次。读失败后按 1、2、5、10、30、60 秒重试，再失败就每 15 分钟一次（链路连着时除外：待命时每次调用都要先开会话）；收到记录、`kit.ready`（`Client` 的镜像）或链路连上就马上重读。`Client` 的镜像听到 `kit.ready` 会立刻核对一次，界面重载不用等续约才发现。`watch` 带自己的名字 `who`，租约是它自己的：默认 `mirror.<进程号>.<序号>`，`follow(ext, …)` 给的是 `<扩展编号>.<序号>`；要和别人共用一份就自己传 `who=`。镜像关掉时不退租，等它到期。
 - `more`、`lost`、`reset`、`epoch` 变了：当场读；`lost` / `reset` / 新 `epoch` 整枝重读（`watch` → 各前缀 `get` → `changes`），和旧副本不一样的格以带 `resync: true` 的记录通知订阅者。
+- `changes` 一次最多回约 192 KB（`lab.ANSWER_BYTES`）：答复带 `more: true` 时从这一页的 `seq` 接着读，直到没有 `more`，每页一次调用。单个值超过约 192 KB 时 `changes` 和 `get(path)` 都只回 `{cut: true, bytes}`（`lab.cut_mark`）：镜像不把它当值，给这一格做记号，下一次 `tick` 用 `get(prefix=这一格)` 读整个值。
 - `epoch` 变了（界面重载）：副本里还没结束的机器先在本机以 `phase = "failed"`、`end = {reason: "reload"}` 结束（记录带 `reload: true`），`on_sync` 收到 `{reload: True, ended: [...]}`。
 - 游戏不在：`mirror.stale`、`mirror.error`，按 1、2、5、10、30、60 秒重试；重试等待中收到新 `epoch` 的记录（游戏重载回来了）就当场再读，每个 `epoch` 只提前一次。
 - `mirror.close()` 之后镜像不再收记录、不再读游戏、不再续租（`follow` 挂在扩展上的听条目还在，收到的丢掉）。
@@ -214,4 +216,4 @@ for wake in app:                                       # 一直等到下一个�
 
 ## 测试
 
-工坊仓库的 `tests/sdk/`：`test_extension.py` 本机扩展（内存里与真子进程）；`test_protocol.py` 协议第 2 版（版本协商、`cancel`、`ping`、`busy`、`reason`）；`test_sdk.py` 客户端与应用流，假的守护进程（`http.server`）加可注入的时钟，`Client(clock=..., sleep=...)`，不用真等；`test_apps.py` 心跳规则、`most`、`@ext.app` 与请求 `wake`（一个应用一次一个、各在自己的线程）、`ext.report` 与 `t.reports`；`test_validate_sync.py` 核对文件里那段共用检查和工坊的 `local/validate.py` 一字不差。改了 `local/validate.py` 跑 `python scripts/sync_sdk_validate.py` 同步进来，`--check` 只核对。
+工坊仓库的 `tests/sdk/`：`test_extension.py` 本机扩展（内存里与真子进程）；`test_protocol.py` 协议第 2 版（版本协商、`cancel`、`ping`、`busy`、`reason`）；`test_sdk.py` 客户端与应用流，假的守护进程（`http.server`）加可注入的时钟，`Client(clock=..., sleep=...)`，不用真等；`test_apps.py` 心跳规则、`most`、`@ext.app` 与请求 `wake`（一个应用一次一个、各在自己的线程）、`ext.report` 与 `t.reports`；`test_validate_sync.py` 核对文件里那段共用检查和工坊的 `local/validate.py` 一字不差，`driven_problem`（应用与清单对不对得上）和工坊 `local/manifest.py` 的同名函数逐个用例结论相同。改了 `local/validate.py` 跑 `python scripts/sync_sdk_validate.py` 同步进来，`--check` 只核对。

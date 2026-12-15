@@ -132,12 +132,13 @@ class TheGamesWaits(unittest.TestCase):
                          {"ok": True, "seq": 3})
         self.assertEqual(game.call("lab.state.wait", {"until": self.until, "fail": {"path": f"{COLLECT}.run", "eq": 1}}),
                          {"ok": False, "seq": 3})
-        self.assertEqual(game.call("lab.state.wait", {"until": self.until}), {"wait": 1, "seq": 3})
+        self.assertEqual(game.call("lab.state.wait", {"until": self.until}), {"wait": 1, "seq": 3, "epoch": 1})
         game.finish("mail.collect")
         self.assertEqual(self.waited(), [])                                         # nobody listened: nothing sent
         game.listen(lab.WAITED_EVENT)
         game.begin("mail.collect", "taking")
-        self.assertEqual(game.call("lab.state.wait", {"until": self.until, "timeout": 5}), {"wait": 2, "seq": 8})
+        self.assertEqual(game.call("lab.state.wait", {"until": self.until, "timeout": 5}),
+                         {"wait": 2, "seq": 8, "epoch": 1})
         self.assertEqual(game.call("lab.state.wait", {"until": self.until, "timeout": 2})["wait"], 3)
         game.advance(2.0)
         game.finish("mail.collect", "failed", "blocked")                            # (not what they wait for)
@@ -155,7 +156,8 @@ class TheGamesWaits(unittest.TestCase):
     def test_a_machines_wait(self):
         game = self.game
         game.listen(lab.WAITED_EVENT)
-        self.assertEqual(game.call("lab.sm.wait", {"machine": "mail.collect", "timeout": 60}), {"wait": 1, "seq": 3})
+        self.assertEqual(game.call("lab.sm.wait", {"machine": "mail.collect", "timeout": 60}),
+                         {"wait": 1, "seq": 3, "epoch": 1})
         game.finish("mail.collect", "done", detail="taken", result={"at": "home"})
         told = self.waited()[0]
         self.assertEqual({k: told[k] for k in told if k != "seq"},
@@ -217,7 +219,8 @@ class SeenThrough(unittest.TestCase):
                         lambda *a: order.append("events") or events(*a), clock=self.game.clock)
         self.later(3.0, lambda: self.game.finish("mail.collect", "done", detail="taken"))
         got = game.wait(self.until, 30)
-        self.assertEqual(order[:3], ["events", "lab.state.wait", "lab.state.changes"])      # (changes: its epoch)
+        self.assertNotIn("lab.state.changes", order)                                # its epoch is in the answer
+        self.assertEqual(order[:2], ["events", "lab.state.wait"])
         self.assertEqual((got["ok"], got["rec"]["path"], got["rec"]["to"], got["epoch"]),
                          (True, f"{COLLECT}.phase", "done", 1))
         self.assertNotIn("wait", got)
@@ -231,7 +234,8 @@ class SeenThrough(unittest.TestCase):
         self.later(1.0, lambda: self.game.begin("mail.collect", "taking"))
         got = self.client.wait(self.until, 9, fail={"path": f"{COLLECT}.run", "gt": 1})
         self.assertEqual((got["ok"], got.get("timeout"), got["rec"]["path"]), (False, None, f"{COLLECT}.run"))
-        self.assertEqual(self.client.wait(self.until, block=False), {"wait": 3, "seq": self.game.seq})
+        self.assertEqual(self.client.wait(self.until, block=False), {"wait": 3, "seq": self.game.seq, "epoch": 1})
+        self.assertEqual(self.game.asked("state.changes"), [])                      # one call a round: the wait
 
     def test_a_condition_as_it_is_written_here_goes_as_the_game_reads_it(self):
         cond = {"all": [(f"{COLLECT}.phase", {"eq": "done"}), {"none": [{"path": f"{COLLECT}.run", "gt": 1},
@@ -262,6 +266,14 @@ class SeenThrough(unittest.TestCase):
         self.assertEqual((got["ok"], got["reload"]), (False, True))
         self.assertLess(self.game.clock.now(), 20.0)                                # not at its timeout: when it shows
 
+    def test_a_kit_whose_wait_names_no_epoch(self):
+        """a WuxianKit before {wait, seq, epoch}: the wait's epoch is what state.changes says right after it"""
+        self.game.answer("state.wait", lambda a: {"wait": 1, "seq": self.game.seq})
+        self.later(2.0, lambda: self.game._emit(lab.WAITED_EVENT, {"wait": 1, "ok": True, "seq": 9, "epoch": 2}))
+        got = self.client.wait(self.until, 10)
+        self.assertEqual((got["ok"], got.get("reload"), got.get("epoch")), (False, True, 2))   # another session's end
+        self.assertEqual(len(self.game.asked("state.changes")), 1)
+
     def test_its_end_never_comes(self):
         """the event was lost on the way: after the wait's own time the game is asked how it is"""
         self.game.events_of = None
@@ -281,7 +293,8 @@ class SeenThrough(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, r"machine\(name\)\.wait_end\(\)"):
             self.local.wait_end("mail.collect", timeout=30)
         self.assertEqual(len(self.game.calls), before)                             # nothing was asked of the game
-        self.assertEqual(self.local.wait(self.until, block=False), {"wait": 1, "seq": self.game.seq})   # as it came
+        self.assertEqual(self.local.wait(self.until, block=False),                  # as it came
+                         {"wait": 1, "seq": self.game.seq, "epoch": 1})
         self.assertEqual(self.waited_sent(), [])                                    # nobody listened, none was sent
 
     def test_events_that_cannot_be_read_refuse_too(self):

@@ -1015,6 +1015,80 @@ class Machines(unittest.TestCase):
         self.assertEqual(collect.wait_end(1, 5), {"ok": False, "run": 2, "replaced": True})  # run 1 is long over
 
 
+class LongAnswers(unittest.TestCase):
+    """state.changes answers a page at a time (more: read on from its seq), and a value of more than ANSWER_BYTES
+    comes as {cut: true, bytes} (from state.get {path} too; {prefix} gives it whole): FakeGame as the game (page=,
+    cut_bytes= bring them about without that many bytes), the mirror reads every page and each such cell whole"""
+
+    BIG = {"rows": ["x" * 20] * 5}                       # some 120 bytes on the wire
+
+    def test_the_game_pages_and_cuts(self):
+        game = lab.FakeGame(page=2, cut_bytes=50)
+        for i in range(5):
+            game.set(f"{COLLECT}.state", f"s{i}")
+        first = game.call("lab.state.changes", {"since": 0})
+        self.assertEqual(([r["seq"] for r in first["items"]], first["seq"], first["more"]), ([1, 2], 2, True))
+        last = game.call("lab.state.changes", {"since": 4})
+        self.assertEqual(([r["seq"] for r in last["items"]], last["seq"], "more" in last), ([5], 5, False))
+        one = game.call("lab.state.changes", {"since": 0, "limit": 1})
+        self.assertEqual(([r["seq"] for r in one["items"]], one["seq"]), ([1], 1))
+        self.assertEqual(len(lab.FakeGame().call("lab.state.changes", {"since": 0})["items"]), 0)
+        game.set("ui.big", self.BIG)
+        rec = game.call("lab.state.changes", {"since": 5})["items"][0]
+        self.assertEqual(rec["to"]["cut"], True)
+        self.assertGreater(rec["to"]["bytes"], 50)
+        self.assertTrue(lab.cut_mark(rec["to"]) and lab.may_be_cut(rec))
+        self.assertTrue(lab.cut_mark(game.call("lab.state.get", {"path": "ui.big"})["value"]))
+        self.assertEqual(game.call("lab.state.get", {"prefix": "ui.big"})["tree"], self.BIG)
+        self.assertFalse(lab.cut_mark({"cut": True, "bytes": 3, "more": 1}) or lab.cut_mark({"cut": 1, "bytes": 3}))
+
+    def test_a_catch_up_reads_every_page(self):
+        """the last records of a run lie on the second page and none follows them: read on all the same"""
+        game = lab.FakeGame(page=2)
+        m = lab.Mirror([COLLECT], game.call, clock=game.clock)
+        game.add(m)
+        game.feed(m)
+        game.begin("mail.collect", state="taking")
+        m.tick()
+        game.lose(4)                                                                # never come as items
+        game.set(f"{COLLECT}.state", "sorting")
+        game.set(f"{COLLECT}.state", "sending")
+        game.finish("mail.collect", "done")
+        base = len(game.calls)
+        m._ask_soon()                                                               # (as after kit.ready)
+        game.advance(5, step=1)
+        self.assertEqual((m.get(f"{COLLECT}.phase"), m.get(f"{COLLECT}.end")), ("done", {"reason": "done"}))
+        sinces = [a["since"] for a in game.asked("state.changes")[-(len(game.calls) - base):]]
+        self.assertEqual(sinces, [3, 5])                                            # a page each, from its seq on
+        self.assertEqual(m.seq, game.seq)
+
+    def test_a_whole_read_reads_every_page(self):
+        game = lab.FakeGame(page=1)
+        m = lab.Mirror([COLLECT], game.call, clock=game.clock)
+        game.begin("mail.collect", state="taking")
+        real = game._cap_state_get
+        game.answer("state.get", lambda a: (real(a), game.set(f"{COLLECT}.state", "sorting"),
+                                            game.set(f"{COLLECT}.beat", 1))[0])   # two records while it reads
+        m.tick()
+        self.assertEqual((m.get(f"{COLLECT}.state"), m.get(f"{COLLECT}.beat")), ("sorting", 1))
+        self.assertEqual(len(game.asked("state.changes")), 2)                      # one record a page
+
+    def test_a_value_cut_in_the_changes_is_read_whole(self):
+        game = lab.FakeGame(cut_bytes=50)
+        m = lab.Mirror(["ui"], game.call, clock=game.clock)
+        game.add(m)
+        game.feed(m)
+        game.set("ui.small", 1)
+        m.tick()
+        game.lose(1)
+        game.set("ui.big", self.BIG)                                                # comes with the catch-up: cut
+        game.set("ui.small", 2)                                                     # its prev shows the gap
+        self.assertIsNone(m.get("ui.big"))                                          # marked, not the mark
+        game.advance(2, step=0.25)
+        self.assertEqual((m.get("ui.big"), m.get("ui.small"), m.rereads), (self.BIG, 2, 1))
+        self.assertEqual(game.asked("state.get")[-2:], [{"path": "ui.big"}, {"prefix": "ui.big"}])
+
+
 class BusEvent(unittest.TestCase):
     """kit.state, for those who read the bus"""
 
@@ -1261,7 +1335,8 @@ class FollowingAnExtension(unittest.TestCase):
             remote.wait({"path": f"{COLLECT}.phase", "eq": "done"})
         self.assertEqual(len(self.game.calls), asked)
         self.assertEqual(remote.wait_end("mail.collect", run=2, block=False)["ended"], True)  # as it came
-        self.assertEqual(remote.wait({"path": f"{COLLECT}.phase", "eq": "x"}, block=False), {"wait": 1, "seq": 4})
+        self.assertEqual(remote.wait({"path": f"{COLLECT}.phase", "eq": "x"}, block=False),
+                         {"wait": 1, "seq": 4, "epoch": 1})
         self.game.begin("mail.collect", "taking")
         self.assertEqual(remote.post("mail.collect", 3, "halted", {"why": "link"}), {"run": 3, "phase": "running"})
         self.assertEqual(self.game.posts, [{"machine": "mail.collect", "run": 3, "event": "halted",

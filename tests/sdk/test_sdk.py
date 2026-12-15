@@ -8,6 +8,7 @@ import fnmatch
 import importlib.util
 import json
 import os
+import socket
 import tempfile
 import threading
 import time
@@ -805,6 +806,79 @@ class Apps(Base):
         self.assertEqual(self.ids(s.get(1)), [1, 2])
         self.assertEqual(new.calls("kit.app.open"), [])
         self.assertEqual(len(new.calls("kit.app.status")), 1)
+
+
+class Garbler:
+    """a port where no daemon answers whole: "half" sends half an answer and ends the connection (the daemon ended
+    while it wrote: http.client.IncompleteRead), "junk" a line that is no HTTP (another program has the port of an old
+    daemon.json: BadStatusLine)"""
+
+    def __init__(self, mode):
+        self.mode, self.sock = mode, socket.socket()
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(8)
+        self.port = self.sock.getsockname()[1]
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def serve(self):
+        while True:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            with conn:
+                head = b""
+                while b"\r\n\r\n" not in head:
+                    got = conn.recv(4096)
+                    if not got:
+                        break
+                    head += got
+                top, _, body = head.partition(b"\r\n\r\n")       # (the whole request read: a close, not a reset)
+                size = next((int(line.split(b":", 1)[1]) for line in top.split(b"\r\n")
+                             if line.lower().startswith(b"content-length:")), 0)
+                while len(body) < size:
+                    got = conn.recv(4096)
+                    if not got:
+                        break
+                    body += got
+                if self.mode == "half":
+                    conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 400\r\n\r\n"
+                                 b'{"result": {"rows": [1, 2, ')
+                else:
+                    conn.sendall(b"SSH-2.0-OpenSSH_9.6\r\n")
+
+    def close(self):
+        self.sock.close()
+
+
+class BrokenAnswers(Base):
+    """an answer that breaks off or is no HTTP is WuxianError no_daemon, as when nothing answers: the stream waits"""
+
+    def garble(self, mode):
+        g = Garbler(mode)
+        self.addCleanup(g.close)
+        self.write_json(g.port, pid=3)
+        self.kit.forget()
+
+    def test_calls_and_the_status(self):
+        for mode, words in (("half", "IncompleteRead"), ("junk", "BadStatusLine")):
+            with self.subTest(mode):
+                self.garble(mode)
+                with self.assertRaises(wk.WuxianError) as e:
+                    self.kit.call("x")
+                self.assertEqual(e.exception.code, "no_daemon")
+                self.assertIn(words, e.exception.reason)
+                self.assertIsNone(self.kit._info)                # daemon.json is read again next time
+                self.assertIsNone(self.kit.link_state())
+
+    def test_the_stream_waits_and_goes_on(self):
+        s = self.stream()
+        self.garble("half")
+        self.assertIsNone(s.get(5))
+        self.assertEqual(s.state[0], "waiting")
+        self.write_json(self.fake.port, pid=1)
+        self.fake.wake([1])
+        self.assertEqual(self.ids(s.get(30)), [1])
 
 
 if __name__ == "__main__":
